@@ -14,3 +14,7 @@ sha2 = "0.10"
 
 [dev-dependencies]
 serde = { version = "=1.0.229", features = ["derive"] }
+
+[[test]]
+name = "q5_down"
+path = "src/backends/cuda/q5_down_test.rs"

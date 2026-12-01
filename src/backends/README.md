@@ -2,8 +2,8 @@
 
 This directory implements the host-side inventory and eligibility slice of
 [DEV-01, DEV-04 and DEV-05](../../modules/backends/README.md). It is not
-registered in the CPU library or binary. The only caller is the isolated
-`tests/backend_inventory.rs` target; no runtime backend or selector is added.
+registered in the CPU library or binary. The isolated `backend_inventory`
+and `q5_down` test targets use this inventory; there is no serving selector.
 
 - An `InventorySource` describes a coherent snapshot for its backend with
   `count` and `describe`. It can report an unavailable, incompatible, out-of-memory,
@@ -36,11 +36,12 @@ registered in the CPU library or binary. The only caller is the isolated
   owner must not recycle a generation for an ordinal on replacement or loss
   and must validate it against live state before touching any resource.
   Snapshot checks do not pin a generation, manage queues, or authorize an
-  allocation or replay. No code here probes, loads, links or calls a driver.
+  allocation or replay. The inventory itself neither loads nor calls a driver;
+  the opt-in CUDA adapter owns the Driver and native handles.
 
 Verify with `cargo test --offline --locked --test backend_inventory`. Fixtures
 cover bounded enumeration, distinct and aliased devices, conflicts and unknown
 identity, per-route eligibility, errors and stale generations. The CPU fallback
 fixture calls the existing scalar packed-row kernel on synthetic data; it does
-not exercise runtime routing. See [CUDA compile-only candidate](cuda/README.md)
-for the separate KER-01 asset and its evidence limits.
+not exercise runtime routing. See [CUDA packed projections](cuda/README.md)
+for the opt-in real-device check and its limits.
