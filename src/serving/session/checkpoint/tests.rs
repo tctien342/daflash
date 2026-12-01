@@ -159,6 +159,15 @@ fn private_checkpoint_restores_twice_without_replaying_and_matches_p5_to_p8() {
         assert_eq!(after.step_prepares - before.step_prepares, 5);
         assert_eq!(after.step_commits - before.step_commits, 5);
         assert_eq!(source_row(&source), oracle_a.0[0]);
+        assert_eq!(oracle_a.0[0], oracle_b.0[0]);
+        assert!(
+            oracle_a.0[0]
+                .iter()
+                .all(|&word| f32::from_bits(word).is_finite())
+        );
+        // The historical p5 row was captured on arm64 macOS. The restore
+        // contract on every target is bitwise equality with fresh local replay.
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         assert_eq!(oracle_a.0[0], [0xbc96_19fa, 0xbcce_a63e, 0x3d8a_a20a]);
         assert_eq!(budget.used_bytes(), SOURCE);
 
