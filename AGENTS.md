@@ -74,7 +74,7 @@ Choose the appropriate [acceptance milestone](docs/design.md). For the simulator
 
 ## Commits
 
-Use Conventional Commits with the form `type(scope): specific change`. Choose the module or directory as the scope. Keep each commit to one logical change, including its specification, fixture and affected README. Explain the problem, the decision and the behavior callers will observe. Include `Spec:` and `Test:` trailers. For a breaking public contract change, add `!` to the header and describe migration in a `BREAKING CHANGE:` trailer. Create commits only when the task authorizes them.
+Use Conventional Commits with the form `type(scope): specific change`. Choose the module or directory as the scope. Keep each commit to one logical change, including its specification, fixture and affected README. Explain the problem, the decision and the behavior callers will observe. Include `Spec:` and `Test:` trailers. For a breaking public contract change, add `!` to the header and describe migration in a `BREAKING CHANGE:` trailer. Use the [checkpoint workflow](docs/checkpoints.md) for phase commits and owner branches in the integration repository.
 
 ```text
 fix(transport): coalesce in-flight expert loads
