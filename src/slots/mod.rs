@@ -190,7 +190,7 @@ impl<D, E> SlotPool<D, E> {
         Ok(())
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(crate) fn draining_grant(&self, slot: usize) -> Option<DrainingGrant<D, E>> {
         let channel = Arc::clone(&self.state.lock().unwrap().entries[slot].channel);
         let step = channel.detached_step()?;
@@ -199,13 +199,13 @@ impl<D, E> SlotPool<D, E> {
 }
 
 /// Read-only marker for a detached request's active grant in the FIN fixture.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) struct DrainingGrant<D, E> {
     channel: Arc<Channel<D, E>>,
     step: channel::Step,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 impl<D, E> DrainingGrant<D, E> {
     pub(crate) fn still_in_flight(&self) -> bool {
         self.channel.detached_step() == Some(self.step)
