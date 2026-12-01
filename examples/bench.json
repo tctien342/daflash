@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "engine": {
+    "binary": "fixture-only/engine-v1",
+    "build": "fixture-only/no-native-binary",
+    "harness": "fixture-only/trace-v1"
+  },
+  "model": {
+    "weights": "fixture-only/no-weights",
+    "tokenizer_template": "synthetic-token-ids-v1",
+    "adapters": [],
+    "context_rope": {"max_tokens": 262144, "scale": 1}
+  },
+  "environment": {
+    "machine": "simulator-fixture",
+    "runtime": "python-stdlib",
+    "topology": "synthetic-2-devices",
+    "placement": "synthetic-auto-v1",
+    "power_load": "simulated"
+  },
+  "workload": {
+    "corpus": "fixture-only/four-synthetic-slots-v1",
+    "route": "simulator",
+    "arrival": "four-at-once",
+    "slots": 4,
+    "output_limit": 16,
+    "sampling": "greedy"
+  },
+  "policy": {
+    "quality": "lossless",
+    "thinking": "base",
+    "speculation": "off",
+    "cache": "empty",
+    "tuner": "fixture-frozen-v1"
+  },
+  "trial": {
+    "kind": "simulation",
+    "protocol": "ledger-dry-run-v1",
+    "seed": 17,
+    "replicate": 1
+  }
+}

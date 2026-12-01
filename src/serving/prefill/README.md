@@ -1,0 +1,3 @@
+# Partial prefill fixtures
+
+`tests.rs` exercises the [production cursor](../prefill.rs) with a small verified GGUF, real charged CPU state and a bounded slot pool. It compares splitting the same six-ID prompt at position 4 or at positions 1, 3 and 5 with uninterrupted execution through the next greedy step. Separate tests deny growth with a live peer reservation, detach a waiter while a synchronous step is already granted, and handle empty, nonfresh and one-token inputs. The test-only observer cannot affect the release build. No server, external model or GPU is needed. Run `cargo test --offline --locked --lib prefill_continuation`.

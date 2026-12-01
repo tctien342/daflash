@@ -1,0 +1,40 @@
+{
+  "key": "1dc3b2c06a254e4a0078b155554d087e010141d80b7f250cc1b028729e3e9069",
+  "replicate": 1,
+  "checks": {
+    "selftest_cpu_only": true,
+    "load_only_ok": true,
+    "binary_digest_matches_manifest": true,
+    "thread_count_matches_manifest": true,
+    "llama_commit_matches_pin": true,
+    "positions_12": true,
+    "n_vocab_248320": true,
+    "logits_bytes_11919360": true,
+    "finite_logits": true,
+    "byte_identical_repeats": true
+  },
+  "measurements": {
+    "positions": 12,
+    "n_vocab": 248320,
+    "logits_bytes": 11919360,
+    "greedy_ids": [
+      16451,
+      1558,
+      487,
+      198,
+      382,
+      487,
+      487,
+      248046,
+      69,
+      198,
+      248046,
+      248046
+    ],
+    "reference_logits_sha256": "8fd3fb31d9dd5ab701a2ecb81103f3408a0e4c5bb2a861a219ef0f954fc6b8e5",
+    "repeat_logits_sha256": "8fd3fb31d9dd5ab701a2ecb81103f3408a0e4c5bb2a861a219ef0f954fc6b8e5",
+    "reference_receipt_sha256": "228994086f3b61774f06f4d28e95d19da4c9cc7882a2afbaa1ae3e823f00c7f4",
+    "repeat_receipt_sha256": "50572d98290e580ac8873a303c79da5686db5f11441188f86fdb82e6fc86fcd6",
+    "byte_identical_repeats": true
+  }
+}
