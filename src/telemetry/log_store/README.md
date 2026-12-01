@@ -2,7 +2,8 @@
 
 [OPS-02](../../../modules/recovery-telemetry/README.md).
 The library test target exercises `DeletePending -> Absent` and append admission
-and accounting. There is no filesystem, disk writer, configuration or release caller.
+and accounting. Unix fixtures use private files. There is no production
+filesystem adapter, disk writer, configuration or release caller.
 
 `catalog.rs` reads the selected, authenticated inventory, with a charge for every
 verified entry and an explicit unknown if a root or charge cannot be verified.

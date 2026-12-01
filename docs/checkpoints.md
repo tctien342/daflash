@@ -36,3 +36,7 @@ was performed.
 - `959cc1a`: the Unix held-descriptor append test and the original frame
   accounting test passed in the 14-test telemetry suite on the MOD-04 parent
   plus the exact three-path change. This does not qualify a durable log writer.
+- `3678d2e`: a separate three-path Unix fixture reopens the old Active inode
+  read-only after exclusive handoff. The clean parent with the patch passed
+  all 15 telemetry tests. The 92-byte logical extent and 80-byte complete
+  frame prefix do not establish a seal, append authority or recovery.
