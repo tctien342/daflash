@@ -3,7 +3,7 @@ use crate::model::PleConfig;
 
 use super::{
     CpuError, finite,
-    packed::{Packed, TensorSource},
+    packed::{Binding, Packed},
     ple_source::{PleTable, TableSource},
     rms, sigmoid, silu, zeros,
 };
@@ -46,7 +46,7 @@ impl PleUpdate {
 
 impl Ple {
     pub(super) fn load(
-        source: TensorSource<'_>,
+        source: Binding<'_>,
         table: TableSource<'_>,
         config: PleConfig,
         width: usize,
@@ -63,7 +63,7 @@ impl Ple {
             return Err(CpuError::Graph("inconsistent PLE geometry"));
         }
         let load = |suffix, dims: &[usize]| {
-            Packed::load(
+            Packed::bind(
                 source,
                 &format!("blk.{}.ple_{suffix}.weight", config.layer),
                 dims,

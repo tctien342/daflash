@@ -4,7 +4,7 @@ use crate::model::QfnConfig;
 use super::{
     CpuError, finite,
     gdn::{GdnInput, GdnParams, GdnState},
-    packed::{Packed, TensorSource},
+    packed::{Binding, Packed},
     qsa::{QsaInput, QsaParams, QsaState, QsaUpdate},
 };
 
@@ -23,7 +23,7 @@ pub(super) struct Gdn {
 
 impl Gdn {
     pub(super) fn load(
-        source: TensorSource<'_>,
+        source: Binding<'_>,
         layer: usize,
         cfg: &QfnConfig,
     ) -> Result<Self, CpuError> {
@@ -44,7 +44,7 @@ impl Gdn {
             return Err(CpuError::Graph("inconsistent GDN projection geometry"));
         }
         let load =
-            |suffix, dims: &[usize]| Packed::load(source, &format!("blk.{layer}.{suffix}"), dims);
+            |suffix, dims: &[usize]| Packed::bind(source, &format!("blk.{layer}.{suffix}"), dims);
         Ok(Self {
             qkv: load("attn_qkv.weight", &[embd, conv_channels])?,
             z: load("attn_gate.weight", &[embd, v])?,
@@ -110,7 +110,7 @@ pub(super) struct Qsa {
 
 impl Qsa {
     pub(super) fn load(
-        source: TensorSource<'_>,
+        source: Binding<'_>,
         layer: usize,
         cfg: &QfnConfig,
         pool: usize,
@@ -140,7 +140,7 @@ impl Qsa {
         };
         let embd = cfg.embedding_width as usize;
         let load = |suffix, dims: &[usize]| {
-            Packed::load(source, &format!("blk.{layer}.{suffix}.weight"), dims)
+            Packed::bind(source, &format!("blk.{layer}.{suffix}.weight"), dims)
         };
         let q = p.query_heads * p.head_width;
         let kv = p.kv_heads * p.head_width;

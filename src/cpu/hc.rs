@@ -1,7 +1,7 @@
 //! Per-stream normalization, low-rank reduction, and residual injection.
 use super::{
     CpuError,
-    packed::{Packed, TensorSource},
+    packed::{Binding, Packed},
     rms, sigmoid, silu, zeros,
 };
 
@@ -17,7 +17,7 @@ pub(super) struct Mixer {
 
 impl Mixer {
     pub(super) fn load(
-        source: TensorSource<'_>,
+        source: Binding<'_>,
         prefix: &str,
         width: usize,
         count: usize,
@@ -26,7 +26,7 @@ impl Mixer {
     ) -> Result<Self, CpuError> {
         let hc = width * count;
         let get = |suffix, dims: &[usize]| {
-            Packed::load(source, &format!("{prefix}{suffix}.weight"), dims)
+            Packed::bind(source, &format!("{prefix}{suffix}.weight"), dims)
         };
         Ok(Self {
             norm: get("norm", &[hc])?.decode()?,

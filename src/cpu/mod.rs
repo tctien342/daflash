@@ -6,6 +6,7 @@ mod checkpoint;
 mod gdn;
 mod hc;
 mod moe;
+pub mod numa;
 mod packed;
 mod ple;
 mod ple_source;
@@ -16,8 +17,9 @@ use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::gpu_experts::{GpuExperts, QSA_LAYER, QsaDevice, QsaKernel};
+#[cfg(test)]
+use crate::manifest::TensorInfo;
 use crate::{
-    manifest::TensorInfo,
     model::{Attention, QfnConfig},
     pack::QfnPack,
 };
@@ -31,7 +33,10 @@ pub(crate) use checkpoint::{
 use gdn::GdnState;
 use hc::{Mixer, scatter};
 use moe::Moe;
-use packed::{Packed, TensorSource};
+use numa::CpuExecution;
+#[cfg(test)]
+use packed::TensorSource;
+use packed::{Binding, Packed};
 use ple::{Ple, PleState, PleUpdate};
 #[cfg(test)]
 pub(crate) use ple_source::PackedPleRows;
@@ -155,7 +160,7 @@ struct Layer {
 
 impl Layer {
     fn load(
-        source: TensorSource<'_>,
+        source: Binding<'_>,
         cfg: &QfnConfig,
         index: usize,
         kind: Attention,
@@ -338,17 +343,41 @@ impl<'a> QfnCpu<'a> {
     /// Bind the exact graph to this immutable pack without copying packed projections.
     pub fn new(pack: &'a QfnPack) -> Result<Self, CpuError> {
         let schema = pack.schema();
-        Self::bind(&schema.config, &schema.native_ple, &|name| {
-            pack.tensor(name)
-        })
+        Self::bind_with_table(
+            &schema.config,
+            TableSource::Mapped(&schema.native_ple),
+            Binding::serial(&|name| pack.tensor(name)),
+        )
     }
 
+    /// Bind this sequence to a shared CPU execution handle. The handle owns the
+    /// workers; it does not own or publish a sequence frontier.
+    pub fn with_execution(
+        pack: &'a QfnPack,
+        execution: Arc<CpuExecution>,
+    ) -> Result<Self, CpuError> {
+        let schema = pack.schema();
+        Self::bind_with_table(
+            &schema.config,
+            TableSource::Mapped(&schema.native_ple),
+            Binding {
+                source: &|name| pack.tensor(name),
+                execution: Some(&execution),
+            },
+        )
+    }
+
+    #[cfg(test)]
     fn bind(
         cfg: &'a QfnConfig,
         native_ple: &TensorInfo,
         source: TensorSource<'_>,
     ) -> Result<Self, CpuError> {
-        Self::bind_with_table(cfg, TableSource::Mapped(native_ple), source)
+        Self::bind_with_table(
+            cfg,
+            TableSource::Mapped(native_ple),
+            Binding::serial(source),
+        )
     }
 
     #[cfg(test)]
@@ -358,13 +387,17 @@ impl<'a> QfnCpu<'a> {
         rows: Arc<dyn PackedPleRows>,
         source: TensorSource<'_>,
     ) -> Result<Self, CpuError> {
-        Self::bind_with_table(cfg, TableSource::Demand(native_ple, rows), source)
+        Self::bind_with_table(
+            cfg,
+            TableSource::Demand(native_ple, rows),
+            Binding::serial(source),
+        )
     }
 
     fn bind_with_table(
         cfg: &'a QfnConfig,
         table: TableSource<'_>,
-        source: TensorSource<'_>,
+        source: Binding<'_>,
     ) -> Result<Self, CpuError> {
         let width = cfg.embedding_width as usize;
         let count = cfg.hc_count as usize;
@@ -395,11 +428,11 @@ impl<'a> QfnCpu<'a> {
         Ok(Self {
             cfg: CpuConfig::Borrowed(cfg),
             graph: Arc::new(BoundGraph {
-                embedding: Packed::load(source, "token_embd.weight", &[width, vocabulary])?,
+                embedding: Packed::bind(source, "token_embd.weight", &[width, vocabulary])?,
                 layers,
                 ple,
                 head: Mixer::load(source, "output_hc_", width, count, rank, true)?,
-                output: Packed::load(source, "output.weight", &[width, vocabulary])?,
+                output: Packed::bind(source, "output.weight", &[width, vocabulary])?,
             }),
             frontier: Frontier {
                 layers: states,

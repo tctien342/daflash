@@ -201,7 +201,7 @@ impl fmt::Display for Bandwidth {
 
 /// The kernel operations one cell performs. Every failure carries its errno so
 /// a refused policy is reported as refused.
-pub trait Planes: Sync {
+trait Planes: Sync {
     /// Restrict the calling thread to `cpus`.
     fn pin(&self, cpus: &[usize]) -> Result<(), i32>;
     /// Bind `[base, base + len)` to `node`. The caller owns that live mapping.
@@ -210,7 +210,7 @@ pub trait Planes: Sync {
     fn page_nodes(&self, base: *const u8, len: usize) -> Result<Vec<i32>, i32>;
 }
 
-pub struct LivePlanes;
+struct LivePlanes;
 
 #[cfg(target_os = "linux")]
 impl Planes for LivePlanes {
@@ -328,7 +328,7 @@ pub fn probe(topology: &Topology, limits: &Limits) -> Bandwidth {
 
 /// Measure with an explicit syscall implementation, so the orchestration can be
 /// tested without a second node or a writable memory policy.
-pub fn probe_with(topology: &Topology, limits: &Limits, planes: &dyn Planes) -> Bandwidth {
+fn probe_with(topology: &Topology, limits: &Limits, planes: &dyn Planes) -> Bandwidth {
     let nodes = topology
         .nodes
         .iter()

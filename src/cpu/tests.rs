@@ -94,6 +94,48 @@ fn serving_budget_growth_denial_preserves_cpu_state_and_next_logits() {
     assert_eq!(budget.used_bytes(), 0);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn pooled_cpu_keeps_logits_and_frontier_bit_identical() {
+    let cpus = numa::allowed_cpus().unwrap();
+    if cpus.len() < 2 {
+        return;
+    }
+    let execution = Arc::new(CpuExecution::single_node(&cpus[..2]).unwrap());
+    let mut cfg = fixture_config();
+    cfg.layers[3] = Attention::Qsa {
+        compression_ratio: 2,
+    };
+    let shard = fixture_weights(&cfg);
+    let source = |name: &str| shard.tensor(name);
+    let native = source("per_layer_token_embd.weight").unwrap();
+    let mut serial = QfnCpu::bind(&cfg, native.info(), &source).unwrap();
+    let mut pooled = QfnCpu::bind_with_table(
+        &cfg,
+        TableSource::Mapped(native.info()),
+        Binding {
+            source: &source,
+            execution: Some(&execution),
+        },
+    )
+    .unwrap();
+    for id in [0, 1, 2, 1] {
+        let want = serial.step(id).unwrap();
+        let got = pooled.step(id).unwrap();
+        assert_eq!(want.len(), got.len());
+        assert!(
+            want.iter()
+                .zip(got)
+                .all(|(&a, b)| a.to_bits() == b.to_bits())
+        );
+        assert_eq!(serial.position(), pooled.position());
+    }
+    assert_eq!(
+        serial.committed_state_bytes(),
+        pooled.committed_state_bytes()
+    );
+}
+
 pub(crate) fn fixture_config() -> QfnConfig {
     QfnConfig {
         layers: [Attention::Gdn; 48],

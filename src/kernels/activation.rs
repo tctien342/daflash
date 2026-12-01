@@ -2,7 +2,7 @@
 
 use super::{KernelError, check_row, half, le_u32, visit_row};
 use crate::manifest::DType;
-use std::{error::Error, fmt};
+use std::{borrow::Cow, error::Error, fmt};
 
 const F32_LANES: usize = 8;
 const F32_ACCUMULATORS: usize = 4;
@@ -64,7 +64,7 @@ pub struct PreparedInput<'a> {
 
 #[derive(Debug)]
 enum Values<'a> {
-    F32(&'a [f32]),
+    F32(Cow<'a, [f32]>),
     Bf16(Vec<u8>),
     Q8_0(Vec<u8>),
     Q8K(Vec<u8>),
@@ -88,7 +88,7 @@ pub fn prepare_projection_input(
         return Err(ActivationError::NonFiniteInput { lane });
     }
     let values = match dtype {
-        F32 => Values::F32(input),
+        F32 => Values::F32(Cow::Borrowed(input)),
         BF16 => Values::Bf16(encode_blocks(dtype, input, 1, 2, encode_bf16)?),
         Q2_0 | Q5_0 | Q8_0 | IQ4NL => Values::Q8_0(encode_blocks(
             dtype,
@@ -114,6 +114,21 @@ pub fn prepare_projection_input(
 }
 
 impl PreparedInput<'_> {
+    /// Let an owned row job retain this input. Quantized blocks move without a copy.
+    pub(crate) fn into_owned(self) -> PreparedInput<'static> {
+        let values = match self.values {
+            Values::F32(input) => Values::F32(Cow::Owned(input.into_owned())),
+            Values::Bf16(bytes) => Values::Bf16(bytes),
+            Values::Q8_0(bytes) => Values::Q8_0(bytes),
+            Values::Q8K(bytes) => Values::Q8K(bytes),
+        };
+        PreparedInput {
+            dtype: self.dtype,
+            width: self.width,
+            values,
+        }
+    }
+
     /// Dot a complete row of the weight dtype passed to preparation. Row
     /// length is checked; the caller supplies the matching dtype's bytes.
     /// Expands prepared values during the dot, with no allocation or

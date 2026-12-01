@@ -1,9 +1,26 @@
 //! Packed, row-major views over a validated QfnPack (GGML dimension zero is contiguous).
 use crate::{kernels, loader::TensorView};
 
-use super::{CpuError, zeros};
+use std::sync::Arc;
+
+use super::{CpuError, numa::CpuExecution, zeros};
 
 pub(super) type TensorSource<'a> = &'a dyn Fn(&str) -> Option<TensorView>;
+
+#[derive(Clone, Copy)]
+pub(super) struct Binding<'a> {
+    pub(super) source: TensorSource<'a>,
+    pub(super) execution: Option<&'a Arc<CpuExecution>>,
+}
+
+impl<'a> Binding<'a> {
+    pub(super) fn serial(source: TensorSource<'a>) -> Self {
+        Self {
+            source,
+            execution: None,
+        }
+    }
+}
 
 pub(super) struct Packed {
     view: TensorView,
@@ -11,19 +28,25 @@ pub(super) struct Packed {
     stride: usize,
     rows: usize,
     planes: usize,
+    execution: Option<Arc<CpuExecution>>,
 }
 
 impl Packed {
+    #[cfg(test)]
     pub(super) fn load(
         get: TensorSource<'_>,
         name: &str,
         shape: &[usize],
     ) -> Result<Self, CpuError> {
+        Self::bind(Binding::serial(get), name, shape)
+    }
+
+    pub(super) fn bind(bind: Binding<'_>, name: &str, shape: &[usize]) -> Result<Self, CpuError> {
         let err = |detail: String| CpuError::Tensor {
             name: name.into(),
             detail,
         };
-        let view = get(name).ok_or_else(|| err("missing validated tensor".into()))?;
+        let view = (bind.source)(name).ok_or_else(|| err("missing validated tensor".into()))?;
         let info = view.info();
         if !info
             .shape
@@ -53,6 +76,7 @@ impl Packed {
             stride,
             rows,
             planes,
+            execution: bind.execution.cloned(),
         })
     }
 
@@ -72,13 +96,19 @@ impl Packed {
     }
 
     /// Borrow one plane of this bound tensor without decoding or reordering.
-    pub(super) fn q5_down_plane(&self, plane: usize) -> Option<kernels::q5_linked::PackedQ5Plane<'_>> {
+    pub(super) fn q5_down_plane(
+        &self,
+        plane: usize,
+    ) -> Option<kernels::q5_linked::PackedQ5Plane<'_>> {
         if plane >= self.planes {
             return None;
         }
         let plane_len = self.rows.checked_mul(self.stride)?;
         let start = plane.checked_mul(plane_len)?;
-        let bytes = self.view.bytes().get(start..start.checked_add(plane_len)?)?;
+        let bytes = self
+            .view
+            .bytes()
+            .get(start..start.checked_add(plane_len)?)?;
         kernels::q5_linked::PackedQ5Plane::checked(
             self.view.info().dtype,
             self.width,
@@ -129,16 +159,92 @@ impl Packed {
             Err(kernels::ActivationError::UnsupportedWeightDtype { .. }) => None,
             Err(e) => return Err(self.error(e.to_string())),
         };
-        let mut result = zeros(self.rows)?;
-        for (r, out) in result.iter_mut().enumerate() {
+        if let Some(execution) = &self.execution {
+            let tasks = execution.row_tasks(self.rows, self.stride);
+            if !tasks.is_empty() {
+                // Own everything that crosses the worker queue. Prepared quantized
+                // blocks move into the shared owner without another conversion.
+                let activation = Arc::new(match prepared {
+                    Some(prepared) => RowActivation::Prepared(prepared.into_owned()),
+                    None => RowActivation::Raw(input.to_vec()),
+                });
+                let jobs = tasks
+                    .into_iter()
+                    .map(|(worker, rows)| {
+                        let weights = self.serial_view();
+                        let activation = Arc::clone(&activation);
+                        (worker, move || {
+                            weights.dot_range(plane, rows, activation.borrowed())
+                        })
+                    })
+                    .collect();
+                let chunks = execution.run_indexed(jobs).map_err(|e| self.error(e))?;
+                let mut result = Vec::new();
+                result
+                    .try_reserve_exact(self.rows)
+                    .map_err(|_| CpuError::Allocation)?;
+                for chunk in chunks {
+                    result.extend(chunk?);
+                }
+                return Ok(result);
+            }
+        }
+        let input = match prepared.as_ref() {
+            Some(prepared) => RowInput::Prepared(prepared),
+            None => RowInput::Raw(input),
+        };
+        self.dot_range(plane, 0..self.rows, input)
+    }
+
+    // A job retains the tensor mapping, not the pool dispatching it.
+    pub(super) fn serial_view(&self) -> Self {
+        Self {
+            view: self.view.clone(),
+            width: self.width,
+            stride: self.stride,
+            rows: self.rows,
+            planes: self.planes,
+            execution: None,
+        }
+    }
+
+    fn dot_range(
+        &self,
+        plane: usize,
+        rows: std::ops::Range<usize>,
+        input: RowInput<'_>,
+    ) -> Result<Vec<f32>, CpuError> {
+        let mut result = zeros(rows.len())?;
+        let dtype = self.view.info().dtype;
+        for (r, out) in rows.zip(&mut result) {
             let row = self.bytes_at(r, plane)?;
-            *out = match prepared.as_ref() {
-                Some(prepared) => prepared.dot_row(row),
-                None => kernels::dot_row(dtype, row, input),
+            *out = match input {
+                RowInput::Prepared(prepared) => prepared.dot_row(row),
+                RowInput::Raw(input) => kernels::dot_row(dtype, row, input),
             }
             .map_err(|e| self.error(e.to_string()))?;
         }
         Ok(result)
+    }
+}
+
+enum RowActivation {
+    Prepared(kernels::PreparedInput<'static>),
+    Raw(Vec<f32>),
+}
+
+#[derive(Clone, Copy)]
+enum RowInput<'a> {
+    Prepared(&'a kernels::PreparedInput<'a>),
+    Raw(&'a [f32]),
+}
+
+impl RowActivation {
+    fn borrowed(&self) -> RowInput<'_> {
+        match self {
+            Self::Prepared(input) => RowInput::Prepared(input),
+            Self::Raw(input) => RowInput::Raw(input),
+        }
     }
 }
 

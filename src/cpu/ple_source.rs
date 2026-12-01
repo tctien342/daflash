@@ -4,7 +4,7 @@ use crate::manifest::TensorInfo;
 
 use super::{
     CpuError,
-    packed::{Packed, TensorSource},
+    packed::{Binding, Packed},
 };
 
 pub(super) enum TableSource<'a> {
@@ -21,12 +21,12 @@ pub(super) enum PleTable {
 
 impl PleTable {
     pub(super) fn load(
-        source: TensorSource<'_>,
+        source: Binding<'_>,
         table: TableSource<'_>,
         head_width: usize,
     ) -> Result<Self, CpuError> {
         match table {
-            TableSource::Mapped(t) => Ok(Self::Mapped(Packed::load(
+            TableSource::Mapped(t) => Ok(Self::Mapped(Packed::bind(
                 source,
                 &t.name,
                 &[head_width, t.shape[1] as usize],

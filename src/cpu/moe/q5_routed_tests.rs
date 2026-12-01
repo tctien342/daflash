@@ -4,7 +4,7 @@ use std::{cell::OnceCell, fs, io::Write, path::Path};
 
 use sha2::{Digest, Sha256};
 
-use super::Moe;
+use super::{Binding, Moe};
 use crate::{
     kernels::q5_linked::{
         PreTouchReason, Q5DownOutcome, Q5DownPolicy, q5_execution_counts, with_held_worker,
@@ -318,7 +318,7 @@ fn q5_routed_down_uses_live_post_silu_on_held_worker() {
         }
         Some(view)
     };
-    let moe = Moe::load(&source, 0, WIDTH, HIDDEN, 1, PLANES, 1).unwrap();
+    let moe = Moe::load(Binding::serial(&source), 0, WIDTH, HIDDEN, 1, PLANES, 1).unwrap();
     let bank = bound.get().unwrap();
     assert_eq!(bank.info().name, DOWN);
     assert_eq!(bank.info().dtype, DType::Q5_0);

@@ -1,9 +1,11 @@
 //! Softmax over all experts, normalized top-K and a separately gated shared expert.
 use crate::kernels::q5_linked::{Q5DownOutcome, Q5DownPolicy, offer_q5_down};
+use std::sync::Arc;
 
 use super::{
     CpuError, finite,
-    packed::{Packed, TensorSource},
+    numa::CpuExecution,
+    packed::{Binding, Packed},
     sigmoid, silu, zeros,
 };
 
@@ -17,6 +19,14 @@ struct Expert {
 }
 
 impl Expert {
+    fn serial_view(&self) -> Self {
+        Self {
+            gate: self.gate.serial_view(),
+            up: self.up.serial_view(),
+            down: self.down.serial_view(),
+        }
+    }
+
     fn run(
         &self,
         plane: usize,
@@ -57,11 +67,13 @@ pub(super) struct Moe {
     shared_router: Packed,
     shared: Expert,
     k: usize,
+    layer: usize,
+    execution: Option<Arc<CpuExecution>>,
 }
 
 impl Moe {
     pub(super) fn load(
-        source: TensorSource<'_>,
+        source: Binding<'_>,
         layer: usize,
         width: usize,
         hidden: usize,
@@ -70,7 +82,7 @@ impl Moe {
         k: usize,
     ) -> Result<Self, CpuError> {
         let get = |suffix, dims: &[usize]| {
-            Packed::load(source, &format!("blk.{layer}.ffn_{suffix}.weight"), dims)
+            Packed::bind(source, &format!("blk.{layer}.ffn_{suffix}.weight"), dims)
         };
         Ok(Self {
             router: get("gate_inp", &[width, count])?,
@@ -86,10 +98,17 @@ impl Moe {
                 down: get("down_shexp", &[shared, width])?,
             },
             k,
+            layer,
+            execution: source.execution.cloned(),
         })
     }
 
     pub(super) fn run(&self, x: &[f32]) -> Result<Vec<f32>, CpuError> {
+        if let Some(execution) = &self.execution {
+            if execution.worker_count() > 1 && self.k > 1 {
+                return self.run_workers(x, execution);
+            }
+        }
         self.run_inner(
             x,
             &Q5DownPolicy::portable(),
@@ -146,6 +165,41 @@ impl Moe {
         Ok(output)
     }
 
+    fn run_workers(&self, x: &[f32], execution: &CpuExecution) -> Result<Vec<f32>, CpuError> {
+        let selected = route(self.router.mv(x)?, self.k)?;
+        let input: Arc<[f32]> = Arc::from(x);
+        let jobs = selected
+            .iter()
+            .enumerate()
+            .map(|(ordinal, &(expert, _))| {
+                // Loan full expert planes, with no nested row dispatch from a pool worker.
+                let weights = self.routed.serial_view();
+                let input = Arc::clone(&input);
+                let worker = execution.expert_worker(self.layer, expert, ordinal);
+                (worker, move || {
+                    weights.run(
+                        expert,
+                        &input,
+                        Some(&Q5DownPolicy::portable()),
+                        #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+                        None,
+                    )
+                })
+            })
+            .collect();
+        let projected = execution
+            .run_indexed(jobs)
+            .map_err(|err| self.router.error(err))?;
+        let mut output = zeros(x.len())?;
+        // Pool completion order is not accumulation order. Apply exactly the
+        // original routed sequence, with the shared expert after the last one.
+        for ((_, weight), values) in selected.into_iter().zip(projected) {
+            add_weighted(&mut output, values?, weight);
+        }
+        self.add_shared(x, &mut output)?;
+        Ok(output)
+    }
+
     fn run_inner(
         &self,
         x: &[f32],
@@ -163,10 +217,13 @@ impl Moe {
                 #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
                 observe.as_deref_mut(),
             )?;
-            for (out, value) in output.iter_mut().zip(projected) {
-                *out += value * weight;
-            }
+            add_weighted(&mut output, projected, weight);
         }
+        self.add_shared(x, &mut output)?;
+        Ok(output)
+    }
+
+    fn add_shared(&self, x: &[f32], output: &mut [f32]) -> Result<(), CpuError> {
         let shared_gate = sigmoid(self.shared_router.mv(x)?[0]);
         let shared = self.shared.run(
             0,
@@ -175,10 +232,14 @@ impl Moe {
             #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
             None,
         )?;
-        for (out, value) in output.iter_mut().zip(shared) {
-            *out += value * shared_gate;
-        }
-        Ok(output)
+        add_weighted(output, shared, shared_gate);
+        Ok(())
+    }
+}
+
+fn add_weighted(output: &mut [f32], projected: Vec<f32>, weight: f32) {
+    for (out, value) in output.iter_mut().zip(projected) {
+        *out += value * weight;
     }
 }
 

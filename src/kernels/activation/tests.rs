@@ -13,7 +13,9 @@ fn encoded<'a>(prepared: &'a PreparedInput<'_>) -> &'a [u8] {
 fn f32_borrows_and_preserves_input_bits() {
     let input = [-0.0, f32::from_bits(1), f32::MAX];
     let prepared = prepare_projection_input(DType::F32, &input).unwrap();
-    assert!(matches!(prepared.values, Values::F32(x) if std::ptr::eq(x, &input[..])));
+    assert!(
+        matches!(&prepared.values, Values::F32(Cow::Borrowed(x)) if std::ptr::eq(*x, &input[..]))
+    );
     let packed = [1.0f32, -1.0, 0.125].map(f32::to_le_bytes).concat();
     // Three lanes have no vector body, so the prepared order is the raw one.
     assert_eq!(

@@ -4,6 +4,11 @@ use std::{fs, sync::atomic::AtomicU64};
 use sha2::{Digest, Sha256};
 
 use super::Packed;
+
+#[cfg(target_os = "linux")]
+use super::Binding;
+#[cfg(target_os = "linux")]
+use crate::cpu::numa::CpuExecution;
 use crate::{
     kernels::{ActivationError, dot_row, prepare_projection_input},
     loader::VerifiedShard,
@@ -130,5 +135,62 @@ fn packed_matvec_reuses_one_prepared_activation_and_falls_back_for_f16() {
             dot_row(DType::F16, row, &x).unwrap().to_bits(),
             "F16 keeps the plain row dot"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pooled_prepared_and_raw_planes_are_bit_identical() {
+    use std::sync::Arc;
+    let cpus = crate::cpu::numa::allowed_cpus().unwrap();
+    if cpus.len() < 2 {
+        return;
+    }
+    let workers = Arc::new(CpuExecution::single_node(&cpus[..2]).unwrap());
+    let many_rows = 1951;
+    let plane_count = 2;
+    let x = input();
+    let mut fixture = Gguf::default();
+    let shape = [WIDTH as u64, many_rows as u64, plane_count as u64];
+    // Repeat two distinct row values, then invert row order on alternate planes.
+    for (name, dtype, row_bytes, pair) in [
+        ("q8_0.weight", DType::Q8_0, Q8_0_ROW, q8_0_bytes()),
+        ("f16.weight", DType::F16, F16_ROW, f16_bytes()),
+    ] {
+        let data: Vec<_> = (0..many_rows * plane_count)
+            .flat_map(|i| {
+                let offset = (i % 2) * row_bytes;
+                pair[offset..offset + row_bytes].iter().copied()
+            })
+            .collect();
+        fixture.tensor(name, &shape, dtype, &data);
+    }
+    let shard = fixture.open();
+    let source = |name: &str| shard.tensor(name);
+    for name in ["q8_0.weight", "f16.weight"] {
+        let shape = [WIDTH, many_rows, plane_count];
+        let serial = Packed::load(&source, name, &shape).unwrap();
+        let pooled = Packed::bind(
+            Binding {
+                source: &source,
+                execution: Some(&workers),
+            },
+            name,
+            &shape,
+        )
+        .unwrap();
+        assert_eq!(workers.row_tasks(many_rows, pooled.stride).len(), 2);
+        for plane in 0..plane_count {
+            let want = serial.mv_plane(plane, &x).unwrap();
+            let got = pooled.mv_plane(plane, &x).unwrap();
+            assert!(
+                want.iter()
+                    .zip(&got)
+                    .all(|(l, r)| l.to_bits() == r.to_bits())
+            );
+            assert_eq!(want.len(), got.len());
+        }
+        assert!(pooled.mv_plane(plane_count, &x).is_err());
+        assert!(pooled.mv_plane(0, &x[..WIDTH - 1]).is_err());
     }
 }
