@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>DaFlash configuration</title>
+<!-- daflash-bundle:api -->
+<!-- daflash-bundle:style -->
+<link rel="stylesheet" href="/panel/panel.css">
+<!-- daflash-bundle:script -->
+<script src="/panel/panel.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#panel-main">Skip to configuration</a>
+<div id="panel" data-revision="" data-write-state="disconnected">
+
+  <header class="bar">
+    <div class="bar-id">
+      <p class="brand">DaFlash</p>
+      <h1>Configuration</h1>
+    </div>
+    <dl class="bar-state">
+      <div>
+        <dt>Write state</dt>
+        <dd id="panel-write-state" data-state="disconnected">disconnected</dd>
+      </div>
+      <div>
+        <dt>Active revision</dt>
+        <dd id="panel-revision" data-revision="">not read</dd>
+      </div>
+      <div>
+        <dt>Drafts</dt>
+        <dd><span id="panel-dirty" data-count="0">0</span> changed</dd>
+      </div>
+    </dl>
+  </header>
+
+  <section class="auth" aria-labelledby="panel-auth-title">
+    <h2 class="auth-title" id="panel-auth-title">Operator access</h2>
+    <form id="panel-token-form" class="auth-form" autocomplete="off">
+      <label for="panel-token">Operator token</label>
+      <p class="hint" id="panel-token-help">Pasted from the operator host. It stays in this page's memory and is never stored.</p>
+      <div class="auth-row">
+        <input id="panel-token" type="password" autocomplete="off"
+               spellcheck="false" aria-describedby="panel-token-help" required>
+        <button id="panel-connect" type="submit" class="btn">Connect</button>
+      </div>
+    </form>
+    <p class="auth-state" id="panel-connection" data-connected="false">Not connected</p>
+  </section>
+
+  <div class="banners">
+    <p class="banner banner-alert" id="panel-alert" role="alert" hidden></p>
+    <p class="banner banner-conflict" id="panel-conflict" role="status" hidden></p>
+    <p class="banner banner-notice" id="panel-notice" role="status" hidden></p>
+    <p class="banner banner-notice" id="panel-stale" role="status" hidden></p>
+  </div>
+
+  <div class="actions" role="group" aria-label="Configuration actions">
+    <button id="panel-refresh" type="button" class="btn">Refresh from engine</button>
+    <button id="panel-save" type="button" class="btn btn-primary" aria-disabled="true" disabled>Save changes</button>
+    <button id="panel-discard" type="button" class="btn btn-quiet">Discard drafts</button>
+    <p class="actions-note" id="panel-actions-note">Connect to read the engine configuration.</p>
+  </div>
+
+  <main id="panel-main" class="layout">
+    <nav class="toc" aria-label="Configuration groups">
+      <p class="toc-title">Groups</p>
+      <ul id="panel-groups"></ul>
+    </nav>
+
+    <div class="content">
+      <p class="empty" id="panel-empty">Nothing is rendered yet. Connect to read the schema, effective values and activation boundaries.</p>
+      <div id="panel-groups-content"></div>
+    </div>
+  </main>
+
+  <footer class="foot">
+    <p>Edits are validated, persisted and activated by the engine. This page reports what the engine returns and never assumes success.</p>
+    <p class="mono" id="panel-endpoint"></p>
+  </footer>
+</div>
+</body>
+</html>
