@@ -1,4 +1,4 @@
-//! API-01: bounded, single-request HTTP transport for the local Chat route.
+//! API-01/API-02: bounded, single-request HTTP transport for a selected local target.
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, TcpStream};
@@ -56,6 +56,22 @@ impl From<HttpError> for ReadFailure {
     }
 }
 
+pub(super) enum RequestTarget {
+    Chat,
+    #[cfg(test)]
+    ResponsesInputTokens,
+}
+
+impl RequestTarget {
+    fn path(self) -> &'static str {
+        match self {
+            Self::Chat => "/v1/chat/completions",
+            #[cfg(test)]
+            Self::ResponsesInputTokens => "/v1/responses/input_tokens",
+        }
+    }
+}
+
 pub(super) struct Connection<'a> {
     socket: TcpStream,
     shutdown: &'a AtomicBool,
@@ -80,7 +96,7 @@ impl<'a> Connection<'a> {
                 if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
     }
 
-    pub(super) fn read_chat_body(&mut self) -> Result<Vec<u8>, ReadFailure> {
+    pub(super) fn read_body(&mut self, target: RequestTarget) -> Result<Vec<u8>, ReadFailure> {
         let deadline = Instant::now() + READ_BUDGET;
         let mut buf = Vec::with_capacity(4096);
         let mut block = [0; 4096];
@@ -96,7 +112,7 @@ impl<'a> Connection<'a> {
                 break scan_from + offset + 4;
             }
         };
-        let length = parse_head(&buf[..head_end])?;
+        let length = parse_head(&buf[..head_end], target)?;
         let mut body = buf.split_off(head_end);
         if body.len() > length {
             return Err(HttpError::invalid("unexpected bytes after the request body").into());
@@ -191,7 +207,10 @@ impl<'a> Connection<'a> {
     }
 
     pub(super) fn json(&mut self, status: u16, value: &Value) -> io::Result<()> {
-        let body = value.to_string();
+        self.write_json(status, &value.to_string())
+    }
+
+    pub(super) fn write_json(&mut self, status: u16, body: &str) -> io::Result<()> {
         self.headers(status, "application/json", Some(body.len()))?;
         self.write(body.as_bytes())
     }
@@ -242,7 +261,7 @@ fn large_head() -> HttpError {
     )
 }
 
-fn parse_head(bytes: &[u8]) -> Result<usize, HttpError> {
+fn parse_head(bytes: &[u8], target: RequestTarget) -> Result<usize, HttpError> {
     if bytes.starts_with(b"\r\n")
         || bytes
             .iter()
@@ -279,7 +298,7 @@ fn parse_head(bytes: &[u8]) -> Result<usize, HttpError> {
             "unsupported_origin",
         ));
     }
-    if req.path != Some("/v1/chat/completions") {
+    if req.path != Some(target.path()) {
         return Err(HttpError::new(404, "route not found", "not_found"));
     }
     if req.method != Some("POST") {

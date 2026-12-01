@@ -1,5 +1,5 @@
 //! API-01/API-04 socket fixtures using the real slot pool and a test-only engine.
-use super::Server;
+use super::{Binding, BoundChat, Server, responses_count::SelectedTextCount};
 use crate::request::{
     ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Generation, Role, StartError,
 };
@@ -115,10 +115,16 @@ struct Fixture {
 impl Fixture {
     fn new(engine: Arc<FixtureEngine>) -> Self {
         let server = Server::bind("127.0.0.1:0".parse().unwrap(), engine).unwrap();
-        let addr = server.local_addr().unwrap();
+        Self::spawn(server.local_addr().unwrap(), move |stop| server.serve(stop))
+    }
+
+    fn spawn(
+        addr: SocketAddr,
+        serve: impl FnOnce(&AtomicBool) -> std::io::Result<()> + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&stop);
-        let worker = thread::spawn(move || server.serve(&signal));
+        let worker = thread::spawn(move || serve(&signal));
         Self {
             addr,
             stop,
@@ -369,6 +375,166 @@ fn rejects_unsupported_fields_and_http_before_admission() {
     }
     assert_eq!(engine.starts.load(Ordering::Relaxed), 0);
     assert!(Server::bind("0.0.0.0:0".parse().unwrap(), engine).is_err());
+}
+
+#[test]
+fn responses_input_tokens_is_explicit_bounded_and_no_admission() {
+    use crate::{model::text_chat_tokenizer, serving::MODEL};
+
+    struct StartSpy(AtomicUsize);
+    impl ChatEngine for StartSpy {
+        fn start(&self, _req: ChatRequest) -> Result<Generation, StartError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(StartError::Unavailable("unexpected Chat start".into()))
+        }
+    }
+
+    const PATH: &str = "/v1/responses/input_tokens";
+    const TEXT: &str = r#"{"input":" \taaa\n"}"#;
+    const GOLDEN: &str = r#"{"object":"response.input_tokens","input_tokens":239}"#;
+    fn count_request(body: &str) -> String {
+        format!(
+            "POST {PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    }
+    fn json_response(response: &str, status: u16) -> &str {
+        let (head, payload) = split(response, status);
+        assert!(head.lines().any(|line| line == "Content-Type: application/json"));
+        assert!(head.lines().any(|line| line == "Cache-Control: no-store"));
+        assert!(head.lines().any(|line| line == "Connection: close"));
+        let length = format!("Content-Length: {}", payload.len());
+        assert!(head.lines().any(|line| line == length));
+        assert_eq!(head.lines().any(|line| line == "Allow: POST"), status == 405);
+        payload
+    }
+    fn reject(server: &Fixture, raw: &str, status: u16, code: &str) {
+        let response = server.raw(raw);
+        let error: Value = serde_json::from_str(json_response(&response, status)).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error", "{raw:.180}");
+        assert_eq!(error["error"]["code"], code, "{raw:.180}");
+        assert!(error.get("input_tokens").is_none());
+        assert!(error.get("object").is_none());
+    }
+
+    let spy = Arc::new(StartSpy(AtomicUsize::new(0)));
+    let chat = Server::bind("127.0.0.1:0".parse().unwrap(), spy.clone()).unwrap();
+    let mut chat = Fixture::spawn(chat.local_addr().unwrap(), move |stop| chat.serve(stop));
+
+    let selected = Arc::new(SelectedTextCount::new(MODEL, text_chat_tokenizer()));
+    let bound = BoundChat::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let context = Arc::clone(&selected);
+    let mut count = Fixture::spawn(bound.local_addr().unwrap(), move |stop| {
+        bound.serve_bound(Binding::Count(&context), stop)
+    });
+
+    let raw = count_request(TEXT);
+    // Both requests are complete and valid for the other route. Isolation is
+    // proved by not_found, not by a schema failure from the wrong handler.
+    reject(&chat, &raw, 404, "not_found");
+    let valid_chat = json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello?"}]});
+    reject(&count, &request(&valid_chat, ""), 404, "not_found");
+    assert_eq!(spy.0.load(Ordering::SeqCst), 0);
+    assert_eq!(selected.counts(), (0, 0));
+
+    let mut rejected_heads = 0;
+    for target in [
+        "/v1/responses",
+        "/v1/responses/input_tokens?x=1",
+        "/v1/responses/input_tokens/",
+        "/v1/messages/count_tokens",
+    ] {
+        reject(&count, &raw.replace(PATH, target), 404, "not_found");
+        assert_eq!(selected.counts(), (0, 0), "{target}");
+        rejected_heads += 1;
+    }
+    for (request, status, code) in [
+        (
+            "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\n\r\n".to_owned(),
+            404,
+            "not_found",
+        ),
+        (
+            format!("GET {PATH} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            405,
+            "method_not_allowed",
+        ),
+        (
+            raw.replace(PATH, "/v1/responses")
+                .replace("Host: localhost", "Host: example.invalid"),
+            403,
+            "invalid_host",
+        ),
+        (
+            raw.replace(PATH, "/v1/responses")
+                .replace("Host: localhost", "Host: localhost\r\nOrigin: http://localhost"),
+            403,
+            "unsupported_origin",
+        ),
+        (raw.replace("Content-Length:", "X-Length:"), 411, "length_required"),
+        (
+            format!("POST {PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1048577\r\n\r\n"),
+            413,
+            "body_too_large",
+        ),
+    ] {
+        reject(&count, &request, status, code);
+        assert_eq!(selected.counts(), (0, 0), "{request:.180}");
+        rejected_heads += 1;
+    }
+
+    let rejected_bodies = [
+        (
+            r#"{"input":[{"role":"user","content":[{"type":"input_text","text":"aaa"}]}]}"#,
+            400,
+            "invalid_request",
+        ),
+        (r#"[null,"aaa"]"#, 400, "invalid_request"),
+        (r#"{"input":"aaa","input":"aaa"}"#, 400, "invalid_request"),
+        (
+            r#"{"model":null,"model":"qwen3.8-flash-next","input":"aaa"}"#,
+            400,
+            "invalid_request",
+        ),
+        (r#"{"model":17,"input":"aaa"}"#, 400, "invalid_request"),
+        (r#"{"input":"aaa","routing":"other"}"#, 400, "invalid_request"),
+        (r#"{"input":"aaa","stream":true}"#, 400, "invalid_request"),
+        (r#"{"input":"aaa","context_limit":1024}"#, 400, "invalid_request"),
+        (r#"{"model":"other","input":"aaa"}"#, 404, "model_not_found"),
+        (r#"{"model":"qwen3.8-flash-next-256k","input":"aaa"}"#, 404, "model_not_found"),
+        (r#"{"model":"qwen3.8-flash-next-512k","input":"aaa"}"#, 404, "model_not_found"),
+        (r#"{"model":"qwen3.8-flash-next-1M","input":"aaa"}"#, 404, "model_not_found"),
+    ];
+    for (i, (body, status, code)) in rejected_bodies.iter().copied().enumerate() {
+        reject(&count, &count_request(body), status, code);
+        assert_eq!(selected.counts(), (i + 1, 0), "{body}");
+    }
+
+    let exact = format!(r#"{{"model":"{MODEL}","input":" \taaa\n"}}"#);
+    let accepted = [
+        raw,
+        count_request(" \t\r\n{\"model\":null,\"input\":\" \\taaa\\n\"}"),
+        count_request(&exact),
+    ];
+    for (i, request) in accepted.iter().enumerate() {
+        assert_eq!(json_response(&count.raw(request), 200), GOLDEN);
+        assert_eq!(selected.counts(), (rejected_bodies.len() + i + 1, i + 1));
+    }
+
+    // serve returns only after all its connection workers have been reaped.
+    chat.stop();
+    count.stop();
+    assert_eq!(spy.0.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        selected.counts(),
+        (rejected_bodies.len() + accepted.len(), accepted.len())
+    );
+    println!(
+        "joined both listeners; opposite-route rejects=2, HTTP rejects={rejected_heads}, body rejects={}, count entries={}, renders={}, Chat starts=0",
+        rejected_bodies.len(),
+        selected.counts().0,
+        selected.counts().1
+    );
 }
 
 #[test]
