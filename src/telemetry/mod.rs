@@ -1,22 +1,32 @@
-//! Bounded observations for offline commit-frontier replay (OPS-01–04, SLT-03/04).
+//! Telemetry. [`stats`] is the only live producer; the commit-frontier
+//! journal, its replay and its fixtures beside it stay test-only.
 
+pub(crate) mod stats;
+
+#[cfg(test)]
 use std::num::{NonZeroU64, NonZeroUsize};
 
+#[cfg(test)]
 mod cpu_budget;
+#[cfg(test)]
 mod log_store;
+#[cfg(test)]
 mod replay;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 type Seq = NonZeroU64;
 
 /// Capture-local worker identity, not a host, device, or user identifier.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Worker {
     id: usize,
     generation: Seq,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Lease {
     slot: usize,
@@ -24,12 +34,14 @@ struct Lease {
     worker: Worker,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Attempt {
     lease: Lease,
     seq: Seq,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Completion {
     /// A decided output passed the owning compute boundary.
@@ -40,6 +52,7 @@ enum Completion {
     Rejected,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
     WorkerReady(Worker),
@@ -64,21 +77,25 @@ enum Event {
     Retire(Lease),
 }
 
+#[cfg(test)]
 struct Journal {
     cap: NonZeroUsize,
     capture: Capture,
 }
 
+#[cfg(test)]
 struct Capture {
     offered: usize,
     records: Vec<Record>,
 }
 
+#[cfg(test)]
 struct Record {
     ordinal: usize,
     event: Event,
 }
 
+#[cfg(test)]
 impl Journal {
     fn new(cap: NonZeroUsize) -> Self {
         Self {
