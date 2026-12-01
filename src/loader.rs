@@ -17,6 +17,10 @@ pub(crate) mod ple_backing;
 pub(crate) mod ple_io;
 #[cfg(test)]
 mod ple_qa;
+#[cfg(test)]
+pub(crate) mod verified_revision;
+#[cfg(test)]
+pub(crate) use verified_revision::VerifiedRevision;
 
 #[cfg(test)]
 mod tests;
