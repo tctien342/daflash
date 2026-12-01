@@ -141,6 +141,30 @@ impl<D, E> Channel<D, E> {
         Ok(Step { owner, sequence })
     }
 
+    #[cfg(test)]
+    pub(super) fn issue_install(
+        &self,
+        current: Step,
+        offered: Step,
+        same_binding: bool,
+        issued: &mut bool,
+    ) -> Result<(), super::InstallRefusal> {
+        use super::InstallRefusal;
+        let s = self.state.lock().unwrap();
+        if !s.active(current.owner) || s.in_flight != Some(current.sequence) {
+            return Err(InstallRefusal::Detached);
+        }
+        if !same_binding || offered.owner != current.owner || offered.sequence != current.sequence {
+            return Err(InstallRefusal::StaleGrant);
+        }
+        if *issued {
+            return Err(InstallRefusal::AlreadyIssued);
+        }
+        // This is ordered against detach by the same guard as reserve/complete.
+        *issued = true;
+        Ok(())
+    }
+
     pub(super) fn complete(&self, step: Step) -> Result<(), SlotCancelled> {
         let mut s = self.state.lock().unwrap();
         if s.owner != step.owner || s.in_flight != Some(step.sequence) {

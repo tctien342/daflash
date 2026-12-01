@@ -4,3 +4,5 @@ __pycache__/
 .DS_Store
 /.local/
 /.pi/
+
+/tests/fixtures/mod04/*.gguf
