@@ -24,6 +24,15 @@ const FINAL: usize = 112;
 const IDS: [u32; 7] = [0, 1, 2, 1, 3, 1, 1];
 const P7_HASH: &str = "578bcf72e22d749334b5f3314b26cdcf00cb6a6aa08ca7b176cfbe4fcfbfb31e";
 
+fn fixture_inputs() -> (PathBuf, Value) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mod04");
+    let bytes =
+        std::fs::read(root.join("expectations.json")).expect("read independent MOD-04 oracle");
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), P7_HASH);
+    let oracle = serde_json::from_slice(&bytes).expect("parse authenticated MOD-04 oracle");
+    (root, oracle)
+}
+
 struct Fixture {
     label: &'static str,
     file: &'static str,
@@ -643,12 +652,7 @@ fn p2_detached(root: &Path, oracle: &Value) {
 
 #[test]
 fn moe_p2_seal_restore_continues_to_p7_without_replay() {
-    let fixture =
-        PathBuf::from(std::env::var_os("DAFLASH_MOD04_FIXTURE_DIR").expect("pinned GGUF root"));
-    let p7 = std::env::var_os("DAFLASH_MOD04_P7_EXPECTATIONS").expect("pinned p2/p7 JSON path");
-    let bytes = std::fs::read(p7).unwrap();
-    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), P7_HASH);
-    let oracle: Value = serde_json::from_slice(&bytes).unwrap();
+    let (fixture, oracle) = fixture_inputs();
     assert_eq!(oracle["consumed_ids"], serde_json::json!(IDS));
     assert_eq!(oracle["restore_only_suffix"], serde_json::json!(&IDS[2..]));
     p2_success(&fixture, &A, &oracle);
@@ -956,12 +960,7 @@ fn retained_arm(root: &Path, oracle: &Value, arm: RetainedArm) {
 
 #[test]
 fn retained_p2_install_uses_current_grant_and_preserves_custody() {
-    let root =
-        PathBuf::from(std::env::var_os("DAFLASH_MOD04_FIXTURE_DIR").expect("pinned GGUF root"));
-    let p7 = std::env::var_os("DAFLASH_MOD04_P7_EXPECTATIONS").expect("pinned p2/p7 JSON path");
-    let bytes = std::fs::read(p7).expect("read independent oracle");
-    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), P7_HASH);
-    let oracle: Value = serde_json::from_slice(&bytes).unwrap();
+    let (root, oracle) = fixture_inputs();
     assert_eq!(oracle["consumed_ids"], serde_json::json!(IDS));
     for arm in [
         RetainedArm::Success,
@@ -976,12 +975,7 @@ fn retained_p2_install_uses_current_grant_and_preserves_custody() {
 
 #[test]
 fn ready_moe_materializes_and_commits_before_drain() {
-    let fixture =
-        PathBuf::from(std::env::var_os("DAFLASH_MOD04_FIXTURE_DIR").expect("pinned GGUF root"));
-    let p7 = std::env::var_os("DAFLASH_MOD04_P7_EXPECTATIONS").expect("pinned p7 JSON path");
-    let bytes = std::fs::read(p7).unwrap();
-    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), P7_HASH);
-    let oracle: Value = serde_json::from_slice(&bytes).unwrap();
+    let (fixture, oracle) = fixture_inputs();
     assert_eq!(oracle["sampled_ids"], serde_json::json!([1, 1]));
     assert_eq!(oracle["consumed_ids"], serde_json::json!(IDS));
     assert_eq!(oracle["emitted_text"], "aa");
