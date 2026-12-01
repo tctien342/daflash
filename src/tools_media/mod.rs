@@ -1,5 +1,12 @@
 //! Internal consumer of private frames already classified by the slot and grammar.
 mod arguments;
+mod calculator;
+mod datetime;
+mod execution;
+#[cfg(test)]
+mod execution_tests;
+mod helpers;
+mod journal;
 #[cfg(test)]
 mod tests;
 
