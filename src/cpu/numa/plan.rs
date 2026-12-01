@@ -58,10 +58,10 @@ pub(crate) struct DenseSpec {
     pub rows: u64,
     /// Bytes per row, as the bound view already computes it.
     pub row_bytes: u64,
-    /// Distance from the first row to its page boundary: `address % page` of the mapped
-    /// tensor. With a non-zero phase only row offsets at `phase + rows * row_bytes ≡ 0`
-    /// start a page, and those are the only interior cuts this plan will make.
-    pub start_phase: u64,
+    /// `Some(address % page)` requires page-aligned cuts in a shared
+    /// mapping. `None` allows every row boundary: each private arena owns
+    /// its destination pages independently of the source alignment.
+    pub start_phase: Option<u64>,
 }
 
 /// A whole-row block of one dense tensor with exactly one home.
@@ -80,8 +80,8 @@ pub(crate) struct DensePlacement {
     pub index: usize,
     pub rows: u64,
     pub row_bytes: u64,
-    pub start_phase: u64,
-    /// Every interior cut lies on a page boundary of the mapped address.
+    pub start_phase: Option<u64>,
+    /// A shared layout whose interior cuts lie on page boundaries.
     pub page_aligned: bool,
     pub intervals: Vec<RowInterval>,
 }
@@ -552,9 +552,8 @@ impl PlacementPlan {
     }
 }
 
-/// Split one dense tensor by rows in proportion to node bandwidth, cutting only where a
-/// row starts a page. A tensor too small to cut on a page boundary stays whole on the
-/// highest-bandwidth node, because a half-page split would make two homes share a page.
+/// Split one dense tensor by rows in proportion to node bandwidth. Shared
+/// mappings need page boundaries; distinct private arenas need only row cuts.
 fn split_dense(
     index: usize,
     spec: &DenseSpec,
@@ -562,7 +561,8 @@ fn split_dense(
     bandwidth_total: u128,
     page: u64,
 ) -> Result<DensePlacement, PlanError> {
-    if spec.rows == 0 || spec.row_bytes == 0 || spec.start_phase >= page {
+    if spec.rows == 0 || spec.row_bytes == 0 || spec.start_phase.is_some_and(|phase| phase >= page)
+    {
         return Err(PlanError::BadDense { index });
     }
     let total_bytes = spec
@@ -583,7 +583,11 @@ fn split_dense(
                 continue; // too few rows left to give this node a block
             }
             let aim = (total_bytes as u128 * cumulative_bandwidth / bandwidth_total) as u64;
-            match aligned_cut(spec, page, aim, first_row, spec.rows - reserve) {
+            let cut = match spec.start_phase {
+                Some(phase) => aligned_cut(spec, phase, page, aim, first_row, spec.rows - reserve),
+                None => Some((aim / spec.row_bytes).clamp(first_row + 1, spec.rows - reserve)),
+            };
+            match cut {
                 Some(row) => row,
                 None => continue, // this node's share folds into the next one
             }
@@ -605,8 +609,10 @@ fn split_dense(
         });
         first_row = end_row;
     }
-    let page_aligned = intervals.iter().skip(1).all(|interval| {
-        (spec.start_phase as u128 + interval.start_byte as u128).is_multiple_of(page as u128)
+    let page_aligned = spec.start_phase.is_some_and(|phase| {
+        intervals.iter().skip(1).all(|interval| {
+            (phase as u128 + interval.start_byte as u128).is_multiple_of(page as u128)
+        })
     });
     Ok(DensePlacement {
         index,
@@ -620,15 +626,21 @@ fn split_dense(
 
 /// The largest row at or below `aim` bytes, above `first_row`, and not past `max_row`,
 /// whose start lies on a page boundary of the mapped address.
-fn aligned_cut(spec: &DenseSpec, page: u64, aim: u64, first_row: u64, max_row: u64) -> Option<u64> {
+fn aligned_cut(
+    spec: &DenseSpec,
+    phase: u64,
+    page: u64,
+    aim: u64,
+    first_row: u64,
+    max_row: u64,
+) -> Option<u64> {
     let gcd = gcd(spec.row_bytes, page);
-    if !spec.start_phase.is_multiple_of(gcd) {
+    if !phase.is_multiple_of(gcd) {
         return None; // no row can start a page for this mapping
     }
     let stride = page / gcd;
     let mut remainder = 0u64;
-    while !(spec.start_phase as u128 + remainder as u128 * spec.row_bytes as u128)
-        .is_multiple_of(page as u128)
+    while !(phase as u128 + remainder as u128 * spec.row_bytes as u128).is_multiple_of(page as u128)
     {
         remainder += 1;
         if remainder >= stride {
@@ -728,7 +740,7 @@ mod tests {
         let dense = [DenseSpec {
             rows: 1024,
             row_bytes: 64,
-            start_phase: 0,
+            start_phase: Some(0),
         }];
         let plan = plan(&nodes, &[], &dense, &[], 0, 4096).unwrap();
         let placement = &plan.dense()[0];
@@ -754,13 +766,35 @@ mod tests {
     }
 
     #[test]
+    fn private_arena_splits_at_whole_rows_even_off_page_grid() {
+        let nodes = [node(1, 1 << 30), node(1, 1 << 30)];
+        let dense = [DenseSpec {
+            rows: 22,
+            row_bytes: 88,
+            start_phase: None,
+        }];
+        let plan = plan(&nodes, &[], &dense, &[], 0, 4096).unwrap();
+        let ranges = &plan.dense()[0].intervals;
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(
+            (ranges[0].node, ranges[0].first_row, ranges[0].end_row),
+            (0, 0, 11)
+        );
+        assert_eq!(
+            (ranges[1].node, ranges[1].first_row, ranges[1].end_row),
+            (1, 11, 22)
+        );
+        assert_eq!(ranges[1].start_byte, 968);
+    }
+
+    #[test]
     fn unaligned_mapping_phase_offset_keeps_interior_cuts_page_exact() {
         let nodes = [node(1, 1 << 30), node(1, 1 << 30)];
         // Row starts are page-aligned when 64 + r * 64 is a multiple of 4096.
         let dense = [DenseSpec {
             rows: 512,
             row_bytes: 64,
-            start_phase: 64,
+            start_phase: Some(64),
         }];
         let plan = plan(&nodes, &[], &dense, &[], 0, 4096).unwrap();
         let placement = &plan.dense()[0];
@@ -768,7 +802,7 @@ mod tests {
         assert_eq!(placement.intervals.len(), 2);
         for interval in placement.intervals.iter().skip(1) {
             assert_eq!(
-                (placement.start_phase + interval.start_byte) % 4096,
+                (placement.start_phase.unwrap() + interval.start_byte) % 4096,
                 0,
                 "cut at row {}",
                 interval.first_row
@@ -782,7 +816,7 @@ mod tests {
         let dense = [DenseSpec {
             rows: 512,
             row_bytes: 64,
-            start_phase: 36, // 36 is not a multiple of gcd(64, 4096) == 64
+            start_phase: Some(36), // 36 is not a multiple of gcd(64, 4096) == 64
         }];
         let plan = plan(&nodes, &[], &dense, &[], 0, 4096).unwrap();
         let placement = &plan.dense()[0];
@@ -797,7 +831,7 @@ mod tests {
         let dense = [DenseSpec {
             rows: 40,
             row_bytes: 96,
-            start_phase: 0,
+            start_phase: Some(0),
         }];
         let plan = plan(&nodes, &[], &dense, &[], 0, 4096).unwrap();
         let placement = &plan.dense()[0];
@@ -811,7 +845,7 @@ mod tests {
         let dense = [DenseSpec {
             rows: 256,
             row_bytes: 64,
-            start_phase: 0,
+            start_phase: Some(0),
         }];
         let plan = plan(&nodes, &[], &dense, &[600, 600, 400], 1_000, 4096).unwrap();
         assert_eq!(
@@ -876,7 +910,7 @@ mod tests {
         let dense = [DenseSpec {
             rows: 128,
             row_bytes: 64,
-            start_phase: 0,
+            start_phase: Some(0),
         }];
         let plan = plan(&nodes, &experts, &dense, &[], 0, 4096).unwrap();
         let touch = plan.first_touch();
@@ -978,7 +1012,7 @@ mod tests {
                 &[DenseSpec {
                     rows: 2,
                     row_bytes: 64,
-                    start_phase: 0
+                    start_phase: Some(0)
                 }],
                 &[],
                 0,
@@ -998,7 +1032,7 @@ mod tests {
                 &[DenseSpec {
                     rows: 0,
                     row_bytes: 64,
-                    start_phase: 0
+                    start_phase: Some(0)
                 }],
                 &[],
                 0,
@@ -1016,7 +1050,7 @@ mod tests {
         let dense = [DenseSpec {
             rows: 256,
             row_bytes: 64,
-            start_phase: 0,
+            start_phase: Some(0),
         }];
         let plan = plan(&nodes, &experts, &dense, &[8], 1 << 20, 4096).unwrap();
         assert_eq!(plan.dense()[0].intervals.len(), 1);

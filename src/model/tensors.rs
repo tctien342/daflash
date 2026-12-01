@@ -70,7 +70,7 @@ const PLE: &[Descriptor] = &[
     ("ple_norm_query.weight", &[10240], F32),
 ];
 
-pub(super) fn each(
+pub(crate) fn each(
     mut visit: impl FnMut(&str, &[u64], u32) -> Result<(), String>,
 ) -> Result<(), String> {
     for &(name, shape, dtype) in GLOBAL {

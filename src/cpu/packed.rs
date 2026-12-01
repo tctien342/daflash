@@ -1,9 +1,13 @@
 //! Packed, row-major views over a validated QfnPack (GGML dimension zero is contiguous).
 use crate::{kernels, loader::TensorView};
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-use super::{CpuError, numa::CpuExecution, zeros};
+use super::{
+    CpuError,
+    numa::{CpuExecution, homed::TensorHomes},
+    zeros,
+};
 
 pub(super) type TensorSource<'a> = &'a dyn Fn(&str) -> Option<TensorView>;
 
@@ -11,6 +15,7 @@ pub(super) type TensorSource<'a> = &'a dyn Fn(&str) -> Option<TensorView>;
 pub(super) struct Binding<'a> {
     pub(super) source: TensorSource<'a>,
     pub(super) execution: Option<&'a Arc<CpuExecution>>,
+    pub(super) homes: Option<&'a BTreeMap<String, Arc<TensorHomes>>>,
 }
 
 impl<'a> Binding<'a> {
@@ -18,6 +23,7 @@ impl<'a> Binding<'a> {
         Self {
             source,
             execution: None,
+            homes: None,
         }
     }
 }
@@ -29,6 +35,7 @@ pub(super) struct Packed {
     rows: usize,
     planes: usize,
     execution: Option<Arc<CpuExecution>>,
+    homes: Option<Arc<TensorHomes>>,
 }
 
 impl Packed {
@@ -77,6 +84,7 @@ impl Packed {
             rows,
             planes,
             execution: bind.execution.cloned(),
+            homes: bind.homes.and_then(|homes| homes.get(name).cloned()),
         })
     }
 
@@ -91,8 +99,17 @@ impl Packed {
         if row >= self.rows || plane >= self.planes {
             return Err(self.error(format!("row {row}, plane {plane} out of bounds")));
         }
-        let start = (plane * self.rows + row) * self.stride;
-        Ok(&self.view.bytes()[start..start + self.stride])
+        Ok(match self.homes.as_deref() {
+            Some(TensorHomes::Dense(homes)) => {
+                let home = &homes[homes.partition_point(|home| home.rows.end <= row)];
+                let start = (row - home.rows.start) * self.stride;
+                home.slice.bytes(start..start + self.stride)
+            }
+            _ => {
+                let start = row * self.stride;
+                &self.plane_bytes(plane)[start..start + self.stride]
+            }
+        })
     }
 
     /// Borrow one plane of this bound tensor without decoding or reordering.
@@ -103,12 +120,7 @@ impl Packed {
         if plane >= self.planes {
             return None;
         }
-        let plane_len = self.rows.checked_mul(self.stride)?;
-        let start = plane.checked_mul(plane_len)?;
-        let bytes = self
-            .view
-            .bytes()
-            .get(start..start.checked_add(plane_len)?)?;
+        let bytes = self.plane_bytes(plane);
         kernels::q5_linked::PackedQ5Plane::checked(
             self.view.info().dtype,
             self.width,
@@ -116,6 +128,22 @@ impl Packed {
             self.stride,
             bytes,
         )
+    }
+
+    fn plane_bytes(&self, plane: usize) -> &[u8] {
+        let plane_len = self.rows * self.stride;
+        if let Some(TensorHomes::Experts(planes)) = self.homes.as_deref() {
+            return planes[plane].bytes(0..plane_len);
+        }
+        let start = plane * plane_len;
+        &self.view.bytes()[start..start + plane_len]
+    }
+
+    pub(super) fn expert_home(&self, plane: usize) -> Option<usize> {
+        match self.homes.as_deref()? {
+            TensorHomes::Experts(planes) => planes.get(plane).map(|p| p.pool),
+            TensorHomes::Dense(_) => None,
+        }
     }
 
     pub(super) fn read_row_into(&self, row: usize, output: &mut [f32]) -> Result<(), CpuError> {
@@ -160,7 +188,15 @@ impl Packed {
             Err(e) => return Err(self.error(e.to_string())),
         };
         if let Some(execution) = &self.execution {
-            let tasks = execution.row_tasks(self.rows, self.stride);
+            let tasks = match self.homes.as_deref() {
+                Some(TensorHomes::Dense(homes)) => homes
+                    .iter()
+                    .flat_map(|home| {
+                        execution.node_row_tasks(home.slice.pool, home.rows.clone(), self.stride)
+                    })
+                    .collect(),
+                _ => execution.row_tasks(self.rows, self.stride),
+            };
             if !tasks.is_empty() {
                 // Own everything that crosses the worker queue. Prepared quantized
                 // blocks move into the shared owner without another conversion.
@@ -205,6 +241,7 @@ impl Packed {
             rows: self.rows,
             planes: self.planes,
             execution: None,
+            homes: self.homes.clone(),
         }
     }
 
@@ -214,10 +251,26 @@ impl Packed {
         rows: std::ops::Range<usize>,
         input: RowInput<'_>,
     ) -> Result<Vec<f32>, CpuError> {
+        if plane >= self.planes || rows.end > self.rows {
+            return Err(self.error(format!("plane {plane}, rows {rows:?} out of bounds")));
+        }
         let mut result = zeros(rows.len())?;
         let dtype = self.view.info().dtype;
-        for (r, out) in rows.zip(&mut result) {
-            let row = self.bytes_at(r, plane)?;
+        // Each dispatched dense range and each expert plane is contiguous.
+        let weights = match self.homes.as_deref() {
+            Some(TensorHomes::Dense(homes)) => {
+                let home = homes
+                    .get(homes.partition_point(|home| home.rows.end <= rows.start))
+                    .filter(|home| rows.end <= home.rows.end)
+                    .ok_or_else(|| self.error("dense work crosses a home boundary"))?;
+                home.slice.bytes(
+                    (rows.start - home.rows.start) * self.stride
+                        ..(rows.end - home.rows.start) * self.stride,
+                )
+            }
+            _ => &self.plane_bytes(plane)[rows.start * self.stride..rows.end * self.stride],
+        };
+        for (row, out) in weights.chunks_exact(self.stride).zip(&mut result) {
             *out = match input {
                 RowInput::Prepared(prepared) => prepared.dot_row(row),
                 RowInput::Raw(input) => kernels::dot_row(dtype, row, input),

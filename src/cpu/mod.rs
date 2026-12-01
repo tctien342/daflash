@@ -363,6 +363,29 @@ impl<'a> QfnCpu<'a> {
             Binding {
                 source: &|name| pack.tensor(name),
                 execution: Some(&execution),
+                homes: None,
+            },
+        )
+    }
+
+    /// Bind a layout constructed from this pack. The executor must cover
+    /// the same node IDs in plan order, even when using fewer cores per node.
+    pub fn with_homed_execution(
+        weights: &numa::HomedWeights<'a>,
+        execution: Arc<CpuExecution>,
+    ) -> Result<Self, CpuError> {
+        if execution.nodes() != Some(weights.nodes.as_slice()) {
+            return Err(CpuError::Graph("CPU pools do not match the weight homes"));
+        }
+        let pack = weights.pack;
+        let schema = pack.schema();
+        Self::bind_with_table(
+            &schema.config,
+            TableSource::Mapped(&schema.native_ple),
+            Binding {
+                source: &|name| pack.tensor(name),
+                execution: Some(&execution),
+                homes: Some(&weights.tensors),
             },
         )
     }

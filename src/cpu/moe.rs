@@ -67,7 +67,6 @@ pub(super) struct Moe {
     shared_router: Packed,
     shared: Expert,
     k: usize,
-    layer: usize,
     execution: Option<Arc<CpuExecution>>,
 }
 
@@ -98,14 +97,15 @@ impl Moe {
                 down: get("down_shexp", &[shared, width])?,
             },
             k,
-            layer,
             execution: source.execution.cloned(),
         })
     }
 
     pub(super) fn run(&self, x: &[f32]) -> Result<Vec<f32>, CpuError> {
         if let Some(execution) = &self.execution {
-            if execution.worker_count() > 1 && self.k > 1 {
+            if execution.worker_count() > 1
+                && (self.k > 1 || self.routed.gate.expert_home(0).is_some())
+            {
                 return self.run_workers(x, execution);
             }
         }
@@ -168,6 +168,7 @@ impl Moe {
     fn run_workers(&self, x: &[f32], execution: &CpuExecution) -> Result<Vec<f32>, CpuError> {
         let selected = route(self.router.mv(x)?, self.k)?;
         let input: Arc<[f32]> = Arc::from(x);
+        let mut lanes = vec![0; execution.pool_count()];
         let jobs = selected
             .iter()
             .enumerate()
@@ -175,7 +176,15 @@ impl Moe {
                 // Loan full expert planes, with no nested row dispatch from a pool worker.
                 let weights = self.routed.serial_view();
                 let input = Arc::clone(&input);
-                let worker = execution.expert_worker(self.layer, expert, ordinal);
+                let home = self.routed.gate.expert_home(expert);
+                let ordinal = if let Some(pool) = home {
+                    let lane = lanes[pool];
+                    lanes[pool] += 1;
+                    lane
+                } else {
+                    ordinal
+                };
+                let worker = execution.expert_worker(home, ordinal);
                 (worker, move || {
                     weights.run(
                         expert,

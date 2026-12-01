@@ -1,11 +1,14 @@
 //! DEV-02: explicit CPU row execution. A session never changes its execution plan mid-step.
 
+mod arena;
+pub(super) mod homed;
 mod placement;
 mod plan;
 mod pool;
 pub mod probe;
 pub mod topology;
 
+pub use homed::{HomeNode, HomedWeights, HomingPlan};
 use pool::Pool;
 #[cfg(test)]
 pub(super) use pool::allowed_cpus;
@@ -17,6 +20,7 @@ pub struct CpuExecution {
     pools: Vec<Pool>,
     worker_starts: Vec<usize>,
     workers: usize,
+    nodes: Option<Vec<u32>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -67,7 +71,36 @@ impl CpuExecution {
             pools,
             worker_starts,
             workers,
+            nodes: None,
         })
+    }
+
+    /// Pin each pool to CPUs belonging to its Linux node. The order is the
+    /// index space of the matching homing plan, not weight acquisition order.
+    pub fn on_nodes(groups: &[(u32, &[usize])]) -> Result<Self, String> {
+        let host = topology::Topology::discover(&topology::LiveHost).map_err(|e| e.to_string())?;
+        let mut seen = BTreeSet::new();
+        for &(id, cpus) in groups {
+            if !seen.insert(id) {
+                return Err(format!("duplicate pool for NUMA node {id}"));
+            }
+            let node = host
+                .node(id as usize)
+                .ok_or_else(|| format!("unknown NUMA node {id}"))?;
+            if cpus.iter().any(|cpu| !node.cpus.contains(cpu)) {
+                return Err(format!(
+                    "pool CPUs {cpus:?} are not all allowed on NUMA node {id}"
+                ));
+            }
+        }
+        let cpus: Vec<_> = groups.iter().map(|&(_, cpus)| cpus).collect();
+        let mut execution = Self::with_pools(&cpus)?;
+        execution.nodes = Some(groups.iter().map(|&(id, _)| id).collect());
+        Ok(execution)
+    }
+
+    pub(super) fn nodes(&self) -> Option<&[u32]> {
+        self.nodes.as_deref()
     }
 
     fn worker(&self, ordinal: usize) -> Worker {
@@ -100,8 +133,32 @@ impl CpuExecution {
         self.workers
     }
 
-    pub(super) fn expert_worker(&self, _layer: usize, _expert: usize, ordinal: usize) -> Worker {
-        self.worker(ordinal % self.workers)
+    pub(super) fn node_row_tasks(
+        &self,
+        pool: usize,
+        rows: Range<usize>,
+        row_bytes: usize,
+    ) -> impl Iterator<Item = (Worker, Range<usize>)> {
+        let workers = self.pools[pool]
+            .len()
+            .min((rows.len().saturating_mul(row_bytes) / (32 * 1024)).max(1));
+        splits(rows, workers)
+            .enumerate()
+            .map(move |(lane, rows)| (Worker { pool, lane }, rows))
+    }
+
+    pub(super) fn expert_worker(&self, home: Option<usize>, ordinal: usize) -> Worker {
+        match home {
+            Some(pool) => Worker {
+                pool,
+                lane: ordinal % self.pools[pool].len(),
+            },
+            None => self.worker(ordinal % self.workers),
+        }
+    }
+
+    pub(super) fn pool_count(&self) -> usize {
+        self.pools.len()
     }
 
     pub(super) fn run_indexed<T, F>(&self, jobs: Vec<(Worker, F)>) -> Result<Vec<T>, String>

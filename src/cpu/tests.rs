@@ -116,6 +116,7 @@ fn pooled_cpu_keeps_logits_and_frontier_bit_identical() {
         Binding {
             source: &source,
             execution: Some(&execution),
+            homes: None,
         },
     )
     .unwrap();

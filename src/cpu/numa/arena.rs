@@ -318,7 +318,7 @@ impl Arena {
     /// Nothing in this constructor claims placement, and [`Self::verify`] will reject it
     /// unless the pages happen to be on `node`.
     #[cfg(test)]
-    fn copied_without_policy(
+    pub(super) fn copied_without_policy(
         node: u32,
         len: usize,
         segments: &[(usize, &[u8])],

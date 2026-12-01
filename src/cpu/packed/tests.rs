@@ -174,6 +174,7 @@ fn pooled_prepared_and_raw_planes_are_bit_identical() {
             Binding {
                 source: &source,
                 execution: Some(&workers),
+                homes: None,
             },
             name,
             &shape,

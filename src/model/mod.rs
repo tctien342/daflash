@@ -20,6 +20,7 @@ pub(crate) use family::{
     SchemaValidatedFamilyPlan, validate_family,
 };
 pub use output::{END_OF_TEXT_ID, EOT_ID, OutputToken, THINK_END_ID, THINK_START_ID};
+pub(crate) use tensors::each as visit_weight_descriptors;
 
 use std::collections::BTreeMap;
 
