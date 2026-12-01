@@ -1,9 +1,13 @@
 //! Offline LOD-02/04 candidate. Positional integrity is not inode immutability.
 
 use std::{
+    ffi::{CString, OsStr},
     fs::{File, OpenOptions},
     io,
-    os::unix::fs::{FileExt, OpenOptionsExt},
+    os::{
+        fd::{AsRawFd, BorrowedFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::FileExt, fs::OpenOptionsExt},
+    },
     path::Path,
     sync::Arc,
 };
@@ -150,8 +154,46 @@ impl BackedRange {
 
 impl Backing {
     pub(crate) fn reopen(path: &Path, pin: BackingPin) -> Result<(Self, u64), Error> {
+        Self::reopen_with(pin, || open_regular(path))
+    }
+
+    /// Resolve one raw basename against the caller's trusted directory. Only
+    /// the external pin authenticates the object; the FD anchors lookup.
+    pub(crate) fn reopen_at(
+        directory: BorrowedFd<'_>,
+        basename: &OsStr,
+        pin: BackingPin,
+    ) -> Result<(Self, u64), Error> {
+        let bytes = basename.as_bytes();
+        let invalid = Error::Io(io::ErrorKind::InvalidInput);
+        if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
+            return Err(invalid);
+        }
+        let name = CString::new(bytes).map_err(|_| invalid)?;
+        Self::reopen_with(pin, || {
+            // SAFETY: the directory FD is borrowed for the call, `name` is a
+            // live NUL-terminated basename, and no creation flag needs a mode.
+            let fd = unsafe {
+                libc::openat(
+                    directory.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            // SAFETY: successful openat returned a new, uniquely owned FD.
+            require_regular(unsafe { File::from_raw_fd(fd) })
+        })
+    }
+
+    fn reopen_with(
+        pin: BackingPin,
+        open: impl FnOnce() -> Result<File, Error>,
+    ) -> Result<(Self, u64), Error> {
         let layout = Layout::new(pin.shard_len)?;
-        let file = open_regular(path)?;
+        let file = open()?;
         if file.metadata()?.len() != layout.object_end() {
             return Err(Error::Length);
         }
@@ -180,6 +222,14 @@ impl Backing {
 
     pub(crate) fn identity(&self) -> BackingIdentity {
         self.0.identity
+    }
+
+    #[cfg(test)]
+    pub(crate) fn descriptor_observation(&self) -> io::Result<(std::os::fd::RawFd, u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let file = &self.0.file;
+        let meta = file.metadata()?;
+        Ok((file.as_raw_fd(), meta.dev(), meta.ino()))
     }
     pub(crate) fn descriptor(&self) -> PleDescriptor {
         self.0.footer.ple
@@ -312,6 +362,10 @@ fn open_regular(path: &Path) -> Result<File, Error> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    require_regular(file)
+}
+
+fn require_regular(file: File) -> Result<File, Error> {
     if !file.metadata()?.is_file() {
         return Err(Error::NotRegular);
     }
