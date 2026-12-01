@@ -1,5 +1,7 @@
 //! One descriptor-local append witness. No production file authority.
 
+mod reopen;
+
 use super::{
     Admission, Catalog, Charge, Event, Extent, Frame, Identity, Phase, Record, Refusal, Segment,
     Settled, Ticket, VerifiedCurrent, WriteOutcome, Writer,
