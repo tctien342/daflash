@@ -1,6 +1,11 @@
 //! LOD-02/04 and CAC-01 candidate. No public acquisition or route change.
+//!
+//! A managed install gives the foreground generation owner the sole dispatcher
+//! handle, separate from cloneable row readers. Start it before exposing the
+//! pack. The owner retires lookups and joins the dispatcher at teardown; row
+//! leases keep their own charge and backing alive through the last consumer.
 
-use std::{path::Path, sync::Arc};
+use std::{ffi::OsStr, os::fd::BorrowedFd, path::Path, sync::Arc};
 
 use sha2::{Digest, Sha256};
 
@@ -17,9 +22,16 @@ use crate::{
     model::{NATIVE_PLE_NAME, QfnSchema},
 };
 
+mod dispatch;
+
 pub(crate) enum ShardSource<'a> {
     Snapshot(&'a Path),
     Ple { path: &'a Path, pin: BackingPin },
+    PleAt {
+        directory: BorrowedFd<'a>,
+        basename: &'a OsStr,
+        pin: BackingPin,
+    },
 }
 
 /// Passed by a trusted caller, not synthesized from the backing's sidecar.
@@ -59,6 +71,15 @@ impl DiskPlePack {
         snapshot_budget: u64,
         validate_schema: impl FnOnce(&[&ShardIndex]) -> Result<QfnSchema, String>,
     ) -> Result<Self, String> {
+        Self::open_with_companions(shards, snapshot_budget, validate_schema, VerifiedShard::open)
+    }
+
+    fn open_with_companions(
+        shards: &[ShardPin<'_>],
+        snapshot_budget: u64,
+        validate_schema: impl FnOnce(&[&ShardIndex]) -> Result<QfnSchema, String>,
+        mut open_companion: impl FnMut(&Path, u64, [u8; 32]) -> Result<VerifiedShard, String>,
+    ) -> Result<Self, String> {
         let mut snapshot_bytes = 0_u64;
         let mut selected = None;
         for (ordinal, shard) in shards.iter().enumerate() {
@@ -71,22 +92,27 @@ impl DiskPlePack {
                         .checked_add(shard.length)
                         .ok_or("snapshot length overflow")?;
                 }
-                ShardSource::Ple { path, pin } => {
-                    if selected.replace((ordinal, shard, path, pin)).is_some() {
+                ShardSource::Ple { .. } | ShardSource::PleAt { .. } => {
+                    if selected.replace((ordinal, shard)).is_some() {
                         return Err("multiple PLE-only splits in trusted manifest".into());
                     }
                 }
             }
         }
-        let (ordinal, selected, path, pin) =
-            selected.ok_or("missing PLE-only split in manifest")?;
+        let (ordinal, selected) = selected.ok_or("missing PLE-only split in manifest")?;
         if snapshot_bytes > snapshot_budget {
             return Err(format!(
                 "non-PLE snapshots need {snapshot_bytes} bytes, budget is {snapshot_budget}"
             ));
         }
-        let (backing, footer_bytes) = Backing::reopen(path, *pin)
-            .map_err(|err| format!("reopen authenticated PLE-only split: {err:?}"))?;
+        let (backing, footer_bytes) = match &selected.source {
+            ShardSource::Ple { path, pin } => Backing::reopen(path, *pin),
+            ShardSource::PleAt { directory, basename, pin } => {
+                Backing::reopen_at(*directory, basename, *pin)
+            }
+            ShardSource::Snapshot(_) => unreachable!("selected only a PLE source"),
+        }
+        .map_err(|err| format!("reopen authenticated PLE-only split: {err:?}"))?;
         let actual = backing.source_pin();
         let layout = match actual.topology {
             SplitPin::Standalone => shards.len() == 1 && ordinal == 0,
@@ -130,9 +156,9 @@ impl DiskPlePack {
             .iter()
             .filter_map(|shard| match &shard.source {
                 ShardSource::Snapshot(path) => {
-                    Some(VerifiedShard::open(path, shard.length, shard.sha256))
+                    Some(open_companion(path, shard.length, shard.sha256))
                 }
-                ShardSource::Ple { .. } => None,
+                ShardSource::Ple { .. } | ShardSource::PleAt { .. } => None,
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut indexes: Vec<_> = snapshots.iter().map(VerifiedShard::index).collect();
@@ -186,6 +212,31 @@ impl DiskPlePack {
                 wake: Box::new(wake),
             }),
         }
+    }
+
+    /// Install one demand cache with a managed, generation-scoped worker. On
+    /// spawn failure this private pack is dropped, not returned to callers.
+    pub(crate) fn with_managed_cache(
+        self,
+        budget: Budget,
+        config: Config,
+    ) -> std::io::Result<(CachedDiskPlePack, ManagedPleOwner)> {
+        let (wake, work) = dispatch::channel();
+        let notify = wake.clone();
+        let pack = self.with_cache(budget, config, move || notify.notify());
+        let owner = dispatch::Dispatcher::start(pack.cache().clone(), wake, work)?;
+        Ok((pack, ManagedPleOwner(owner)))
+    }
+}
+
+/// The foreground owner, separate from all cloneable pack and row readers.
+/// Dropping it uses the same retire-and-join path as explicit shutdown.
+#[must_use = "keep the dispatcher owner through active cache readers"]
+pub(crate) struct ManagedPleOwner(dispatch::Dispatcher<VerifiedPleSource>);
+
+impl ManagedPleOwner {
+    pub(crate) fn shutdown(self) -> std::thread::Result<()> {
+        self.0.shutdown()
     }
 }
 
@@ -261,3 +312,11 @@ impl CachedDiskPlePack {
         self.snapshots.iter().find_map(|s| s.tensor(name))
     }
 }
+
+// Local fixture wiring for the ordered four-way open; library tests only.
+#[cfg(test)]
+#[path = "disk_ple_layout_tests.rs"]
+mod layout_tests;
+
+#[cfg(test)]
+mod startup_tests;

@@ -1,23 +1,25 @@
 //! Combined reduced-graph fixture: a verified positional source, one cache, fresh process.
 use std::{
-    fs,
+    fs::{self, OpenOptions},
+    io::{self, Write},
+    os::unix::{fs::OpenOptionsExt, process::ExitStatusExt},
     path::{Path, PathBuf},
-    process::Command,
-    sync::{
-        Arc, Barrier,
-        mpsc::{self, TrySendError},
-    },
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Barrier},
     thread,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    cache::ple_ranges::{Budget, Config},
+    cache::ple_ranges::{Budget, Config, Stats},
     loader::ple_backing::{self, BackingPin, SourcePin, SplitPin},
     manifest::{DType, ShardIndex},
     model::{NATIVE_PLE_NAME, QfnSchema, QfnTokenizer},
-    pack::disk_ple::{CachedDiskPlePack, DiskPlePack, ShardPin, ShardSource, ordered_revision},
+    pack::disk_ple::{
+        CachedDiskPlePack, DiskPlePack, ManagedPleOwner, ShardPin, ShardSource, ordered_revision,
+    },
     request::{ChatEnd, Delta, FinishReason},
     scheduler::CpuByteBudget,
     serving::generate_disk_ple_for_test,
@@ -30,6 +32,8 @@ const CAP: usize = 4_128 + 4 * 18;
 const HELPER: &str = "cpu::ple_source_tests::restart::ple_restart_child";
 const SPEC_ENV: &str = "DAFLASH_GENERATED_PLE_RESTART_SPEC";
 const STARTUP_ENV: &str = "DAFLASH_GENERATED_PLE_STARTUP_ONLY";
+const CHILD_OUTPUT_ENV: &str = "DAFLASH_GENERATED_PLE_CHILD_OUTPUT";
+const CHILD_LIMIT: Duration = Duration::from_secs(60);
 
 #[derive(Serialize, Deserialize)]
 struct Probe {
@@ -80,25 +84,117 @@ fn ple_restart_authenticated_reduced_graph_commits() {
     // import input after closing the full snapshot oracle, before starting the child.
     fs::write(&spec_path, serde_json::to_vec(&probe).unwrap()).unwrap();
     fs::remove_file(f.ple_path()).unwrap();
-    child(&spec_path, true, "isolated restart first commit");
-    child(&spec_path, false, "authenticated reduced restart passed");
+    child(
+        &spec_path,
+        true,
+        &[
+            "isolated restart first commit",
+            "managed restart retired p0 canary with live reader",
+        ],
+    );
+    child(
+        &spec_path,
+        false,
+        &[
+            "authenticated reduced restart passed",
+            "rejected Proof before CPU commit",
+            "rejected Budget before CPU commit",
+        ],
+    );
 }
 
-fn child(spec_path: &Path, startup_only: bool, marker: &str) {
-    let result = Command::new(std::env::current_exe().unwrap())
+fn child(spec_path: &Path, startup_only: bool, markers: &[&str]) {
+    let mode = if startup_only { "startup" } else { "reduced" };
+    let output_dir = std::env::var_os(CHILD_OUTPUT_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| spec_path.parent().unwrap().to_path_buf());
+    let out_path = output_dir.join(format!("{mode}.stdout"));
+    let err_path = output_dir.join(format!("{mode}.stderr"));
+    let create_output = |path: &Path| {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+    };
+    let mut process = Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", HELPER, "--nocapture"])
         .env(SPEC_ENV, spec_path)
         .env(STARTUP_ENV, if startup_only { "yes" } else { "no" })
-        .output()
+        .stdin(Stdio::null())
+        .stdout(create_output(&out_path))
+        .stderr(create_output(&err_path))
+        .spawn()
         .unwrap();
-    let stdout = String::from_utf8(result.stdout).unwrap();
-    assert!(
-        result.status.success(),
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&result.stderr)
+    let (status, expired) = wait_child(&mut process).unwrap_or_else(|error| {
+        panic!(
+            "restart child mode={mode} pid={} wait/cleanup failed: {error}; stdout={} stderr={}",
+            process.id(),
+            out_path.display(),
+            err_path.display()
+        )
+    });
+    let stdout = fs::read(&out_path).unwrap();
+    let stderr = fs::read(&err_path).unwrap();
+    println!(
+        "restart child mode={mode} pid={} exit={:?} signal={:?} raw={} expired={expired}",
+        process.id(),
+        status.code(),
+        status.signal(),
+        status.into_raw()
     );
-    assert!(stdout.contains(marker), "{stdout}");
-    print!("{stdout}");
+    io::stdout().write_all(&stdout).unwrap();
+    io::stderr().write_all(&stderr).unwrap();
+    assert!(
+        !expired && status.success(),
+        "restart child mode={mode} failed: {status}"
+    );
+    for marker in markers {
+        assert!(
+            stdout
+                .windows(marker.len())
+                .any(|bytes| bytes == marker.as_bytes()),
+            "restart child mode={mode} missing marker: {marker}"
+        );
+    }
+}
+
+fn wait_child(child: &mut Child) -> io::Result<(ExitStatus, bool)> {
+    let deadline = Instant::now() + CHILD_LIMIT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok((status, false));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            match child.kill() {
+                Ok(()) => return child.wait().map(|status| (status, true)),
+                // An exit can race the signal. Reap and preserve the real
+                // status, but expiry still fails this fixture.
+                Err(error) => {
+                    return match child.try_wait()? {
+                        Some(status) => Ok((status, true)),
+                        None => Err(error),
+                    };
+                }
+            }
+        }
+        thread::sleep(remaining.min(Duration::from_millis(10)));
+    }
+}
+
+fn assert_bind_did_not_read(stats: Stats, budget: &Budget) {
+    assert_eq!(
+        (
+            stats.requested,
+            stats.delivered,
+            stats.fills_started,
+            stats.explicit_fetched
+        ),
+        (0, 0, 0, 0)
+    );
+    assert_eq!(budget.snapshot().peak, 0);
 }
 
 fn reduced_schema(indexes: &[&ShardIndex]) -> Result<QfnSchema, String> {
@@ -186,19 +282,11 @@ fn ple_restart_child() {
     assert!(fail(&shards(&probe, &missing)[..], snapshot_limit).contains("reopen authenticated"));
     let pack = DiskPlePack::open(&pins, snapshot_limit, reduced_schema).unwrap();
     assert!(pack.footer_bytes() > 0 && pack.footer_bytes() < expected_table_bytes);
-    let (pack, dispatch) = dispatch(pack, budget.clone());
-    let before = budget.snapshot();
+    let (pack, owner) = managed(pack, budget.clone());
     let mut canary = pack.bind().unwrap().into_owned();
     let a = pack.bind().unwrap().into_owned();
     let b = pack.bind().unwrap().into_owned();
-    assert_eq!(before.used, 0);
-    assert_eq!(pack.cache().stats().requested, 0);
-    assert_eq!(pack.cache().stats().explicit_fetched, 0);
-    assert_eq!(
-        budget.snapshot().peak,
-        0,
-        "binding must not read or stage PLE"
-    );
+    assert_bind_did_not_read(pack.cache().stats(), &budget);
     assert_eq!(
         bits(canary.step(pack.config().ple.eos_token_id as u32).unwrap()).len(),
         16
@@ -207,7 +295,7 @@ fn ple_restart_child() {
     assert_eq!(canary_stats.requested, 16 * 18);
     assert_eq!(canary_stats.delivered, canary_stats.requested);
     assert!(canary_stats.explicit_fetched > canary_stats.delivered);
-    assert!(canary_stats.fills_started <= 16);
+    assert!((1..=16).contains(&canary_stats.fills_started));
 
     let start = Arc::new(Barrier::new(2));
     let runs = thread::scope(|s| {
@@ -259,36 +347,25 @@ fn ple_restart_child() {
         last.evictions
     );
     drop(canary);
-    drop(pack);
-    dispatch.join().unwrap();
+    owner.shutdown().unwrap();
     assert_eq!(budget.snapshot().used, 0);
+    drop(pack);
 
     negative(&probe, &probe.corrupt_path, CAP, "Proof");
     negative(&probe, &probe.backing_path, 4_128 + 18 - 1, "Budget");
 }
 
-fn dispatch(pack: DiskPlePack, budget: Budget) -> (Arc<CachedDiskPlePack>, thread::JoinHandle<()>) {
-    let (notify, work) = mpsc::sync_channel(1);
-    let pack = pack.with_cache(
-        budget,
-        Config {
-            max_flights: 8,
-            demand_headroom: 0,
-        },
-        move || match notify.try_send(()) {
-            Ok(()) | Err(TrySendError::Full(())) => Ok(()),
-            Err(TrySendError::Disconnected(())) => Err("fixture dispatcher stopped".into()),
-        },
-    );
-    let cache = pack.cache().clone();
-    let dispatch = thread::spawn(move || {
-        while work.recv().is_ok() {
-            while let Some(fill) = cache.next_fill() {
-                fill.run();
-            }
-        }
-    });
-    (Arc::new(pack), dispatch)
+fn managed(pack: DiskPlePack, budget: Budget) -> (Arc<CachedDiskPlePack>, ManagedPleOwner) {
+    let (pack, owner) = pack
+        .with_managed_cache(
+            budget,
+            Config {
+                max_flights: 8,
+                demand_headroom: 0,
+            },
+        )
+        .unwrap();
+    (Arc::new(pack), owner)
 }
 
 fn startup_first_commit(probe: &Probe) {
@@ -300,19 +377,20 @@ fn startup_first_commit(probe: &Probe) {
     assert!(footer > 0 && footer < probe.ple.0);
 
     let budget = Budget::new(CAP);
-    let (pack, worker) = dispatch(disk, budget.clone());
+    let (pack, owner) = managed(disk, budget.clone());
     let mut canary = pack.bind().unwrap();
     let bound = pack.cache().stats();
-    assert_eq!((bound.requested, bound.explicit_fetched), (0, 0));
-    assert_eq!(budget.snapshot().peak, 0);
-    let logits = canary.step(pack.config().ple.eos_token_id as u32).unwrap();
+    assert_bind_did_not_read(bound, &budget);
+    let eos = pack.config().ple.eos_token_id as u32;
+    let logits = canary.step(eos).unwrap();
     assert_eq!(logits.len(), 16);
     assert!(super::greedy(&logits).is_some());
     drop(canary);
     let canary = pack.cache().stats();
     assert_eq!(canary.requested, 16 * 18);
     assert_eq!(canary.delivered, canary.requested);
-    assert!(canary.explicit_fetched > 0);
+    assert!(canary.fills_started > bound.fills_started);
+    assert!(canary.explicit_fetched > bound.explicit_fetched);
 
     // No failed opens, oracle reads, or other requests occur in this process
     // before the first output. The output limit is one, so no later step reads.
@@ -322,21 +400,51 @@ fn startup_first_commit(probe: &Probe) {
     let fetched = first.explicit_fetched - canary.explicit_fetched;
     assert_eq!(requested, (PROMPT.len() + 1) as u64 * 16 * 18);
     assert_eq!(delivered, requested);
-    assert!(fetched >= delivered);
+    let fills = first.fills_started - canary.fills_started;
+    assert!(fills > 0 && fetched > 0 && fetched >= delivered);
     let peak = budget.snapshot();
     assert!(peak.peak <= CAP && peak.peak_staging >= 4_128);
     println!(
-        "isolated restart first commit snapshots={snapshots} footer={footer} bind_fetched={} canary_requested={} canary_delivered={} canary_fetched={} request_requested={requested} request_delivered={delivered} request_fetched={fetched} committed=1 output_id={} cap={CAP} peak={}",
+        "isolated restart first commit snapshots={snapshots} footer={footer} bind_fills={} bind_fetched={} canary_fills={} canary_requested={} canary_delivered={} canary_fetched={} request_fills={fills} request_requested={requested} request_delivered={delivered} request_fetched={fetched} committed=1 output_id={} cap={CAP} peak={}",
+        bound.fills_started,
         bound.explicit_fetched,
+        canary.fills_started - bound.fills_started,
         canary.requested,
         canary.delivered,
-        canary.explicit_fetched,
+        canary.explicit_fetched - bound.explicit_fetched,
         probe.expected.1,
         peak.peak
     );
-    drop(pack);
-    worker.join().unwrap();
+    // check_first_served has dropped and joined the slot pool. Deliberately
+    // keep this pack and its wake sender alive: disconnection cannot explain
+    // the join, and a fresh canary must see true cache retirement.
+    owner.shutdown().unwrap();
     assert_eq!(budget.snapshot().used, 0);
+    let after_join = pack.cache().stats();
+    let mut retired_canary = pack.bind().unwrap();
+    let before_bytes = retired_canary.committed_state_bytes();
+    assert_eq!(retired_canary.position(), 0);
+    let error = retired_canary.step(eos).unwrap_err().to_string();
+    assert!(error.ends_with("submit PLE row: Retired"), "{error}");
+    assert_eq!(retired_canary.position(), 0);
+    assert_eq!(retired_canary.committed_state_bytes(), before_bytes);
+    let refused = pack.cache().stats();
+    assert_eq!(
+        (
+            refused.requested,
+            refused.fills_started,
+            refused.explicit_fetched,
+            refused.delivered
+        ),
+        (
+            after_join.requested,
+            after_join.fills_started,
+            after_join.explicit_fetched,
+            after_join.delivered
+        )
+    );
+    assert_eq!(budget.snapshot().used, 0);
+    println!("managed restart retired p0 canary with live reader; no new fill, fetch or delivery");
 }
 
 fn check_first_served(pack: Arc<CachedDiskPlePack>, id: u32) -> crate::cache::ple_ranges::Stats {
@@ -400,8 +508,9 @@ fn negative(probe: &Probe, path: &Path, cap: usize, reason: &str) {
     let pins = shards(probe, path);
     let opened = DiskPlePack::open(&pins, probe.weights.0, reduced_schema).unwrap();
     let budget = Budget::new(cap);
-    let (pack, worker) = dispatch(opened, budget.clone());
+    let (pack, owner) = managed(opened, budget.clone());
     let cpu = pack.bind().unwrap().into_owned();
+    assert_bind_did_not_read(pack.cache().stats(), &budget);
     let (out, (position, err)) = slot_job(cpu);
     assert!(out.is_empty());
     assert_eq!(position, 0);
@@ -410,17 +519,18 @@ fn negative(probe: &Probe, path: &Path, cap: usize, reason: &str) {
     assert_eq!(stats.requested, 18);
     assert_eq!(stats.delivered, 0);
     if reason == "Budget" {
-        assert_eq!(stats.explicit_fetched, 0);
+        assert_eq!((stats.fills_started, stats.explicit_fetched), (0, 0));
         assert_eq!(stats.demand_denied, 1);
         assert_eq!(budget.snapshot().peak, 0);
     } else {
+        assert_eq!(stats.fills_started, 1);
         assert!(stats.explicit_fetched >= 4096);
     }
     println!(
         "rejected {reason} before CPU commit; requested={} delivered={} explicit_fetched={}",
         stats.requested, stats.delivered, stats.explicit_fetched
     );
-    drop(pack);
-    worker.join().unwrap();
+    owner.shutdown().unwrap();
     assert_eq!(budget.snapshot().used, 0);
+    drop(pack);
 }
