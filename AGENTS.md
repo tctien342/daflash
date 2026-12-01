@@ -6,6 +6,18 @@ Use English for repository content, including specifications, code comments, ski
 
 A failed check stops the affected run, not the project goal. Record what failed, investigate it using the access already granted, and continue work that does not depend on it. Do not pause the goal merely because a trial ended or an agent handed work back. Wait only when no actionable work remains and a named job will report back. If progress genuinely requires an external decision, state the exact blocker, what you tried and what would unblock it. Never bypass a failed gate or mark an unfinished goal complete.
 
+## Execution policy and owner authority
+
+This section is the current operating policy for DaFlash development. It supersedes project-internal one-use test grants, expiring launch windows, per-command approval chains, duplicate custody reviews and blanket no-retry rules in historical briefs and plans. Apply platform approval requirements and the user's actual resource restrictions.
+
+- Scope owners can edit, compile, run focused CPU tests, fix failures, retry after diagnosis and integrate accepted code within their assigned paths and existing authority. A failed test returns to the responsible implementer. Routine repairs and reruns proceed without another source freeze or project-owner approval.
+- Use one focused check for the changed behavior and one integration check for the resulting slice. Reuse matching prior evidence. Review semantic changes at the slice boundary. Small fixture fixes can be reviewed together with their passing result. Seek advisor input for a concrete unresolved decision.
+- Use the installed working toolchain and ordinary build diagnostics. Investigate compiler provenance or include closure when there is an actual mismatch or security requirement. Hash the final candidate and reference used in numerical comparisons. A short handoff records changed paths, command, result and remaining issue. Reuse that record for status instead of making new sealed packets for each step.
+- Preserve one writer per file scope and the shared-host lease for resource-heavy or device work. Standard lock acquisition and the foreground process lifetime establish exclusion. An unavailable secondary observation such as a matching /proc/locks entry triggers diagnosis of that observation. It is not an extra prerequisite to a local fixture.
+- Budget model runs using the actual storage path, allocation peak and effective cgroup limits. Scope owners may correct stale fixed headroom assumptions using current measurements. Account for memory.high pressure and memory.max explicitly. Use the authorized the application guest-scoped cache reclaim when needed and recheck before launch. Report uncertainty that genuinely prevents a safe run.
+- Prioritize a working QFN eval and the first real Chat request. Build a tested candidate, reuse the existing G1 references and frozen comparison thresholds, run the authorized comparison and inspect its numerical result. Subsequent fixes and model runs stay within the user's granted model-run scope. Escalate only a new resource action, public contract decision or real permission boundary.
+- Continue Panel, telemetry, PLE and device work in parallel through the persistent scope owners. Integrate ready code promptly and track partial qualification accurately.
+
 ## Before editing
 
 1. Read the [project overview](README.md), [module index](modules/README.md) and the README for the directory you own. Find the contract ID, its callers and existing fixtures.
@@ -14,28 +26,27 @@ A failed check stops the affected run, not the project goal. Record what failed,
 
 ## Agent roles and dispatch
 
-In a swarm, the coordinator coordinates rather than implements and actively regroups work around the current bottleneck. Assigned agents implement and test their slices, with one accountable owner and one writer per file scope. Independent QA checks each slice as it arrives. Lead handoffs with verified results and decisions that need an owner. Existing authorization and escalation rules still apply.
+Use interactive PiG sessions managed through `hc`. Pin the provider, model and effort by role. OpenCode is the provider inside PiG.
 
-At every handoff or blocker, proactively reassign available agents along the critical path: split ready implementation, test and evidence work instead of waiting for a whole batch, and balance useful parallelism against duplicated work, file conflicts and infrastructure limits.
+| Role | Model and effort | Decision authority |
+| --- | --- | --- |
+| Project owner | `openai-codex/gpt-6.2-sol`, xhigh, with the PiG Astra high advisor | Own the project goal, priorities, scope boundaries and final integration. Consult the advisor for design tradeoffs or unresolved cross-scope decisions. |
+| Scope owner | `openai-codex/gpt-6.2-sol`, xhigh | Keep a fixed owner and terminal per assigned scope across milestones. Decide implementation, testing, retries and integration within existing contracts and grants. Spawn workers, review their evidence, assign independent QA and accept completed slices. |
+| Scope worker | `opencode-go/deepseek-v4.1-flash`, max | Implement or verify one bounded assignment. Report to the scope owner. Retire after handoff. |
+| Owner helper | `opencode-go/deepseek-v4.1-flash`, max | Report directly to the project owner. Consolidate status, track dependencies and receipts, and perform explicitly assigned coordination support. |
 
-Manage the agent tree with the `hc` CLI. Each managed terminal runs an interactive `pig` session. Select the provider, model and reasoning effort inside PiG. OpenCode supplies the worker model through PiG's `opencode-go` provider.
+Each scope owner may launch any number of workers, and the project owner may launch any number of owner helpers concurrently. These counts have no fixed per-owner or project-wide cap and require no approval based on count alone. Size each group to the ready work and available host resources. Each worker or helper reports to its assigned parent.
 
-| Role | PiG provider / model | Thinking | Responsibility |
-|---|---|---|---|
-| Main coordinator | `openai-codex/gpt-6.2-astra` | `xhigh` | Own the overall result. Assign active modules and file scopes, resolve cross-module decisions and verify integration. May delegate scoped work directly to workers. |
-| Module owner | `openai-codex/gpt-6.2-sol` | `xhigh` | Own the assigned module's contracts, implementation and acceptance tests. May assign disjoint pieces to workers. Review their diffs and evidence before handing the module back to the coordinator. |
-| Implementation worker | `opencode-go/deepseek-v4.1-flash` | `max` | Implement or test the assigned slice for one parent, either the coordinator or a module owner. Report results or blockers to that parent. Workers are leaves in the agent tree. |
-
-Activate owners for the modules touched by the task. Each active module has one accountable owner, and each file set has one writer at a time. A coordinator-assigned worker editing an active module needs a scope agreed with its owner. For a cross-module change, the affected owners agree on inputs, outputs and a shared acceptance case before coding. The coordinator names one writer for the shared interface and runs the integration check after both sides land.
+Maintain a compact roster of scope, owner terminal, writable paths and current dependencies. Adjacent owners settle compatible interface details directly and name one writer and a shared acceptance test. Escalate a changed public contract, conflicting priorities or a required new grant to the project owner with a recommendation. Route routine worker questions, approvals within existing authority and test results to their scope owner. Send parent updates when an integration milestone is accepted, a decision exceeds the scope owner's authority, a dependency blocks another scope, or a resource incident needs attention. Consolidate routine progress, individual test outcomes, worker turnover and recoverable failures in one scope status note for the parent or helper to read on demand. Each update states the result or blocker, its impact and the requested decision if any. Send one notice per unresolved issue and update it when its state changes. Workers still deliver one completion or blocker handoff to their scope owner. The helper consolidates the owners' notes for project-level status. Existing host grants, leases and commit rules apply throughout.
 
 ### Run a task through hc
 
-1. Start the coordinator inside an `hc` terminal. Launch each child from its parent's terminal with `hc run --bg`. Give it a unique short name, an explicit worktree and a task label. The brief identifies the parent terminal, contract IDs, writable paths, expected result, acceptance command and any existing evidence or lease. Pass the parent's `HC_TERMINAL_ID` in the brief.
-2. Pin the role's provider, model and effort explicitly. Use `pig --list-models` to inspect available routes. If the requested route or effort is unavailable, report the mismatch to the parent before substituting a model or lowering effort.
-3. Keep the terminal address from the launch receipt. Use `hc wait` for progress, `hc get` for state, `hc read` for diagnostics and `hc send` to steer the existing session. After a disconnect or timeout, locate the original terminal by address or task label before launching a replacement. An idle terminal at turn zero has not completed the task. If turn reporting is unavailable, require an explicit child handoff and inspect its output.
-4. The child reports its changed paths, contract IDs, commands and results, outstanding work and any live reservation back to its parent with `hc send`. The parent checks the diff and evidence, reusing valid receipts. Preserve the handoff, then close and remove only the terminals the parent started. Authorization for commits, GPU use and production changes follows the existing project rules.
+1. The project owner starts or reuses the fixed scope owners and assigns the helper. Scope owners launch disposable workers with `hc run --bg` in disjoint worktrees. Name the role, scope, parent terminal, contract, writable files, existing evidence and acceptance check. Point historical worktrees to the coordinator's current AGENTS.md.
+2. Confirm the requested route and effort in PiG. Workers and helpers are leaves. Keep implementation and independent QA with different people or agents.
+3. Deliver handoffs via `hc send` to the actual parent address. Include changed paths, checks, remaining issues and resource ownership. Use `hc get`, `hc read` and `hc wait` to recover status. Checkpoint fixed owners across context changes and retain their authority and roster identity.
+4. At migration, let active writers hand off at a safe boundary. Assign further work through the new tree. The responsible parent preserves the handoff and verifies that work, child processes and reservations have drained before using `hc kill` on a live finished worker and `hc rm` on its terminal. Clean up retired helpers and legacy agents the same way. Preserve fixed scope owners between assignments, worktrees and evidence. A terminal marked done can still own active responsibilities.
 
-For example, from a coordinator or module-owner terminal, set `DAFLASH_WORKTREE` to the assigned worktree and `DAFLASH_TASK` to the task ID. Use a unique terminal name for each live assignment. This example gives the worker one read-only contract check.
+For example, from a scope-owner terminal, set `DAFLASH_WORKTREE` to the assigned worktree and `DAFLASH_TASK` to the task ID. Use a unique terminal name for each live assignment. This example gives the worker one read-only contract check.
 
 ```sh
 : "${HC_TERMINAL_ID:?Run inside the parent hc terminal}"
@@ -50,7 +61,7 @@ hc get transfer-check --json
 
 ## From specification to code
 
-- Trace each behavioral change from the diff hunk to a module README contract ID, an observable test and its evidence. For new behavior, add or update the ID and fixture in the same change. IDs survive file renames. Supporting code follows the ID of the behavior that calls it. Specify relevant success paths, errors and side effects so traceability survives formatting and line-number changes.
+- Document behavioral changes in the owning module contract and verify them through a focused test or an appropriate existing check. Keep the contract and code consistent.
 - Give each piece of mutable state one writer. Before adding concurrency or FFI, document buffer ownership, lifetime, fence or epoch, and publication order. At each `unsafe` block, explain the safety conditions and who enforces them. Use a profile or trace to locate repeated work on the hot path before adding a cache or fusing operations.
 - Prefer straightforward Rust, enums and explicit ownership. Introduce a separate crate, plugin or trait when a lifetime boundary, ABI or second implementation warrants it. Keep the diff focused, reuse existing representations and use the standard library where it meets the requirement.
 - Give each source directory a README covering purpose, entry points, dependencies, inputs and outputs, state and side effects, errors and verification. When a cross-module contract changes, update affected callers and fixtures. Specify new behavior before merging it.

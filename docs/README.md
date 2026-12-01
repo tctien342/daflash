@@ -1,5 +1,8 @@
 # DaFlash documentation
 
+- [Automatic FlashAttention dispatch](flash-attention.md) defines QFN integration, RTX 5060 Ti qualification and the subsequent CUDA and Vulkan rollout.
+- [Adding a model family](model-families.md) covers MoE routing, optional capabilities, shared runtime boundaries and qualification.
+
 Follow a request through the [interactive architecture diagram](architecture.html) to explore topologies with zero to four GPUs, data paths, wire protocols and examples. The [design and integration milestones](design.md) define cross-module responsibilities, implementation order and the evidence required to enable each capability. Use the [module contracts](../modules/README.md) to implement and test behavior.
 
 - [Web Panel configuration](panel-config.md) defines YAML persistence, per-setting hot apply and live LoRA registration.

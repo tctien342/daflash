@@ -13,6 +13,12 @@ The control selected IDs `[1, 2]`. Logical state returned to zero in all four re
 
 Run `cargo test --offline --locked --lib serving::cpu_wire_tests -- --nocapture`. At the initial main-checkout pickup (Darwin arm64), 2 focused tests passed; 129 library + 2 CLI + 2 integration passed overall, 3 ignored. Format, all-target Clippy with warnings denied and a Linux-musl release cross-build passed. Main logs: `/local/private-path`, three-file SHA-256 manifest `e6bcecfde10c44319a61c0e6d41a0f8b7ada8164c36cf4399e2272c4855df689`.
 
+## Linux loopback replay
+
+Runtime and Public accepted the two reduced cases above on Linux at checkpoint `2e367c353a3a11fde77a5e3c1b5f528c02f5fbfe`. `cargo test --offline --locked --lib serving::cpu_wire_tests:: -- --nocapture` exited 0: 2 passed, 239 filtered. The real HTTP server and post-bind CPU/slot/commit path returned IDs `[1, 2]`, reasoning `BC` and usage 33/2/35. The 7,180-byte cap denied growth to 7,204 bytes; there was no second delta or successful terminal, and the charge returned to zero. See the run log (private development receipt).
+
+The fixture substitutes normal startup, tokenizer/render and pack/canary; it neither establishes Linux FIN/reuse nor qualifies original-pack Chat. The FIN and four-slot results below remain Mac evidence.
+
 ## FIN and reuse of a single slot
 
 The [Mac FIN test](../../../src/serving/cpu_wire_tests/fin.rs) extends the two quota cases above. After receiving only the assistant role, the client half-closed its write side. Its existing buffered reader reached EOF with no extra byte **before** the fixture let the granted prefill step run. The old CPU then committed position 31 → 32 privately, in the same detached grant. Its logical charge grew from 7,124 to 7,148 bytes.
