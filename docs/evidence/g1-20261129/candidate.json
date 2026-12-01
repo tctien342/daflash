@@ -1,0 +1,119 @@
+{
+  "key": "25bc421ceb3f4e768146c68aec8d608e40a24344edb1e788a78696eed9e9df74",
+  "checks": {
+    "exit_status_zero": true,
+    "twelve_positions_reported": true,
+    "positions_are_1_to_12_in_order": true,
+    "consumed_ids_match_request_in_order": true,
+    "per_position_logits_width_is_248320": true,
+    "dump_size_is_rows_times_vocab_times_four": true,
+    "dump_sha256_matches_printed_digest": true,
+    "dump_sha256_matches_guest_side_hash": true,
+    "every_row_has_248320_finite_values": true,
+    "greedy_decisions_match_dump_argmax": true,
+    "no_sampling_option_present": true,
+    "guest_memory_headroom_ge_100gib": true,
+    "guest_cgroup_admits_trial": true,
+    "guest_model_directory_complete": true,
+    "guest_no_gpu_compute_process": true,
+    "guest_no_other_inspector_process": true,
+    "guest_basalt_state_recorded": true
+  },
+  "measurements": {
+    "consumed_token_positions": 12,
+    "vocabulary_width": 248320,
+    "all_logits_bytes": 11919360,
+    "all_logits_sha256": "207b97dc583aa98250a18f764e2ff70bcef7c99f715f38f4c72bee43ca3fb0fc",
+    "greedy_token_ids": [
+      16451,
+      2614,
+      487,
+      198,
+      1210,
+      487,
+      487,
+      248046,
+      248044,
+      198,
+      248046,
+      248046
+    ],
+    "logical_sequences": 1,
+    "sampler_invocations": 0,
+    "memory_headroom_bytes_at_preflight": 136888454144,
+    "arithmetic": "12 rows x 248320 values x 4 bytes = 11919360"
+  },
+  "ledger_ceilings": "workload.slots=1 and workload.output_limit=1 are the positive admission ceilings that tools/bench.py requires of every manifest; this trial ran one process, served no request and generated no tokens",
+  "source": {
+    "release": {
+      "binary_sha256": "19152efe3cffc84f5c612d5b324e60098dd947d03b1058e7b6ba9b7a10992cd9",
+      "source_list_sha256": "e9030107be69e74073a036efde046b0675d90f3de5e9b9d5d4a4ccd2bc864a4f",
+      "source_tar_sha256": "49abf6f0794778b0601883d7c19f93ab344f1136fa69fb9f9189dd5a6d8f7741",
+      "build": "release build from the producer-supplied source archive, static-pie x86_64, offline+locked build; linker flags not supplied"
+    },
+    "binary_path_on_guest": "/local/private-path",
+    "command": "/local/private-path eval /srv/qwen38-models/daflash-unsloth/f5d175de2cf7f720d45d6064019a81fcf056e986/UD-IQ4_XS --weight-budget-gib 88 --tokens 9707,279,10188,13,758,9707,264,248044,1234,248046,345,9707 --all-logits /local/private-path",
+    "owner": "t37h-g1-eval",
+    "logits_dump_durable_path": "/local/private-path",
+    "logits_dump_local_copy": "/tmp/daflash-m1-assets-t37g/g1/eval-attempt1/candidate.f32le"
+  },
+  "artifacts": [
+    {
+      "label": "preflight.json",
+      "path": "/tmp/daflash-m1-assets-t37g/g1/eval-attempt1/preflight.json",
+      "bytes": 1967,
+      "sha256": "8751610694520e1c63502aa4dd8d7e82e8fbb9885128de196308e793b9342a8e"
+    },
+    {
+      "label": "eval.stdout",
+      "path": "/tmp/daflash-m1-assets-t37g/g1/eval-attempt1/eval.stdout",
+      "bytes": 707,
+      "sha256": "4f857b0cc863b2dfe8c47de52dfcc9aaaa86accd451252d39f265db3a339668b"
+    },
+    {
+      "label": "eval.stderr",
+      "path": "/tmp/daflash-m1-assets-t37g/g1/eval-attempt1/eval.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "label": "candidate.f32le",
+      "path": "/tmp/daflash-m1-assets-t37g/g1/eval-attempt1/candidate.f32le",
+      "bytes": 11919360,
+      "sha256": "207b97dc583aa98250a18f764e2ff70bcef7c99f715f38f4c72bee43ca3fb0fc"
+    }
+  ],
+  "limitations": {
+    "claims": "one CPU forward pass over 12 explicit tokens producing all-row logits plus greedy decisions on one candidate release",
+    "not_claimed": [
+      "reference agreement",
+      "logit tolerance",
+      "text readiness",
+      "tokenizer behaviour",
+      "throughput",
+      "latency",
+      "GPU or DMA operation",
+      "sampling behaviour"
+    ],
+    "comparator_handoff": "candidate.f32le is 12 x 248320 f32 little endian, row order = consumed token order, vocabulary ID order",
+    "side_effects": "93.67 GB of shard bytes are read to verify pinned digests, which fills clean page cache; no cache was dropped and no service state was touched",
+    "basalt": {
+      "running": false,
+      "pids": [],
+      "exe": null,
+      "cmdline": null,
+      "owns_listening_ports": [],
+      "port_8100_listening": false,
+      "all_listening_ports": [
+        22,
+        2049,
+        37039,
+        40331,
+        48787,
+        56145
+      ],
+      "stopped": true
+    },
+    "ledger_constraints": "workload.slots=1 is the actual number of logical sequences and workload.output_limit=12 is the actual number of consumed token positions; no sampler ran, greedy argmax only, and no throughput is measured or claimed"
+  }
+}

@@ -1,0 +1,35 @@
+# CPU-only x86_64 build of the G1 reference, for hosts with a Docker daemon.
+#
+#   tools/qfn-reference/build-x86-docker.sh
+#
+# This path was NOT executed for the current handoff: the local OrbStack daemon was not running and
+# starting it would be a host change outside the task's authorization. The Zig cross build
+# (build-x86-linux.sh) is the executed path. Keep this file so the Docker route is reproducible
+# wherever a daemon exists.
+#
+# Context layout expected by this file (assembled by build-x86-docker.sh):
+#   context/llama.cpp/   pinned tree at 918fe468...
+#   context/runner/      CMakeLists.txt, qfn_logits.cpp
+FROM --platform=linux/amd64 debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends build-essential cmake ca-certificates binutils \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /work
+COPY llama.cpp /work/llama.cpp
+COPY runner    /work/runner
+
+RUN cmake -S /work/runner -B /work/build \
+      -DLLAMA_DIR=/work/llama.cpp \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DGGML_NATIVE=OFF \
+      -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+      -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF \
+      -DGGML_AVX_VNNI=OFF \
+ && cmake --build /work/build --target qfn-logits -j"$(nproc)" \
+ && cp /work/build/qfn-logits /work/qfn-logits \
+ && file /work/qfn-logits \
+ && sha256sum /work/qfn-logits
+
+CMD ["/work/qfn-logits", "--selftest"]

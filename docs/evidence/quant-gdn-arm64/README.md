@@ -1,0 +1,7 @@
+# Independent rescore of the reduced GDN projection
+
+[Protocol, fixture construction and upstream receipt](../../../tools/qfn-reference/tests/qfn-quant-gdn/README.md) · [Per-row rescore](rescore.json).
+
+The coordinator verified 129 artifact digests, reconstructed the 64 Q8_0 weight blocks and all 2,048 exact F32 twin values, and checked the 1,223 other tensor payloads. The rescore decoded all ten saved 12×64 f32le arrays, compared the repetitions byte-for-byte, and recomputed relative L2 in f64. Every row improved; pooled relative L2 fell from 0.06424687348 to 0.00000602316. With each engine’s F32 twin subtracted, the pooled relative error of the remaining change fell from 1 to 0.0000916193. This is one synthetic arm64 comparison, not a physical-pack result.
+
+Local evidence: `/local/private-path` contains the input-only verifier, `input-audit.json`, `rescore.json`, manifest verification and build logs. `rescore.json` SHA-256: `f108a5a2bcd8903b9104c6030b69c1e4857125c1920c2867515d57f142bb976e`. A main-checkout `prepare` compiled the scratch harness without running inference; its build-only protocol is separate from the protocol that owns the ten stored captures. No original-shard access or new graph invocation was needed to rescore them. On disposable stream substitutions, the integrated scorer returned `no-consistent-improvement` when prepared equaled raw, and `inconclusive-control` when the upstream contrast was zero or Rust raw differed from its twin (`scorer-controls.json` in the local evidence directory).

@@ -1,0 +1,7 @@
+# type(scope): specific change
+#
+# Why is the change needed, and what will callers observe?
+#
+# Spec: contract ID or specification path
+# Test: command and result, or why the test was not run
+# BREAKING CHANGE: describe the change and migration steps when applicable

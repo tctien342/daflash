@@ -1,0 +1,105 @@
+{
+  "key": "2db7e5da2bd753eacd0383163aa9e97a1f6c8e794141c555bd80ea12c64990d8",
+  "checks": {
+    "exit_status_zero": true,
+    "revision_matches_pin": true,
+    "shard_count_is_four": true,
+    "verified_weight_bytes_match_pin": true,
+    "tensor_count_matches_pin": true,
+    "native_ple_name_matches": true,
+    "native_ple_ggml_type_is_iq4_nl": true,
+    "native_ple_shape_matches": true,
+    "physical_row_is_zero": true,
+    "ple_row_value_count_matches": true,
+    "ple_row0_f32le_digest_matches_independent_reference": true,
+    "pack_verified_true": true,
+    "no_text_ready_claim": true,
+    "guest_memory_headroom_ge_100gib": true,
+    "guest_cgroup_admits_trial": true,
+    "guest_model_directory_complete": true,
+    "guest_no_gpu_compute_process": true,
+    "guest_no_other_inspector_process": true,
+    "guest_basalt_state_recorded": true
+  },
+  "measurements": {
+    "tensors_described": 1224,
+    "shards_verified": 4,
+    "verified_weight_bytes": 93672359738,
+    "native_ple_physical_row": 0,
+    "native_ple_row_values": 160,
+    "inspect_processes": 1,
+    "output_tokens_generated": 0,
+    "slots_measured": 0,
+    "weight_budget_gib_ceiling": 88,
+    "slots_ceiling": 1,
+    "output_limit_ceiling": 1,
+    "memory_headroom_bytes_at_preflight": 136889349120
+  },
+  "ledger_ceilings": "workload.slots=1 and workload.output_limit=1 are the positive admission ceilings that tools/bench.py requires of every manifest; this trial ran one process, served no request and generated no tokens",
+  "source": {
+    "release": {
+      "binary_sha256": "5949bd76959ffbe67b9ce4d09fa53f281119c8646b2f0b774ff34617b6909004",
+      "source_list_sha256": "f74349f31d8253183464c5e0ee787da78f68e4d87111cb52676d82a97d80d5f3",
+      "source_tar_sha256": "51b36bf44596ffe62a756d2352d9e6343882629af3f8410ab193f3b554e80495",
+      "build": "cargo build --release --offline --locked --target x86_64-unknown-linux-musl, rustc 1.96.0, CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld, static-pie",
+      "workspace": "base 6da79e7 dirty"
+    },
+    "binary_path_on_guest": "/local/private-path",
+    "command": "/local/private-path inspect /srv/qwen38-models/daflash-unsloth/f5d175de2cf7f720d45d6064019a81fcf056e986/UD-IQ4_XS --weight-budget-gib 88",
+    "owner": "t37h-g1-inspect",
+    "source_list": "/local/private-path"
+  },
+  "artifacts": [
+    {
+      "label": "preflight.json",
+      "path": "/tmp/daflash-m1-assets-t37g/g1/attempt2/preflight.json",
+      "bytes": 1967,
+      "sha256": "f604330c7f202de4be87c1a28c71e7b93b8eaf363d932028a2594a82fd3f73c6"
+    },
+    {
+      "label": "inspect.stdout",
+      "path": "/tmp/daflash-m1-assets-t37g/g1/attempt2/inspect.stdout",
+      "bytes": 321,
+      "sha256": "7c63de6dbf0c1083a9933f4789a65d69804531c1ab1c075962ab07d1c3505958"
+    },
+    {
+      "label": "inspect.stderr",
+      "path": "/tmp/daflash-m1-assets-t37g/g1/attempt2/inspect.stderr",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    }
+  ],
+  "limitations": {
+    "claims": "one CPU correctness comparison of inspect output on one pinned release",
+    "not_claimed": [
+      "text readiness",
+      "tokenizer behaviour",
+      "logits",
+      "throughput",
+      "latency",
+      "GPU or DMA operation",
+      "concurrency",
+      "measured slots"
+    ],
+    "digest_provenance": "expected f32le digest derived independently from the 90 raw PLE bytes before this binary was built",
+    "side_effects": "93.67 GB of shard bytes are read to verify pinned digests, which fills clean page cache; no cache was dropped and no service state was touched",
+    "basalt": {
+      "running": false,
+      "pids": [],
+      "exe": null,
+      "cmdline": null,
+      "owns_listening_ports": [],
+      "port_8100_listening": false,
+      "all_listening_ports": [
+        22,
+        2049,
+        37039,
+        40331,
+        48787,
+        56145
+      ],
+      "stopped": true
+    },
+    "ledger_constraints": "workload.slots=1 and workload.output_limit=1 are the positive admission ceilings that tools/bench.py requires of every manifest; this trial ran one process, served no request and generated no tokens"
+  }
+}
