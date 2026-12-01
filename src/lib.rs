@@ -36,8 +36,7 @@ mod vision;
 #[cfg(test)]
 mod transport;
 
-// Local M6 fixture linkage only; production has no telemetry caller.
-#[cfg(test)]
+// Live OPS-02 statistics; replay and logs remain test-only.
 mod telemetry;
 
 // Standalone disk-backed PLE fixture; no release caller.

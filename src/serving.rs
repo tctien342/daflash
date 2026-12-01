@@ -191,6 +191,7 @@ fn generate_from_prefill<T: ChargedTarget>(
             Progress::Complete { cpu, logits } => break (cpu, logits),
         }
     };
+    crate::telemetry::serving::decode();
     let mut output = OutputText {
         reasoning: tok.starts_in_reasoning(),
         pending: Vec::new(),
@@ -246,6 +247,9 @@ fn generate_from_prefill<T: ChargedTarget>(
                 }
             }
         }
+        // Same successful non-stop token frontier as completion usage. A text
+        // commit that fails above does not advance it; SSE can coalesce tokens.
+        crate::telemetry::serving::output();
     }
     output.flush(slot)?;
     Ok(ChatEnd::Finished {

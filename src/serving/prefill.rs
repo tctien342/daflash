@@ -100,6 +100,8 @@ impl<T: ChargedTarget> Prefill<T> {
                 })
                 .map_err(|e| e.to_string())?
                 .map_err(|e| e.to_string())?;
+            // Count only a successful grant still owned by the active slot.
+            crate::telemetry::serving::fresh_prefill();
             if offset == remaining.len() - 1 {
                 return Ok(Progress::Complete {
                     cpu: self.cpu,

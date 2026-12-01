@@ -186,6 +186,12 @@ pub trait ChatEngine: Send + Sync {
         Readiness::READY
     }
 
+    /// A versioned observer snapshot of the serving engine. Direct embedders
+    /// that do not own a producer report unavailable, not synthesized counters.
+    fn engine_stats(&self) -> serde_json::Value {
+        crate::telemetry::stats::unavailable()
+    }
+
     /// Hold one decoded generation request until this engine may start it. The
     /// loopback binding calls this after body decode and before dispatch on the
     /// three generation routes; the two count routes and the health route never

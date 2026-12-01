@@ -156,6 +156,7 @@ pub(super) fn readiness(readiness: Readiness) -> Value {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
     Health,
+    EngineStats,
     Chat,
     Messages,
     MessagesCount,
@@ -167,6 +168,7 @@ pub(super) enum Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Health,
+    EngineStats,
     Chat,
     Messages(Version),
     MessagesCount,
@@ -508,7 +510,7 @@ fn large_head() -> HttpError {
 /// The health route takes no body at all, so a framed, encoded or body-bearing GET
 /// is refused instead of being read as an empty request. Only an absent or exact
 /// zero `Content-Length` is accepted, and `Expect` never applies.
-fn health_framing(headers: &[httparse::Header<'_>]) -> Result<(), HttpError> {
+fn body_free_framing(headers: &[httparse::Header<'_>]) -> Result<(), HttpError> {
     if one_header(headers, "transfer-encoding")?.is_some() {
         return Err(HttpError::invalid(
             "Transfer-Encoding is not supported; this route takes no body",
@@ -577,17 +579,21 @@ fn parse_head(
     let Some(target) = select(path) else {
         return Err(HttpError::new(404, "route not found", "not_found"));
     };
-    // The health route is the one local target that is not an inference request:
-    // it allows GET, takes no body and fixes no request identifier or envelope.
-    if matches!(target, Target::Health) {
+    // Read-only local routes take no body and fix no inference request ID.
+    if matches!(target, Target::Health | Target::EngineStats) {
         if req.method != Some("GET") {
             return Err(
                 HttpError::new(405, "this route requires GET", "method_not_allowed")
                     .allowing("GET"),
             );
         }
-        health_framing(req.headers)?;
-        return Ok((Route::Health, 0));
+        body_free_framing(req.headers)?;
+        let route = if target == Target::Health {
+            Route::Health
+        } else {
+            Route::EngineStats
+        };
+        return Ok((route, 0));
     }
     // Fix the provider identifier as soon as the exact target is recognized, so
     // every rejection from here on, including 405, carries it. Only an
@@ -602,8 +608,7 @@ fn parse_head(
         ));
     }
     let route = match target {
-        // The health route returned above: no inference framing check applies to it.
-        Target::Health => unreachable!(),
+        Target::Health | Target::EngineStats => unreachable!(),
         Target::Chat => Route::Chat,
         Target::Responses => Route::Responses,
         Target::ResponsesInputTokens => Route::ResponsesInputTokens,

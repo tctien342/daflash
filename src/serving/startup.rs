@@ -18,10 +18,11 @@
 
 use super::{CpuChat, coordinator::CpuCoordinator};
 use crate::{
-    pack::QfnPack,
+    pack::{QfnPack, WarmStop},
     request::{
         ChatEngine, ChatRequest, Generation, Preflight, PromptRequest, Readiness, StartError,
     },
+    telemetry::stats::{self, Event, Stats, Warmup},
 };
 use std::{
     sync::{
@@ -68,6 +69,8 @@ struct State {
     pack: Option<Arc<QfnPack>>,
     /// Generation requests currently held in the one bounded wait.
     queued: usize,
+    warmup: Warmup,
+    cpu_state_budget_bytes: Option<usize>,
 }
 
 /// The engine a `serve` listener holds while its route is being built.
@@ -85,13 +88,14 @@ pub struct Startup {
     /// that waits: a startup warmup then gives way to demand. It is never cleared
     /// and never touches a phase, so the canary runs exactly as before.
     demand: AtomicBool,
+    stats: Option<Stats>,
 }
 
 impl Startup {
     /// A shell with nothing built yet: its listener answers health immediately and
     /// no request can start.
     pub fn new(slots: usize, admission: Duration) -> Arc<Self> {
-        Arc::new(Self {
+        let shell = Arc::new(Self {
             seats: slots.max(1),
             admission,
             state: Mutex::new(State {
@@ -99,11 +103,16 @@ impl Startup {
                 engine: None,
                 pack: None,
                 queued: 0,
+                warmup: Warmup::Pending,
+                cpu_state_budget_bytes: None,
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
             demand: AtomicBool::new(false),
-        })
+            stats: Stats::spawn(),
+        });
+        shell.observe(&shell.state.lock().unwrap());
+        shell
     }
 
     /// Open the checked CPU route, publish its counting stage, then run the
@@ -125,17 +134,18 @@ impl Startup {
         context_limit: usize,
         state_budget_bytes: usize,
     ) -> Result<(), String> {
-        let built = Arc::new(CpuChat(CpuCoordinator::build(
-            pack,
-            slots,
-            context_limit,
-            state_budget_bytes,
-        )?));
+        let mut coordinator =
+            CpuCoordinator::build(pack, slots, context_limit, state_budget_bytes)?;
+        coordinator.observe_with(self.stats.clone());
+        let built = Arc::new(CpuChat(coordinator));
         let pack = built
             .0
             .pack()
             .ok_or("the startup route holds no mapped pack")?;
-        self.publish_counting(Arc::clone(&built) as Arc<dyn ChatEngine>);
+        self.publish_counting(
+            Arc::clone(&built) as Arc<dyn ChatEngine>,
+            Some(state_budget_bytes),
+        );
         if self.stopped() {
             return Err("startup stopped before the canary".into());
         }
@@ -155,11 +165,29 @@ impl Startup {
     /// when the server shuts down (`cancel`). On a shell with no published pack it
     /// logs the skip and returns.
     pub fn warm(&self, cancel: &AtomicBool) {
-        let Some(pack) = self.state.lock().unwrap().pack.take() else {
+        let pack = {
+            let mut state = self.state.lock().unwrap();
+            let pack = state.pack.take();
+            state.warmup = if pack.is_some() {
+                Warmup::Running { advised_bytes: 0 }
+            } else {
+                Warmup::Skipped { advised_bytes: 0 }
+            };
+            self.observe(&state);
+            pack
+        };
+        let Some(pack) = pack else {
             eprintln!("warmup=skipped reason=no_pack");
             return;
         };
-        let progress = pack.warm_file_pages(&self.demand, cancel);
+        let progress = pack.warm_file_pages(&self.demand, cancel, |advised_bytes| {
+            self.observe_warmup(Warmup::Running { advised_bytes });
+        });
+        let advised_bytes = progress.advised;
+        self.observe_warmup(match progress.stopped {
+            WarmStop::Done | WarmStop::Budget => Warmup::Finished { advised_bytes },
+            _ => Warmup::Skipped { advised_bytes },
+        });
         eprintln!(
             "warmup={} advised_bytes={} cpu={}",
             progress.stopped.label(),
@@ -181,6 +209,9 @@ impl Startup {
             state.phase = Phase::Failed;
             state.engine = None;
             state.pack = None;
+            state.cpu_state_budget_bytes = None;
+            state.warmup = Warmup::Skipped { advised_bytes: 0 };
+            self.observe(&state);
         }
         self.changed.notify_all();
     }
@@ -197,11 +228,13 @@ impl Startup {
 
     /// Publish the checked route and wake the queue: a count may now answer, a
     /// generation still waits for the canary.
-    fn publish_counting(&self, engine: Arc<dyn ChatEngine>) {
+    fn publish_counting(&self, engine: Arc<dyn ChatEngine>, cpu_state_budget_bytes: Option<usize>) {
         {
             let mut state = self.state.lock().unwrap();
             state.engine = Some(engine);
             state.phase = Phase::Counting;
+            state.cpu_state_budget_bytes = cpu_state_budget_bytes;
+            self.observe(&state);
         }
         self.changed.notify_all();
     }
@@ -213,9 +246,32 @@ impl Startup {
             let mut state = self.state.lock().unwrap();
             if state.phase != Phase::Failed {
                 state.phase = phase;
+                self.observe(&state);
             }
         }
         self.changed.notify_all();
+    }
+
+    /// Emit the complete startup record under its existing writer lock, so all
+    /// queue, readiness and warmup updates have the same order as their owner.
+    fn observe(&self, state: &State) {
+        if let Some(stats) = &self.stats {
+            stats.emit(Event::Startup {
+                count_ready: state.engine.is_some(),
+                text_ready: state.phase == Phase::Ready,
+                startup_queue_depth: state.queued,
+                warmup: state.warmup,
+                cpu_state_budget_bytes: state.cpu_state_budget_bytes,
+            });
+        }
+    }
+
+    fn observe_warmup(&self, warmup: Warmup) {
+        let mut state = self.state.lock().unwrap();
+        if state.phase == Phase::Ready {
+            state.warmup = warmup;
+            self.observe(&state);
+        }
     }
 
     /// Dispatch to the published route. A direct embedder that never waited gets a
@@ -277,6 +333,12 @@ impl ChatEngine for Startup {
         }
     }
 
+    fn engine_stats(&self) -> serde_json::Value {
+        self.stats
+            .as_ref()
+            .map_or_else(stats::unavailable, Stats::snapshot)
+    }
+
     /// Hold one decoded generation request in the one wait, in seats bounded by the
     /// slot cap, and answer how long it was actually queued so the binding holds
     /// that request's ingress deadline still by the same amount.
@@ -303,6 +365,7 @@ impl ChatEngine for Startup {
             return Err(StartError::Full);
         }
         state.queued += 1;
+        self.observe(&state);
         let since = Instant::now();
         let outcome = loop {
             let spent = since.elapsed();
@@ -325,6 +388,7 @@ impl ChatEngine for Startup {
             state = next;
         };
         state.queued -= 1;
+        self.observe(&state);
         outcome
     }
 }
@@ -446,7 +510,10 @@ mod tests {
 
     impl Listener {
         fn start(shell: &Arc<Startup>) -> Self {
-            let engine: Arc<dyn ChatEngine> = shell.clone();
+            Self::with_engine(shell.clone())
+        }
+
+        fn with_engine(engine: Arc<dyn ChatEngine>) -> Self {
             let server = Server::bind("127.0.0.1:0".parse().unwrap(), engine).unwrap();
             let addr = server.local_addr().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
@@ -555,7 +622,7 @@ mod tests {
         // The checked build publishes its counting stage: a count answers from the
         // same route, and generation still waits for the canary.
         let fixture = Fixture::new();
-        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>);
+        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None);
         assert_eq!(
             listener.health(),
             json!({"live": true, "count_ready": true, "text_ready": false})
@@ -602,7 +669,7 @@ mod tests {
         // The seat the refusal did not take still holds the one queued request.
         wait_until(&shell, 1);
         let fixture = Fixture::new();
-        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>);
+        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None);
         shell.advance(Phase::Ready);
         assert!(read(first).starts_with("HTTP/1.1 200 "));
         assert_eq!(fixture.starts(), 1);
@@ -631,7 +698,7 @@ mod tests {
         let shell = Startup::new(1, WAIT);
         let listener = Listener::start(&shell);
         let fixture = Fixture::new();
-        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>);
+        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None);
         let abandoned = listener.send(&chat());
         wait_until(&shell, 1);
         drop(abandoned);
@@ -649,7 +716,7 @@ mod tests {
         let shell = Startup::new(1, WAIT);
         let listener = Listener::start(&shell);
         let fixture = Fixture::new();
-        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>);
+        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None);
         let queued = listener.send(&chat());
         wait_until(&shell, 1);
         shell.fail();
@@ -676,6 +743,38 @@ mod tests {
         let after = read(listener.send(&chat()));
         assert!(after.starts_with("HTTP/1.1 503 "), "{after}");
         assert_eq!(fixture.starts(), 0);
+    }
+
+    #[test]
+    fn engine_stats_is_read_only_and_unavailable_without_a_producer() {
+        let listener = Listener::with_engine(Fixture::new());
+        let response =
+            read(listener.send("GET /v1/engine/stats HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        let (head, _) = response.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+        assert!(head.contains("Cache-Control: no-store"), "{head}");
+        let body = error_body(&response);
+        assert_eq!(body["version"], 1);
+        assert_eq!(body["status"], "unavailable");
+        assert_eq!(body["snapshot"], Value::Null);
+
+        for (head, status) in [
+            ("POST /v1/engine/stats HTTP/1.1\r\nHost: localhost", 405),
+            (
+                "GET /v1/engine/stats HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1",
+                400,
+            ),
+            ("GET /v1/engine/stats/x HTTP/1.1\r\nHost: localhost", 404),
+        ] {
+            let response = read(listener.send(&format!("{head}\r\n\r\n")));
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{response}"
+            );
+            if status == 405 {
+                assert!(response.contains("Allow: GET"), "{response}");
+            }
+        }
     }
 
     #[test]

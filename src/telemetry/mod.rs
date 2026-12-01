@@ -1,6 +1,7 @@
 //! Telemetry. [`stats`] is the only live producer; the commit-frontier
 //! journal, its replay and its fixtures beside it stay test-only.
 
+pub(crate) mod serving;
 pub(crate) mod stats;
 
 #[cfg(test)]

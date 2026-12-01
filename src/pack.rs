@@ -224,7 +224,12 @@ impl QfnPack {
     /// `MADV_WILLNEED`, a host that publishes no node 1 list, a granted mask without
     /// a CPU on that node and a refused pin all report [`WarmStop::Unavailable`],
     /// advise nothing and log the skip instead of guessing a CPU.
-    pub(crate) fn warm_file_pages(&self, demand: &AtomicBool, cancel: &AtomicBool) -> WarmProgress {
+    pub(crate) fn warm_file_pages(
+        &self,
+        demand: &AtomicBool,
+        cancel: &AtomicBool,
+        mut observe_advised_bytes: impl FnMut(usize),
+    ) -> WarmProgress {
         let latched = || {
             if cancel.load(Ordering::Acquire) {
                 Some(WarmStop::Shutdown)
@@ -271,6 +276,7 @@ impl QfnPack {
             .filter_map(|shard| shard.file_mapping_len().map(|len| (shard, len)));
         let mut current = mapped.next();
         let mut at = 0usize;
+        let mut advised_bytes = 0;
         let mut progress = paced_pass(WARM_STEP, WARM_BUDGET, WARM_PACE, latched, |want| {
             let Some((shard, len)) = current else {
                 return Ok(WarmStep::Exhausted);
@@ -279,6 +285,8 @@ impl QfnPack {
             match shard.advise_pages(at, want)? {
                 None => Ok(WarmStep::Unsupported),
                 Some(done) => {
+                    advised_bytes += done;
+                    observe_advised_bytes(advised_bytes);
                     at += done;
                     if at == len {
                         current = mapped.next();

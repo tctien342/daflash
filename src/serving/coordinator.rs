@@ -15,6 +15,7 @@ use crate::{
     },
     scheduler::CpuByteBudget,
     slots::SlotPool,
+    telemetry::{serving::SlotScope, stats::Stats},
 };
 use std::{fmt::Display, sync::Arc, time::Instant};
 
@@ -33,6 +34,7 @@ pub(super) struct CpuCoordinator {
     policy: OperatorPolicy,
     state_budget: CpuByteBudget,
     pool: SlotPool<Delta, ChatEnd>,
+    stats: Option<Stats>,
     #[cfg(test)]
     retained: Option<RetainedP2>,
 }
@@ -90,9 +92,14 @@ impl CpuCoordinator {
             policy,
             state_budget,
             pool: SlotPool::new(slots, OUTPUT_CREDIT),
+            stats: None,
             #[cfg(test)]
             retained: None,
         })
+    }
+
+    pub(super) fn observe_with(&mut self, stats: Option<Stats>) {
+        self.stats = stats;
     }
 
     /// Exercise the complete scalar target on a fresh position-zero session from
@@ -169,6 +176,7 @@ impl CpuCoordinator {
             policy,
             state_budget,
             pool,
+            stats: None,
             retained: None,
         };
         mod04_readiness::observe(|| Event::Ready {
@@ -324,6 +332,7 @@ impl CpuCoordinator {
                 Ok(reservation)
             },
             |admission| Ok::<_, std::convert::Infallible>(admission.bind()),
+            None,
             run,
         )
     }
@@ -335,6 +344,7 @@ impl CpuCoordinator {
     ) -> Result<Generation, StartError> {
         match &self.family {
             ReadyFamily::Qfn { pack, tokenizer } => {
+                let observation = self.stats.clone().map(|stats| (stats, Instant::now()));
                 // Resolution and rendering happen once, between the deadline checks:
                 // only a request that outlives both of them may charge state.
                 let checked = within_deadline(preflight, Instant::now, || {
@@ -342,12 +352,16 @@ impl CpuCoordinator {
                         model::render_text_chat(tokenizer, messages)
                     })
                 })?;
-                launch_offer(
+                launch_with(
                     &self.pool,
                     Arc::clone(tokenizer),
                     checked,
                     || CpuAdmission::reserve(Arc::clone(pack), &self.state_budget),
                     CpuAdmission::bind,
+                    observation,
+                    |cpu, tok, prompt, limit, slot| {
+                        generate_for_target(cpu, tok, prompt, limit, slot)
+                    },
                 )
             }
             #[cfg(test)]
@@ -503,6 +517,7 @@ fn resolve_prompt(
     Ok((profile, prompt))
 }
 
+#[cfg(test)]
 fn launch_offer<A: Send + 'static, T: ChargedTarget, E: Display>(
     pool: &SlotPool<Delta, ChatEnd>,
     tokenizer: Arc<impl TargetText + Send + Sync + 'static>,
@@ -516,6 +531,7 @@ fn launch_offer<A: Send + 'static, T: ChargedTarget, E: Display>(
         checked,
         reserve,
         bind,
+        None,
         |cpu, tok, prompt, limit, slot| generate_for_target(cpu, tok, prompt, limit, slot),
     )
 }
@@ -531,6 +547,7 @@ fn launch_with<
     checked: CheckedOffer,
     reserve: impl FnOnce() -> Result<A, SessionError>,
     bind: impl FnOnce(A) -> Result<T, E> + Send + 'static,
+    observation: Option<(Stats, Instant)>,
     generate: impl FnOnce(T, &C, Vec<u32>, usize, &mut Writer) -> Result<ChatEnd, String>
     + Send
     + 'static,
@@ -542,6 +559,8 @@ fn launch_with<
     let events = submit_immediate(pool, reserve, move |admission, slot| {
         #[cfg(test)]
         let _observer = mod04_readiness::install(observer);
+        let _stats =
+            observation.map(|(stats, started)| SlotScope::enter(stats, started, prompt_tokens));
         let run = || {
             let cpu = slot
                 .step(|| bind(admission))

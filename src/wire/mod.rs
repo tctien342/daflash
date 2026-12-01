@@ -82,6 +82,7 @@ pub(crate) struct BoundChat {
 fn target(path: &str) -> Option<Target> {
     match path {
         "/healthz" => Some(Target::Health),
+        "/v1/engine/stats" => Some(Target::EngineStats),
         "/v1/chat/completions" => Some(Target::Chat),
         "/v1/messages" => Some(Target::Messages),
         "/v1/messages/count_tokens" => Some(Target::MessagesCount),
@@ -198,6 +199,12 @@ fn serve_connection(
                 return Ok(());
             }
             conn.json(200, &http::readiness(engine.readiness()))
+        }
+        Route::EngineStats => {
+            if !conn.is_live() {
+                return Ok(());
+            }
+            conn.json(200, &engine.engine_stats())
         }
         Route::Chat => {
             let chat = match chat::decode(&body) {
