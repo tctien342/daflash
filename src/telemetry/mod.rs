@@ -2,6 +2,8 @@
 
 use std::num::{NonZeroU64, NonZeroUsize};
 
+mod cpu_budget;
+mod log_store;
 mod replay;
 #[cfg(test)]
 mod tests;
