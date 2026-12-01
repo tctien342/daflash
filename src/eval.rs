@@ -39,6 +39,51 @@ pub fn evaluate(
     rows: Rows,
     output: Option<&Path>,
 ) -> Result<(), String> {
+    evaluate_inner(
+        pack,
+        ids,
+        rows,
+        output,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        None,
+    )
+}
+
+pub fn evaluate_with_gpu_experts(
+    pack: &QfnPack,
+    ids: &[u32],
+    rows: Rows,
+    output: Option<&Path>,
+) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let cubin = std::env::var_os("DAFLASH_EXPERT_CUBIN")
+            .ok_or("--gpu-experts requires DAFLASH_EXPERT_CUBIN")?;
+        let session = daflash::gpu_experts::GpuExperts::open(pack, Path::new(&cubin))?;
+        evaluate_inner(pack, ids, rows, output, Some(session))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        let _ = (pack, ids, rows, output);
+        Err("--gpu-experts is available only on Linux x86-64".into())
+    }
+}
+
+enum EvalGraph<'a> {
+    Cpu(QfnCpu<'a>),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Qsa(daflash::cpu::GpuQsaEval<'a>),
+}
+
+fn evaluate_inner(
+    pack: &QfnPack,
+    ids: &[u32],
+    rows: Rows,
+    output: Option<&Path>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))] mut gpu: Option<
+        daflash::gpu_experts::GpuExperts<'_>,
+    >,
+) -> Result<(), String> {
     // Refuse to truncate an existing receipt. A short/incomplete dump is never
     // accepted: consumers check the exit code, expected row count and digest.
     let mut writer: Box<dyn Write> = match output {
@@ -47,16 +92,61 @@ pub fn evaluate(
         )),
         None => Box::new(std::io::sink()),
     };
-    let mut cpu = QfnCpu::new(pack).map_err(|e| e.to_string())?;
+    // Temporary eval-only development seam. Before serving uses GPU QSA,
+    // Runtime must replace the environment opt-in with explicit configuration.
+    let qsa_image = std::env::var_os("DAFLASH_QSA_CUBIN");
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    if qsa_image.is_some() {
+        return Err("GPU QSA eval is available only on Linux x86-64".into());
+    }
+    let mut graph = match qsa_image {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Some(cubin) => {
+            if gpu.is_some() {
+                return Err("GPU QSA eval and --gpu-experts are separate fixtures".into());
+            }
+            let preset = std::env::var_os("DAFLASH_QSA_KERNEL");
+            let preset = match preset.as_deref() {
+                None => "ordinary",
+                Some(name) => name
+                    .to_str()
+                    .ok_or("DAFLASH_QSA_KERNEL must be ordinary or online")?,
+            };
+            EvalGraph::Qsa(daflash::cpu::GpuQsaEval::open(
+                pack,
+                Path::new(&cubin),
+                ids.len(),
+                preset,
+            )?)
+        }
+        _ => EvalGraph::Cpu(QfnCpu::new(pack).map_err(|e| e.to_string())?),
+    };
     let mut digest = Sha256::new();
     for (i, &id) in ids.iter().enumerate() {
-        let logits = cpu.step(id).map_err(|e| e.to_string())?;
+        let (position, logits) = match &mut graph {
+            EvalGraph::Cpu(cpu) => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let logits = match gpu.as_mut() {
+                    Some(gpu) => cpu.step_with_gpu_experts(id, gpu),
+                    None => cpu.step(id),
+                };
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                let logits = cpu.step(id);
+                (cpu.position(), logits)
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            EvalGraph::Qsa(qsa) => {
+                let logits = qsa.step(id);
+                (qsa.position(), logits)
+            }
+        };
+        let logits = logits.map_err(|e| e.to_string())?;
         let next = greedy(&logits).ok_or("CPU step returned no finite decision")?;
         record_row(rows, i + 1 == ids.len(), &logits, &mut digest, &mut writer)
             .map_err(|e| e.to_string())?;
         println!(
             "position={} consumed={} logits={} greedy={next}",
-            cpu.position(),
+            position,
             id,
             logits.len()
         );
@@ -64,6 +154,14 @@ pub fn evaluate(
     writer.flush().map_err(|e| e.to_string())?;
     let scope = if rows == Rows::All { "all" } else { "final" };
     println!("{scope}_logits_f32le_sha256={:x}", digest.finalize());
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(gpu) = gpu {
+        gpu.finish()?;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let EvalGraph::Qsa(qsa) = graph {
+        qsa.finish()?;
+    }
     Ok(())
 }
 

@@ -98,6 +98,54 @@ impl Moe {
         )
     }
 
+    /// The existing CPU path remains the fallback on every cache miss.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn run_gpu(
+        &self,
+        x: &[f32],
+        layer: usize,
+        gpu: &mut crate::gpu_experts::GpuExperts<'_>,
+    ) -> Result<Vec<f32>, CpuError> {
+        let ranks = route(self.router.mv(x)?, self.k)?;
+        let policy = Q5DownPolicy::portable();
+        let mut rows = Vec::with_capacity(ranks.len() + 1);
+        for (expert, weight) in ranks {
+            let row = match gpu.routed(layer, expert, x) {
+                Some(row) => row,
+                None => self.routed.run(
+                    expert,
+                    x,
+                    Some(&policy),
+                    #[cfg(test)]
+                    None,
+                )?,
+            };
+            rows.push((weight, row));
+        }
+        let weight = sigmoid(self.shared_router.mv(x)?[0]);
+        let row = match gpu.shared(layer, x) {
+            Some(row) => row,
+            None => self.shared.run(
+                0,
+                x,
+                None,
+                #[cfg(test)]
+                None,
+            )?,
+        };
+        rows.push((weight, row));
+        if let Some(output) = gpu.combine(layer, &rows) {
+            return Ok(output);
+        }
+        let mut output = zeros(x.len())?;
+        for (weight, row) in rows {
+            for (out, value) in output.iter_mut().zip(row) {
+                *out += value * weight;
+            }
+        }
+        Ok(output)
+    }
+
     fn run_inner(
         &self,
         x: &[f32],

@@ -58,6 +58,15 @@ fn visit_row(
     width: usize,
     mut emit: impl FnMut(f32),
 ) -> Result<(), KernelError> {
+    check_row(dtype, packed, width)?;
+    for block in packed.chunks_exact(dtype.block().1) {
+        visit_block(dtype, block, &mut emit);
+    }
+    Ok(())
+}
+
+/// Require `packed` to hold exactly one complete row of `width` lanes.
+fn check_row(dtype: DType, packed: &[u8], width: usize) -> Result<(), KernelError> {
     let expected = dtype
         .row_bytes(width as u64)
         .ok_or(KernelError::InvalidWidth { dtype, width })?;
@@ -66,9 +75,6 @@ fn visit_row(
             expected,
             actual: packed.len(),
         });
-    }
-    for block in packed.chunks_exact(dtype.block().1) {
-        visit_block(dtype, block, &mut emit);
     }
     Ok(())
 }

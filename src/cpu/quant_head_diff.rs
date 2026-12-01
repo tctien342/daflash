@@ -102,14 +102,15 @@ fn capture_reduced_qfn_quant_head() {
         write_f32le(&mut hidden_file, hidden);
         for (vocab, packed) in head.bytes().chunks_exact(stride).enumerate() {
             let raw = dot_row(dtype, packed, hidden).unwrap();
+            let scored = prepared.dot_row(packed).unwrap();
             assert_eq!(
-                raw.to_bits(),
+                scored.to_bits(),
                 ordinary[vocab].to_bits(),
-                "raw replay mismatch: position {pos}, token {id}, vocab {vocab}"
+                "prepared replay mismatch: position {pos}, token {id}, vocab {vocab}"
             );
             write_f32le(&mut raw_file, &[raw]);
-            write_f32le(&mut prepared_file, &[prepared.dot_row(packed).unwrap()]);
+            write_f32le(&mut prepared_file, &[scored]);
         }
-        println!("checked position={pos} token={id} raw_bitwise={VOCAB}");
+        println!("checked position={pos} token={id} prepared_bitwise={VOCAB}");
     }
 }

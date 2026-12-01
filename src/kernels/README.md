@@ -48,10 +48,14 @@ borrows the checked input; other formats allocate one compact, owned buffer.
 Rows may be unaligned. Preparation rejects unsupported weight types, empty or
 partial blocks, overflowing byte counts, non-finite input, non-finite converted
 values or scale intermediates, and failed workspace reservation. The dot checks
-the packed row length and expands weights and prepared activations as it
-accumulates in row order in f32. It does not requantize or allocate per row. It
-is not a SIMD accumulator or a new graph default; `decode_row` and `dot_row`
-retain their original behavior.
+the packed row length and does not requantize or allocate per row. Q8_0 and
+Q6_K use the pinned Broadwell lane order: eight integer partials per block,
+a fused block-scale multiply-add in each lane, then the kernel's horizontal
+sum. Q6_K applies the -32 code offset to paired 16-lane activation sums.
+F32 follows the pinned four eight-lane fused accumulators, horizontal reduction,
+and scalar tail. Other prepared dots accumulate in row order in f32. The CPU
+graph chooses prepared operands for supported packed projections; the raw
+`decode_row` and `dot_row` entry points are unchanged.
 
 | Stored weight types | Prepared type | Conversion |
 |---|---|---|
@@ -62,7 +66,8 @@ retain their original behavior.
 
 Provenance: [GGML at `918fe468dbaae80bcdaf975c1b368023f2578ead`](https://github.com/ggml-org/llama.cpp/tree/918fe468dbaae80bcdaf975c1b368023f2578ead/ggml/src):
 `ggml-cpu/ggml-cpu.c` (`type_traits_cpu`), `ggml-cpu/arch/x86/quants.c`
-(`quantize_row_q8_0`, AVX/AVX2), `ggml-quants.c` (`quantize_row_q8_K_ref`)
+(`quantize_row_q8_0`, AVX/AVX2, and `ggml_vec_dot_q6_K_q8_K` AVX2 for the lane
+structure above), `ggml-quants.c` (`quantize_row_q8_K_ref`)
 and `ggml-impl.h` (`ggml_compute_fp32_to_bf16`). Both pinned x86 and arm call
 the same Q8_K ref; its zero branch writes d and quants but skips sums. This
 implementation explicitly yields an all-zero block. NEON Q8_0 uses `1 / d`
@@ -116,6 +121,12 @@ errors versus GGML `mul_mat` separately. These are observed maxima, not threshol
 | IQ3_XXS | 6.81e-2 | 1.62e-5 |
 | IQ4_XS | 7.10e-2 | 1.14e-5 |
 | IQ4_NL | 1.59e-2 | 4.77e-7 |
+
+The Q6_K prepared column predates the lane-structure change above and is not a
+post-change measurement; the x86 evidence for that change is the fixed-input
+layer-0 `blk.0.attn_qkv.weight` replay against the pinned kernel (KER-04):
+identical Q8_K encoder bytes, and 10240 of 10240 rows bit-exact, where the
+row-order f32 dot was 7.5e-7 relative away.
 
 The separate [C++ witness](activation/oracle_witness.cpp) uses pinned native
 GGML, plus a scalar transcription of the pinned x86 converter (no x86 execution).

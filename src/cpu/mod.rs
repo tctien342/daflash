@@ -14,6 +14,8 @@ mod qsa;
 use core::fmt;
 use std::sync::Arc;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::gpu_experts::{GpuExperts, QSA_LAYER, QsaDevice, QsaKernel};
 use crate::{
     manifest::TensorInfo,
     model::{Attention, QfnConfig},
@@ -39,15 +41,28 @@ use qsa::{QsaState, QsaUpdate};
 /// An error never publishes a partial token: prior position and logical state survive.
 #[derive(Debug)]
 pub enum CpuError {
-    InvalidToken { token_id: u32, vocab_size: u64 },
-    ContextFull { limit: u64 },
-    Tensor { name: String, detail: String },
+    InvalidToken {
+        token_id: u32,
+        vocab_size: u64,
+    },
+    ContextFull {
+        limit: u64,
+    },
+    Tensor {
+        name: String,
+        detail: String,
+    },
     Graph(&'static str),
     Allocation,
     NonFinite(&'static str),
     Gdn(&'static str),
     Qsa(&'static str),
-    Layer { index: usize, source: Box<CpuError> },
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    GpuQsa(String),
+    Layer {
+        index: usize,
+        source: Box<CpuError>,
+    },
 }
 
 impl fmt::Display for CpuError {
@@ -67,6 +82,8 @@ impl fmt::Display for CpuError {
             Self::NonFinite(site) => write!(f, "QFN {site} contains a non-finite value"),
             Self::Gdn(detail) => write!(f, "GDN: {detail}"),
             Self::Qsa(detail) => write!(f, "QSA: {detail}"),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::GpuQsa(error) => write!(f, "CUDA QSA: {error}"),
             Self::Layer { index, source } => write!(f, "QFN layer {index}: {source}"),
         }
     }
@@ -77,6 +94,23 @@ impl std::error::Error for CpuError {
         match self {
             Self::Layer { source, .. } => Some(source.as_ref()),
             _ => None,
+        }
+    }
+}
+
+/// Only explicit eval callers supply a device. Serving has no exec handle.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+enum EvalDevice<'step, 'pack> {
+    Experts(&'step mut GpuExperts<'pack>),
+    Qsa(&'step mut QsaDevice),
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl<'pack> EvalDevice<'_, 'pack> {
+    fn reborrow(&mut self) -> EvalDevice<'_, 'pack> {
+        match self {
+            Self::Experts(device) => EvalDevice::Experts(device),
+            Self::Qsa(device) => EvalDevice::Qsa(device),
         }
     }
 }
@@ -177,7 +211,17 @@ impl Layer {
         x: &mut [f32],
         width: usize,
         eps: f32,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] gpu: Option<(
+            usize,
+            EvalDevice<'_, '_>,
+        )>,
     ) -> Result<Pending, CpuError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let (experts, qsa) = match gpu {
+            Some((layer, EvalDevice::Experts(device))) => (Some((layer, device)), None),
+            Some((QSA_LAYER, EvalDevice::Qsa(device))) => (None, Some(device)),
+            _ => (None, None),
+        };
         let (mixed, injection) = self.attention.mix(x, width, eps)?;
         let (y, pending) = match (&self.mixer, state) {
             (TokenMixer::Gdn(m), LayerState::Gdn(s)) => {
@@ -185,7 +229,12 @@ impl Layer {
                 (y, Pending::Gdn(next))
             }
             (TokenMixer::Qsa(m), LayerState::Qsa(s)) => {
-                let (y, next) = m.prepare(s, &mixed)?;
+                let (y, next) = m.prepare(
+                    s,
+                    &mixed,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    qsa,
+                )?;
                 (y, Pending::Qsa(next))
             }
             _ => unreachable!("bound layer and state are paired by the graph"),
@@ -193,6 +242,12 @@ impl Layer {
         scatter(x, &y, &injection);
 
         let (mixed, injection) = self.ffn.mix(x, width, eps)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let y = match experts {
+            Some((layer, gpu)) => self.moe.run_gpu(&mixed, layer, gpu),
+            None => self.moe.run(&mixed),
+        }?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let y = self.moe.run(&mixed)?;
         scatter(x, &y, &injection);
         finite(x, "HC residual")?;
@@ -237,6 +292,46 @@ pub struct QfnCpu<'a> {
     cfg: CpuConfig<'a>,
     graph: Arc<BoundGraph>,
     frontier: Frontier,
+}
+
+/// A development eval with exclusive ownership of both the CPU selector and
+/// its layer-3 device K/V. Neither half can be detached or rebound.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub struct GpuQsaEval<'pack> {
+    cpu: QfnCpu<'pack>,
+    device: QsaDevice,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl<'pack> GpuQsaEval<'pack> {
+    pub fn open(
+        pack: &'pack QfnPack,
+        cubin: &std::path::Path,
+        tokens: usize,
+        preset: &str,
+    ) -> Result<Self, String> {
+        let kernel = match preset {
+            "ordinary" => QsaKernel::Ordinary,
+            "online" => QsaKernel::Online,
+            _ => return Err("DAFLASH_QSA_KERNEL must be ordinary or online".into()),
+        };
+        let cpu = QfnCpu::new(pack).map_err(|error| error.to_string())?;
+        let device = crate::gpu_experts::open_qsa(pack, cubin, tokens, kernel)?;
+        Ok(Self { cpu, device })
+    }
+
+    pub fn step(&mut self, token: u32) -> Result<Vec<f32>, CpuError> {
+        self.cpu
+            .step_inner(token, Some(EvalDevice::Qsa(&mut self.device)))
+    }
+
+    pub fn position(&self) -> u64 {
+        self.cpu.position()
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        crate::gpu_experts::finish_qsa(self.device)
+    }
 }
 
 impl<'a> QfnCpu<'a> {
@@ -339,6 +434,35 @@ impl<'a> QfnCpu<'a> {
     /// Consume one token at the next position and return next-token logits in vocabulary ID order.
     /// Prefill uses exactly the same operation as decode. No synthetic logits are returned on error.
     pub fn step(&mut self, token_id: u32) -> Result<Vec<f32>, CpuError> {
+        self.step_inner(
+            token_id,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            None,
+        )
+    }
+
+    /// Consume one token with an explicitly owned eval expert session.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn step_with_gpu_experts(
+        &mut self,
+        token_id: u32,
+        gpu: &mut GpuExperts<'_>,
+    ) -> Result<Vec<f32>, CpuError> {
+        if !std::ptr::eq(self.cfg.as_ref(), &gpu.pack().schema().config) {
+            return Err(CpuError::Graph(
+                "GPU experts belong to a different eval pack",
+            ));
+        }
+        self.step_inner(token_id, Some(EvalDevice::Experts(gpu)))
+    }
+
+    fn step_inner(
+        &mut self,
+        token_id: u32,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] mut gpu: Option<
+            EvalDevice<'_, '_>,
+        >,
+    ) -> Result<Vec<f32>, CpuError> {
         #[cfg(test)]
         checkpoint::instrumentation::step_attempt();
         let cfg = self.cfg.as_ref();
@@ -353,11 +477,21 @@ impl<'a> QfnCpu<'a> {
                 limit: cfg.context_length,
             });
         }
-        let prepared = self.prepare_graph_step(
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let pos = self.position() as usize;
+        let prepared = self.prepare_graph_step_inner(
             token_id,
             #[cfg(test)]
             None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            gpu.as_mut().map(EvalDevice::reborrow),
         )?;
+        // Publish only after the entire token, including logits, succeeded.
+        // Neither commit can allocate or enqueue.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(EvalDevice::Qsa(qsa)) = gpu {
+            qsa.commit(pos);
+        }
         Ok(self.commit_step(prepared))
     }
 
@@ -366,10 +500,27 @@ impl<'a> QfnCpu<'a> {
         self.prepare_graph_step(token_id, None)
     }
 
+    #[cfg(test)]
     fn prepare_graph_step(
         &mut self,
         token_id: u32,
+        capture: Option<&mut boundary_diff::Capture>,
+    ) -> Result<PreparedStep, CpuError> {
+        self.prepare_graph_step_inner(
+            token_id,
+            capture,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            None,
+        )
+    }
+
+    fn prepare_graph_step_inner(
+        &mut self,
+        token_id: u32,
         #[cfg(test)] mut capture: Option<&mut boundary_diff::Capture>,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] mut gpu: Option<
+            EvalDevice<'_, '_>,
+        >,
     ) -> Result<PreparedStep, CpuError> {
         #[cfg(test)]
         checkpoint::instrumentation::step_prepare();
@@ -413,7 +564,14 @@ impl<'a> QfnCpu<'a> {
             }
             deltas.push(
                 layer
-                    .prepare(state, &mut x, width, eps)
+                    .prepare(
+                        state,
+                        &mut x,
+                        width,
+                        eps,
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                        gpu.as_mut().map(|gpu| (i, gpu.reborrow())),
+                    )
                     .map_err(|source| layer_error(i, source))?,
             );
             #[cfg(test)]

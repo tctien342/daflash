@@ -97,8 +97,17 @@ impl QsaUpdate {
     }
 }
 
-/// One layer's committed QSA state: the KV cells, the pooled keys of the complete blocks and the raw
-/// indexer keys of the incomplete block.
+/// Common projected operands after CPU RoPE and block selection. The current
+/// K/V row is still private, regardless of the consumer's residency.
+struct PreparedQsa {
+    query: Vec<f32>,
+    gate: Vec<f32>,
+    kept: Vec<usize>,
+    update: QsaUpdate,
+}
+
+/// One layer's committed QSA state: the CPU-owned KV cells (empty for a
+/// device-owned layer), complete pooled keys and raw keys of the incomplete block.
 #[derive(Default)]
 pub(super) struct QsaState {
     /// Committed cells, which is also the position of the next step.
@@ -147,19 +156,74 @@ impl QsaState {
         p: &QsaParams,
         step: QsaInput<'_>,
     ) -> Result<(Vec<f32>, QsaUpdate), &'static str> {
-        validate(p, &step, self)?;
+        let PreparedQsa {
+            query,
+            gate,
+            kept,
+            update,
+        } = self.prepare_inputs(p, step, false)?;
+        let step = Step {
+            p,
+            keys: &self.keys,
+            values: &self.values,
+            key: &update.key,
+            value: &update.value,
+            pos: self.len,
+            query: &query,
+            cells: &kept,
+        };
+        let mut out = vec![0.0f32; p.query_heads * p.head_width];
+        step.context(&mut out);
+        apply_gate(&mut out, &gate);
+        Ok((out, update))
+    }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn prepare_device(
+        &mut self,
+        p: &QsaParams,
+        step: QsaInput<'_>,
+        device: &mut crate::gpu_experts::QsaDevice,
+    ) -> Result<(Vec<f32>, QsaUpdate), super::CpuError> {
+        let PreparedQsa {
+            query,
+            gate,
+            kept,
+            mut update,
+        } = self
+            .prepare_inputs(p, step, true)
+            .map_err(super::CpuError::Qsa)?;
+        let mut out = device
+            .prepare(self.len, &query, &update.key, &update.value, &kept)
+            .map_err(super::CpuError::GpuQsa)?;
+        super::finite(&out, "CUDA QSA context")?;
+        apply_gate(&mut out, &gate);
+        // The pending device row stays private until the complete CPU step
+        // succeeds. This layer's host update owns only the indexer frontier.
+        update.key = Vec::new();
+        update.value = Vec::new();
+        Ok((out, update))
+    }
+
+    fn prepare_inputs(
+        &mut self,
+        p: &QsaParams,
+        step: QsaInput<'_>,
+        device_resident: bool,
+    ) -> Result<PreparedQsa, &'static str> {
+        validate(p, &step, self, device_resident)?;
         let pos = self.len;
         let cells = pos + 1;
-        let row = p.kv_heads * p.head_width;
         let completes = cells.is_multiple_of(p.pool);
-
-        self.keys
-            .try_reserve(row)
-            .map_err(|_| "QSA: state capacity")?;
-        self.values
-            .try_reserve(row)
-            .map_err(|_| "QSA: state capacity")?;
+        if !device_resident {
+            let row = p.kv_heads * p.head_width;
+            self.keys
+                .try_reserve(row)
+                .map_err(|_| "QSA: state capacity")?;
+            self.values
+                .try_reserve(row)
+                .map_err(|_| "QSA: state capacity")?;
+        }
         self.tail
             .try_reserve(p.index_width)
             .map_err(|_| "QSA: state capacity")?;
@@ -251,28 +315,17 @@ impl QsaState {
         let keep = (p.top_k / p.pool).min(blocks);
         let kept = kept_cells(&scores, keep, p.pool, cells);
 
-        let step = Step {
-            p,
-            keys: &self.keys,
-            values: &self.values,
-            key: &key,
-            value: &value,
-            pos,
-            query: &query,
-            cells: &kept,
-        };
-        let mut out = vec![0.0f32; p.query_heads * width];
-        step.context(&gate, &mut out);
-
-        Ok((
-            out,
-            QsaUpdate {
+        Ok(PreparedQsa {
+            query,
+            gate,
+            kept,
+            update: QsaUpdate {
                 key,
                 value,
                 index_key,
                 pooled,
             },
-        ))
+        })
     }
 
     /// Publishes a prepared step. Infallible: [`QsaState::prepare`] reserved the capacity.
@@ -312,8 +365,8 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// Softmax-weighted V over the kept cells for every query head, then the sigmoid gate.
-    fn context(&self, gate: &[f32], out: &mut [f32]) {
+    /// Softmax-weighted V over the kept cells for every query head.
+    fn context(&self, out: &mut [f32]) {
         let p = self.p;
         let width = p.head_width;
         let group = p.query_heads / p.kv_heads;
@@ -342,10 +395,14 @@ impl<'a> Step<'a> {
                     *value += weight * v;
                 }
             }
-            for (value, &g) in slot.iter_mut().zip(&gate[h * width..(h + 1) * width]) {
-                *value *= 1.0 / (1.0 + (-g).exp());
-            }
         }
+    }
+}
+
+fn apply_gate(out: &mut [f32], gate: &[f32]) {
+    debug_assert_eq!(out.len(), gate.len());
+    for (value, &g) in out.iter_mut().zip(gate) {
+        *value *= 1.0 / (1.0 + (-g).exp());
     }
 }
 
@@ -405,7 +462,12 @@ fn rope(x: &mut [f32], rotate: usize, frequency_base: f32, position: usize) {
     }
 }
 
-fn validate(p: &QsaParams, step: &QsaInput<'_>, state: &QsaState) -> Result<(), &'static str> {
+fn validate(
+    p: &QsaParams,
+    step: &QsaInput<'_>,
+    state: &QsaState,
+    device_resident: bool,
+) -> Result<(), &'static str> {
     if p.head_width == 0
         || p.query_heads == 0
         || p.kv_heads == 0
@@ -448,8 +510,13 @@ fn validate(p: &QsaParams, step: &QsaInput<'_>, state: &QsaState) -> Result<(), 
     {
         return Err("QSA: input row width");
     }
-    if state.keys.len() != state.len * p.kv_heads * width
-        || state.values.len() != state.len * p.kv_heads * width
+    let host_kv = if device_resident {
+        0
+    } else {
+        state.len * p.kv_heads * width
+    };
+    if state.keys.len() != host_kv
+        || state.values.len() != host_kv
         || state.pooled.len() != (state.len / p.pool) * p.index_width
         || state.tail.len() != (state.len % p.pool) * p.index_width
     {

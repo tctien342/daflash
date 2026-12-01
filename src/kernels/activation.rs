@@ -1,14 +1,22 @@
 //! Opt-in activation preparation for the pinned GGML Broadwell vec_dot traits.
 
-use super::{KernelError, dot_row, half, le_u32, visit_row};
+use super::{KernelError, check_row, half, le_u32, visit_row};
 use crate::manifest::DType;
 use std::{error::Error, fmt};
 
+const F32_LANES: usize = 8;
+const F32_ACCUMULATORS: usize = 4;
+const F32_STEP: usize = F32_ACCUMULATORS * F32_LANES;
 const Q8_0_LANES: usize = 32;
 const Q8_0_BYTES: usize = 2 + Q8_0_LANES;
 const Q8_K_LANES: usize = 256;
 const Q8_K_SUM_GROUP: usize = 16;
 const Q8_K_BYTES: usize = 4 + Q8_K_LANES + 2 * (Q8_K_LANES / Q8_K_SUM_GROUP);
+const Q6_K_BYTES: usize = 210;
+const Q6_K_SCALES: usize = 192;
+const Q6_K_SCALE: usize = 208;
+/// Lane partials of the pinned x86 Q6_K kernel: one AVX2 `__m256i` of i32 sums.
+const Q6_K_PARTIALS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivationError {
@@ -109,22 +117,29 @@ impl PreparedInput<'_> {
     /// Dot a complete row of the weight dtype passed to preparation. Row
     /// length is checked; the caller supplies the matching dtype's bytes.
     /// Expands prepared values during the dot, with no allocation or
-    /// requantization. Row-order f32 accumulation is not GGML SIMD arithmetic.
+    /// requantization. F32, Q8_0 and Q6_K use pinned Broadwell lane ordering.
     pub fn dot_row(&self, packed: &[u8]) -> Result<f32, KernelError> {
         match &self.values {
-            Values::F32(input) => dot_row(self.dtype, packed, input),
+            Values::F32(input) => f32_lane_dot(input, packed, self.width),
             Values::Bf16(bytes) => self.dot(
                 packed,
                 bytes
                     .chunks_exact(2)
                     .map(|b| f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16)),
             ),
+            Values::Q8_0(bytes) if self.dtype == DType::Q8_0 => {
+                q8_0_lane_dot(bytes, packed, self.width)
+            }
             Values::Q8_0(bytes) => self.dot(
                 packed,
                 bytes
                     .chunks_exact(Q8_0_BYTES)
                     .flat_map(|b| dequant_quants(half(b), &b[2..])),
             ),
+            Values::Q8K(bytes) if self.dtype == DType::Q6K => {
+                check_row(self.dtype, packed, self.width)?;
+                Ok(dot_q6k_q8k(packed, bytes))
+            }
             Values::Q8K(bytes) => self.dot(
                 packed,
                 bytes
@@ -145,6 +160,146 @@ impl PreparedInput<'_> {
 
 fn dequant_quants(scale: f32, quants: &[u8]) -> impl Iterator<Item = f32> + '_ {
     quants.iter().map(move |&q| scale * f32::from(q as i8))
+}
+
+/// Pinned Broadwell `ggml_vec_dot_f32` for an F32 weight row: four 8-lane fma
+/// accumulators over a 32-lane step in row order, the macro's tree reduction
+/// (`x0+x2`, `x1+x3`, low+high 128-bit halves, two `hadd`), then the scalar
+/// remainder in row order with each product rounded before it is added. Every
+/// projection of this model has a width that is a multiple of the 32-lane step.
+/// The pinned `-O3 -ffp-contract=fast` build may fuse the product of the last
+/// one to three leftover lanes; the source loop does not, and such rows cannot
+/// be reproduced bit for bit here.
+fn f32_lane_dot(prepared: &[f32], packed: &[u8], width: usize) -> Result<f32, KernelError> {
+    let expected = DType::F32
+        .row_bytes(width as u64)
+        .ok_or(KernelError::InvalidWidth {
+            dtype: DType::F32,
+            width,
+        })?;
+    if packed.len() != expected {
+        return Err(KernelError::PackedLength {
+            expected,
+            actual: packed.len(),
+        });
+    }
+    let body = width - width % F32_STEP;
+    let mut acc = [[0.0f32; F32_LANES]; F32_ACCUMULATORS];
+    for (values, weights) in prepared[..body]
+        .chunks_exact(F32_STEP)
+        .zip(packed[..body * 4].chunks_exact(F32_STEP * 4))
+    {
+        let groups = values
+            .chunks_exact(F32_LANES)
+            .zip(weights.chunks_exact(F32_LANES * 4));
+        for (lane, (value, weight)) in acc.iter_mut().zip(groups) {
+            let weight = weight.chunks_exact(4);
+            for (sum, (&x, w)) in lane.iter_mut().zip(value.iter().zip(weight)) {
+                *sum = f32::from_bits(le_u32(w)).mul_add(x, *sum);
+            }
+        }
+    }
+    let lane_sum = |lane: usize| (acc[0][lane] + acc[2][lane]) + (acc[1][lane] + acc[3][lane]);
+    let folded = |lane: usize| lane_sum(lane) + lane_sum(lane + F32_LANES / 2);
+    let mut sum = (folded(0) + folded(1)) + (folded(2) + folded(3));
+    for (&x, w) in prepared[body..]
+        .iter()
+        .zip(packed[body * 4..].chunks_exact(4))
+    {
+        sum += f32::from_bits(le_u32(w)) * x;
+    }
+    Ok(sum)
+}
+
+/// Pinned Broadwell `ggml_vec_dot_q8_0_q8_0` for a Q8_0 weight row: the fp16
+/// scale product, one exact four-lane integer sum per group, a fused
+/// multiply-add into the group's f32 lane in block order, then `hsum_float_8`.
+/// Prepared quants are within `-127..=127`, so the sign and saturating pair
+/// tricks of the pinned integer path cannot alter an exact i32 product.
+fn q8_0_lane_dot(prepared: &[u8], packed: &[u8], width: usize) -> Result<f32, KernelError> {
+    let expected = DType::Q8_0
+        .row_bytes(width as u64)
+        .ok_or(KernelError::InvalidWidth {
+            dtype: DType::Q8_0,
+            width,
+        })?;
+    if packed.len() != expected {
+        return Err(KernelError::PackedLength {
+            expected,
+            actual: packed.len(),
+        });
+    }
+    let mut acc = [0.0f32; 8];
+    for (weight, activation) in packed
+        .chunks_exact(Q8_0_BYTES)
+        .zip(prepared.chunks_exact(Q8_0_BYTES))
+    {
+        let d = half(weight) * half(activation);
+        for (group, lane) in acc.iter_mut().enumerate() {
+            let start = 2 + 4 * group;
+            let mut sum = 0i32;
+            for offset in start..start + 4 {
+                sum += i32::from(weight[offset] as i8) * i32::from(activation[offset] as i8);
+            }
+            *lane = d.mul_add(sum as f32, *lane);
+        }
+    }
+    Ok(((acc[0] + acc[4]) + (acc[2] + acc[6])) + ((acc[1] + acc[5]) + (acc[3] + acc[7])))
+}
+
+/// One Q6_K lane code: the low nibble plane and the high bit pair.
+fn q6k_code(w: &[u8], half: usize, plane: usize, lane: usize) -> u8 {
+    let low = (w[64 * half + 32 * (plane % 2) + lane] >> (4 * (plane / 2))) & 0x0f;
+    let high = (w[128 + 32 * half + lane] >> (2 * plane)) & 3;
+    low | (high << 4)
+}
+
+/// Q6_K dot in the pinned x86 Broadwell lane order (KER-04).
+///
+/// `ggml_vec_dot_q6_K_q8_K` at the pin keeps eight i32 lane partials per block:
+/// each covers four lanes of one 32-lane plane, scaled by the group scale of its
+/// half-plane. The -32 code offset is not folded into those lanes; upstream
+/// subtracts `32 * (bsum[2m] * scale[2m] + bsum[2m+1] * scale[2m+1])` from lane
+/// `m` as one shift of the paired 16-lane group sums, so the correction and the
+/// lane that carries it are deliberately different lanes. Each block then takes
+/// one fused scale multiply-add, and the eight lanes are summed in the kernel's
+/// `hsum_float_8` tree. Reproducing that structure reproduces the reference f32
+/// result, not merely its integer block sum.
+fn dot_q6k_q8k(packed: &[u8], prepared: &[u8]) -> f32 {
+    let mut acc = [0.0f32; Q6_K_PARTIALS];
+    for (w, x) in packed
+        .chunks_exact(Q6_K_BYTES)
+        .zip(prepared.chunks_exact(Q8_K_BYTES))
+    {
+        let d = f32::from_bits(le_u32(x)) * half(&w[Q6_K_SCALE..]);
+        let quants = &x[4..4 + Q8_K_LANES];
+        let sums = &x[4 + Q8_K_LANES..];
+        let scale = |group: usize| i32::from(w[Q6_K_SCALES + group] as i8);
+        let mut partials = [0i32; Q6_K_PARTIALS];
+        for half in 0..2 {
+            for plane in 0..4 {
+                let start = Q8_K_LANES / 2 * half + 32 * plane;
+                for (m, partial) in partials.iter_mut().enumerate() {
+                    let mut dot = 0i32;
+                    for lane in 4 * m..4 * m + 4 {
+                        dot += i32::from(q6k_code(w, half, plane, lane))
+                            * i32::from(quants[start + lane] as i8);
+                    }
+                    *partial += scale(8 * half + 2 * plane + m / 4) * dot;
+                }
+            }
+        }
+        for (m, partial) in partials.iter_mut().enumerate() {
+            let paired = |group: usize| {
+                i32::from(i16::from_le_bytes([sums[2 * group], sums[2 * group + 1]]))
+            };
+            *partial -= 32 * (paired(2 * m) * scale(2 * m) + paired(2 * m + 1) * scale(2 * m + 1));
+        }
+        for (a, partial) in acc.iter_mut().zip(partials) {
+            *a = d.mul_add(partial as f32, *a);
+        }
+    }
+    ((acc[0] + acc[4]) + (acc[2] + acc[6])) + ((acc[1] + acc[5]) + (acc[3] + acc[7]))
 }
 
 fn encode_blocks(

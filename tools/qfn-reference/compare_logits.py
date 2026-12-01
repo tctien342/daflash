@@ -9,6 +9,13 @@ Thresholds are the predeclared ones from ``docs/cpu-reference.md`` / ``TOLERANCE
 never decides that "close enough" means parity for a different model, quantization, KV type or
 token list: the caller names both artifacts and their digests in the receipt.
 
+``--protocol v1`` (default) is unchanged and byte-identical, so recorded v1 receipts replay.
+``--protocol v2`` is the "G1 protocol v2" of ``docs/cpu-reference.md``: ``KL(reference ||
+candidate)`` over the full-vocabulary softmax (per position and mean) and the log-probability gap
+at the reference greedy token, with greedy equality only where the reference margin is not fragile.
+v1's raw metrics stay in the receipt as diagnostics, not as gates. v2's thresholds are the
+predeclared constants and accept no override.
+
 Exit codes:
   0  pass
   1  a gate failed
@@ -30,6 +37,13 @@ DEFAULT_THRESHOLDS = {
     "rel_l2_max": 1e-3,
     "top1_abs_max": 0.02,
     "margin_floor": 0.01,
+}
+# ``docs/cpu-reference.md`` "G1 protocol v2": the distribution is gated, the raw vectors are not.
+DEFAULT_THRESHOLDS_V2 = {
+    "kl_mean_max": 1e-3,
+    "kl_max": 1e-2,
+    "logprob_abs_max": 0.05,
+    "margin_floor": 0.1,
 }
 MAX_VOCAB = 1 << 24
 
@@ -160,7 +174,55 @@ def row_metrics(reference: array.array, candidate: array.array) -> dict:
     }
 
 
-def compare(reference_path: str, candidate_path: str, n_vocab: int, expect_positions: int, thresholds: dict) -> dict:
+def log_softmax(row: array.array) -> list[float]:
+    """Shifted log-softmax: subtract the row maximum before the normalizer, not after.
+
+    ``x - (max + log sum)`` cancels the whole normalizer when ``|max|`` is far larger than the
+    row's spread (two uniform rows of ``1e20`` would lose ``log 2``), so the maximum is removed
+    first and the sum stays a small number.
+    """
+    peak = max(row)
+    log_sum = math.log(math.fsum(math.exp(float(value) - peak) for value in row))
+    return [(float(value) - peak) - log_sum for value in row]
+
+
+def distribution_metrics(reference: array.array, candidate: array.array, greedy_reference: int) -> dict:
+    """``KL(reference || candidate)`` over the full-vocabulary softmax, and the log-probability gap
+    at the reference greedy token.
+
+    Only scorable rows reach this function, so both rows are finite and every log-probability is
+    finite. Individual probabilities may still underflow to 0 for a logit far below the row
+    maximum; that is their limit and contributes 0 to the sum, so no term can be ``inf`` or ``nan``.
+    """
+    logp_reference_row = log_softmax(reference)
+    logp_candidate_row = log_softmax(candidate)
+    kl = math.fsum(
+        math.exp(logp_reference) * (logp_reference - logp_candidate)
+        for logp_reference, logp_candidate in zip(logp_reference_row, logp_candidate_row)
+    )
+    logp_reference = logp_reference_row[greedy_reference]
+    logp_candidate = logp_candidate_row[greedy_reference]
+    delta = logp_candidate - logp_reference
+    return {
+        "kl": max(kl, 0.0),  # KL is non-negative; a sum below 0 is noise on near-identical rows
+        "logp_ref_greedy": logp_reference,
+        "logp_cand_greedy": logp_candidate,
+        "logp_delta": delta,
+        "logp_abs_delta": abs(delta),
+    }
+
+
+def distribution_checks(metrics: dict, fragile: bool, thresholds: dict) -> dict:
+    """v2 gates for one position: KL here, the log-probability gap, non-fragile greedy."""
+    return {
+        "greedy": metrics["greedy_agree"] if not fragile else True,
+        "kl": metrics["kl"] <= thresholds["kl_max"],
+        "logprob": metrics["logp_abs_delta"] <= thresholds["logprob_abs_max"],
+    }
+
+
+def compare(reference_path: str, candidate_path: str, n_vocab: int, expect_positions: int,
+            thresholds: dict, protocol: str = "v1") -> dict:
     reference_rows, reference_sha = load_rows(reference_path, n_vocab)
     candidate_rows, candidate_sha = load_rows(candidate_path, n_vocab)
 
@@ -173,6 +235,8 @@ def compare(reference_path: str, candidate_path: str, n_vocab: int, expect_posit
             f"candidate has {len(candidate_rows)} positions, protocol expects {expect_positions}"
         )
 
+    check_names = ("greedy", "kl", "logprob") if protocol == "v2" else (
+        "greedy", "cosine", "relative_l2", "top1_abs")
     rows = []
     invalid_rows = 0
     for position in range(expect_positions):
@@ -182,20 +246,23 @@ def compare(reference_path: str, candidate_path: str, n_vocab: int, expect_posit
             rows.append({
                 "position": position,
                 "verdict": scored["verdict"],
-                "pass": {"greedy": False, "cosine": False, "relative_l2": False, "top1_abs": False},
+                "pass": dict.fromkeys(check_names, False),
                 "row_pass": False,
             })
             continue
 
         metrics = scored["metrics"]
+        if protocol == "v2":
+            metrics.update(distribution_metrics(
+                reference_rows[position], candidate_rows[position], metrics["greedy_ref"]))
         fragile = metrics["margin_ref"] < thresholds["margin_floor"]
-        checks = {
+        checks = distribution_checks(metrics, fragile, thresholds) if protocol == "v2" else {
             "greedy": metrics["greedy_agree"] if not fragile else True,
             "cosine": metrics["cosine"] >= thresholds["cos_min"],
             "relative_l2": metrics["relative_l2"] <= thresholds["rel_l2_max"],
             "top1_abs": metrics["top1_abs_diff"] <= thresholds["top1_abs_max"],
         }
-        rows.append({
+        row = {
             "position": position,
             "verdict": None,
             "greedy_ref": metrics["greedy_ref"],
@@ -213,7 +280,10 @@ def compare(reference_path: str, candidate_path: str, n_vocab: int, expect_posit
             "top1_abs_diff": metrics["top1_abs_diff"],
             "pass": checks,
             "row_pass": all(checks.values()),
-        })
+        }
+        if protocol == "v2":
+            row.update(metrics)  # appends the distribution metrics after the shared row fields
+        rows.append(row)
 
     scored_rows = [row for row in rows if row["verdict"] is None]
     summary = {
@@ -230,13 +300,23 @@ def compare(reference_path: str, candidate_path: str, n_vocab: int, expect_posit
         "max_top1_abs_diff": max((row["top1_abs_diff"] for row in scored_rows), default=None),
         "rows_passing": sum(1 for row in rows if row["row_pass"]),
     }
+    if protocol == "v2":
+        mean_kl = math.fsum(row["kl"] for row in scored_rows) / len(scored_rows) if scored_rows else None
+        summary.update({
+            "mean_kl": mean_kl,
+            "max_kl": max((row["kl"] for row in scored_rows), default=None),
+            "max_logp_abs_delta": max((row["logp_abs_delta"] for row in scored_rows), default=None),
+            "kl_mean_pass": mean_kl is not None and mean_kl <= thresholds["kl_mean_max"],
+            "greedy_mismatches": [row["position"] for row in scored_rows if not row["greedy_agree"]],
+        })
     summary["pass"] = (
         invalid_rows == 0
         and summary["rows_passing"] == expect_positions
         and summary["greedy_agree_all_non_fragile"]
+        and summary.get("kl_mean_pass", True)
     )
-    return {
-        "tool": "daflash-compare-logits/1",
+    receipt = {
+        "tool": "daflash-compare-logits/1" if protocol == "v1" else "daflash-compare-logits/2",
         "layout": "f32le, n_vocab per position, token order",
         "protocol": {
             "expect_positions": expect_positions,
@@ -247,6 +327,9 @@ def compare(reference_path: str, candidate_path: str, n_vocab: int, expect_posit
         "summary": summary,
         "rows": rows,
     }
+    if protocol == "v2":
+        receipt["protocol"]["name"] = protocol
+    return receipt
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -256,29 +339,44 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--n-vocab", type=positive_int, required=True)
     parser.add_argument("--expect-positions", type=int, default=DEFAULT_EXPECT_POSITIONS)
     parser.add_argument("--json", dest="json_path")
+    parser.add_argument("--protocol", choices=("v1", "v2"), default="v1",
+                        help="v1: raw-logit gates (default, unchanged); v2: distribution gates")
     parser.add_argument("--cos-min", type=float, default=DEFAULT_THRESHOLDS["cos_min"])
     parser.add_argument("--rel-l2-max", type=float, default=DEFAULT_THRESHOLDS["rel_l2_max"])
     parser.add_argument("--top1-abs-max", type=float, default=DEFAULT_THRESHOLDS["top1_abs_max"])
-    parser.add_argument("--margin-floor", type=float, default=DEFAULT_THRESHOLDS["margin_floor"])
+    parser.add_argument("--margin-floor", type=float, default=None,
+                        help="v1 only: reference top-1 margin below which greedy is not checked "
+                             "(default 0.01; v2 fixes it at 0.1 and takes no override)")
     args = parser.parse_args(argv)
 
     if args.expect_positions < 1:
         parser.error("--expect-positions must be at least 1")
-    thresholds = {
-        "cos_min": args.cos_min,
-        "rel_l2_max": args.rel_l2_max,
-        "top1_abs_max": args.top1_abs_max,
-        "margin_floor": args.margin_floor,
-    }
-    if not 0.0 < thresholds["cos_min"] <= 1.0:
-        parser.error("--cos-min must be in (0, 1]")
-    if not 0.0 < thresholds["rel_l2_max"]:
-        parser.error("--rel-l2-max must be positive")
-    if thresholds["top1_abs_max"] < 0.0 or thresholds["margin_floor"] < 0.0:
-        parser.error("--top1-abs-max and --margin-floor must be non-negative")
+    if args.protocol == "v2":
+        # v2 thresholds are predeclared by the protocol owner, so nothing here may move them.
+        if args.margin_floor is not None:
+            parser.error("--margin-floor is fixed at 0.1 for v2; v2 takes no threshold override")
+        legacy = {key: getattr(args, key) for key in ("cos_min", "rel_l2_max", "top1_abs_max")}
+        if legacy != {key: DEFAULT_THRESHOLDS[key] for key in legacy}:
+            parser.error("--cos-min, --rel-l2-max and --top1-abs-max are v1 gates; "
+                         "v2 reports those raw metrics as diagnostics only")
+        thresholds = dict(DEFAULT_THRESHOLDS_V2)
+    else:
+        thresholds = {
+            "cos_min": args.cos_min,
+            "rel_l2_max": args.rel_l2_max,
+            "top1_abs_max": args.top1_abs_max,
+            "margin_floor": DEFAULT_THRESHOLDS["margin_floor"] if args.margin_floor is None else args.margin_floor,
+        }
+        if not 0.0 < thresholds["cos_min"] <= 1.0:
+            parser.error("--cos-min must be in (0, 1]")
+        if not 0.0 < thresholds["rel_l2_max"]:
+            parser.error("--rel-l2-max must be positive")
+        if thresholds["top1_abs_max"] < 0.0 or thresholds["margin_floor"] < 0.0:
+            parser.error("--top1-abs-max and --margin-floor must be non-negative")
 
     try:
-        receipt = compare(args.reference, args.candidate, args.n_vocab, args.expect_positions, thresholds)
+        receipt = compare(args.reference, args.candidate, args.n_vocab, args.expect_positions,
+                          thresholds, args.protocol)
     except InputError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
@@ -299,15 +397,23 @@ def main(argv: list[str] | None = None) -> int:
         f"min_cosine={summary['min_cosine']} max_relative_l2={summary['max_relative_l2']} "
         f"max_abs_diff={summary['max_abs_diff']} max_top1_abs_diff={summary['max_top1_abs_diff']}"
     )
+    if args.protocol == "v2":
+        print(
+            f"mean_kl={summary['mean_kl']} max_kl={summary['max_kl']} "
+            f"max_logp_abs_delta={summary['max_logp_abs_delta']} "
+            f"kl_mean_pass={summary['kl_mean_pass']} greedy_mismatches={summary['greedy_mismatches']}"
+        )
     for row in receipt["rows"]:
         if row["verdict"] is not None:
             print(f"  pos {row['position']}: verdict={row['verdict']} pass=False")
             continue
+        distribution = ("" if args.protocol == "v1" else
+                        f" kl={row['kl']:.6g} logp_abs={row['logp_abs_delta']:.6g}")
         print(
             f"  pos {row['position']}: greedy ref={row['greedy_ref']} cand={row['greedy_cand']} "
             f"checked={row['greedy_checked']} margin={row['margin_ref']:.6g} "
             f"cos={row['cosine']:.12g} rel_l2={row['relative_l2']:.6g} "
-            f"top1_abs={row['top1_abs_diff']:.6g} pass={row['row_pass']}"
+            f"top1_abs={row['top1_abs_diff']:.6g}{distribution} pass={row['row_pass']}"
         )
     print(f"pass={summary['pass']}")
 

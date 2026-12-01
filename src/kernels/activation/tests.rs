@@ -15,9 +15,59 @@ fn f32_borrows_and_preserves_input_bits() {
     let prepared = prepare_projection_input(DType::F32, &input).unwrap();
     assert!(matches!(prepared.values, Values::F32(x) if std::ptr::eq(x, &input[..])));
     let packed = [1.0f32, -1.0, 0.125].map(f32::to_le_bytes).concat();
+    // Three lanes have no vector body, so the prepared order is the raw one.
     assert_eq!(
         prepared.dot_row(&packed).unwrap().to_bits(),
-        dot_row(DType::F32, &packed, &input).unwrap().to_bits()
+        crate::kernels::dot_row(DType::F32, &packed, &input)
+            .unwrap()
+            .to_bits()
+    );
+}
+
+/// Lanes of the prepared F32 fixture: a full mantissa in `[0.5, 1.0)` for the
+/// weight and `[2.0, 4.0)` for the activation, with signs that vary per lane.
+fn f32_weight_lane(i: u32) -> f32 {
+    let sign = u32::from((i * 3) % 5 < 2) * 0x8000_0000;
+    f32::from_bits(sign | 0x3f00_0000 | (i.wrapping_mul(2_654_435_761) % 0x0080_0000))
+}
+
+fn f32_activation_lane(i: u32) -> f32 {
+    let sign = u32::from((i * 7).is_multiple_of(4)) * 0x8000_0000;
+    f32::from_bits(sign | 0x4000_0000 | ((i.wrapping_mul(40_503) + 12_345) % 0x0080_0000))
+}
+
+#[test]
+fn f32_dot_matches_pinned_broadwell_accumulators() {
+    // Golden bits from the pinned ggml_vec_dot_f32 object code
+    // (`vec.cpp.o` of GGML 918fe468, -O3 -march=native on Broadwell) executed
+    // over these exact lanes. Every width is a multiple of 32 except 80, whose
+    // sixteen leftover lanes take the scalar remainder loop.
+    for (width, expected) in [
+        (32, 0x4047_3a4f),
+        (80, 0x417b_9a17),
+        (96, 0x41ad_7082),
+        (10240, 0x4511_33ca),
+    ] {
+        let input: Vec<f32> = (0..width).map(|i| f32_activation_lane(i as u32)).collect();
+        let packed: Vec<u8> = (0..width)
+            .flat_map(|i| f32_weight_lane(i as u32).to_le_bytes())
+            .collect();
+        let prepared = prepare_projection_input(DType::F32, &input).unwrap();
+        let dot = prepared.dot_row(&packed).unwrap().to_bits();
+        assert_eq!(dot, expected, "width {width}");
+    }
+
+    // The raw dot is the row-order sum of the same lanes, so the vector body
+    // and its reduction are distinguishable from it.
+    let input: Vec<f32> = (0..96).map(f32_activation_lane).collect();
+    let packed: Vec<u8> = (0..96u32)
+        .flat_map(|i| f32_weight_lane(i).to_le_bytes())
+        .collect();
+    let row_order = crate::kernels::dot_row(DType::F32, &packed, &input).unwrap();
+    let prepared = prepare_projection_input(DType::F32, &input).unwrap();
+    assert_ne!(
+        prepared.dot_row(&packed).unwrap().to_bits(),
+        row_order.to_bits()
     );
 }
 
@@ -199,4 +249,117 @@ fn rejects_bad_inputs_before_exposing_prepared_data() {
     let prepared = prepare_projection_input(DType::Q8_0, &input).unwrap();
     assert_eq!(&encoded(&prepared)[..2], &[0; 2]);
     assert_eq!(&encoded(&prepared)[2..], &[127; 32]);
+}
+
+#[test]
+fn q8_0_pair_dot_matches_pinned_broadwell_lane_order() {
+    // Four Q8_0 blocks of dyadic activation lanes. `0x4097_f165` is
+    // ggml_vec_dot_q8_0_q8_0 from the pinned x86 AVX2 object code over these
+    // exact prepared bytes and weight blocks; `0x4097_f167` is the row-order
+    // expansion of the same values, so the golden separates the orderings.
+    let input: Vec<f32> = (0..128)
+        .map(|i| ((i * i) % 61) as f32 * 0.015625 - 0.5)
+        .collect();
+    let prepared = prepare_projection_input(DType::Q8_0, &input).unwrap();
+    let mut packed = vec![0u8; 4 * Q8_0_BYTES];
+    for (block_index, block) in packed.chunks_exact_mut(Q8_0_BYTES).enumerate() {
+        block[..2]
+            .copy_from_slice(&[0x1c2d_u16, 0x2d40, 0x1a49, 0x1e66][block_index].to_le_bytes());
+        for (lane, q) in block[2..].iter_mut().enumerate() {
+            *q = (((lane * 3 + block_index * 5) % 255) as i32 - 127) as i8 as u8;
+        }
+    }
+    assert_eq!(prepared.dot_row(&packed).unwrap().to_bits(), 0x4097_f165);
+
+    let mut row_order = 0.0f32;
+    let weights = packed
+        .chunks_exact(Q8_0_BYTES)
+        .flat_map(|b| dequant_quants(half(b), &b[2..]));
+    let activations = encoded(&prepared)
+        .chunks_exact(Q8_0_BYTES)
+        .flat_map(|b| dequant_quants(half(b), &b[2..]));
+    for (weight, activation) in weights.zip(activations) {
+        row_order += weight * activation;
+    }
+    assert_eq!(row_order.to_bits(), 0x4097_f167);
+}
+
+#[test]
+fn q6k_prepared_dot_fuses_the_block_scale() {
+    // Two blocks whose lane partials are large and partly cancel: a separately
+    // rounded `d * partial + acc` gives 0x46217071 here, the fused form the
+    // pinned kernel uses gives the bits asserted below.
+    let mut word = 20_261_202u32;
+    let mut next = || {
+        word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        word
+    };
+    let mut row = vec![0u8; 2 * Q6_K_BYTES];
+    for byte in &mut row {
+        *byte = next() as u8;
+    }
+    row[Q6_K_SCALE..Q6_K_SCALE + 2].copy_from_slice(&0x3c00u16.to_le_bytes()); // 1.0
+    row[Q6_K_BYTES + Q6_K_SCALE..].copy_from_slice(&0x3800u16.to_le_bytes()); // 0.5
+    let input: Vec<f32> = (0..2 * Q8_K_LANES)
+        .map(|_| (next() >> 8) as f32 / 16_777_216.0 - 0.5)
+        .collect();
+    let prepared = prepare_projection_input(DType::Q6K, &input).unwrap();
+
+    // Golden bits from the same one-row `ggml_mul_mat` replay as above.
+    assert_eq!(prepared.dot_row(&row).unwrap().to_bits(), 0x4621_7070);
+}
+
+#[test]
+fn q6k_prepared_dot_keeps_the_reference_lane_structure() {
+    // One Q6_K block exercising all sixteen group scales, both high-bit planes
+    // and a non-unit block scale. The pinned kernel converts eight i32 lane
+    // partials to f32 per block, so this case is sensitive to the lane
+    // structure: the exact sum below is 6.1e-7 relative away from it.
+    let mut row = [0u8; Q6_K_BYTES];
+    for (lane, byte) in row[..128].iter_mut().enumerate() {
+        *byte = (lane * 7 + 3) as u8;
+    }
+    for (lane, byte) in row[128..192].iter_mut().enumerate() {
+        *byte = (lane * 5 + 1) as u8;
+    }
+    for (group, scale) in row[Q6_K_SCALES..Q6_K_SCALE].iter_mut().enumerate() {
+        *scale = (group as i8 - 8) as u8;
+    }
+    row[Q6_K_SCALE..].copy_from_slice(&0x2c00u16.to_le_bytes()); // 0.0625
+    let input: Vec<f32> = (0..Q8_K_LANES)
+        .map(|lane| ((lane % 17) as f32 - 8.0) * 0.125 + 0.125 * (lane / 64) as f32)
+        .collect();
+    let prepared = prepare_projection_input(DType::Q6K, &input).unwrap();
+
+    // Golden bits produced by the pinned kernel itself: one Q6_K row and this
+    // activation through `ggml_mul_mat` at GGML 918fe468 on x86-64 AVX2.
+    assert_eq!(prepared.dot_row(&row).unwrap().to_bits(), 0x4183_7998);
+
+    // Independent group-major evaluation of the same integer block dot: it uses
+    // the sixteen 16-lane groups and their stored sums, not the lane partials.
+    let q = encoded(&prepared);
+    let mut exact = 0.0f64;
+    for group in 0..Q8_K_SUM_GROUP {
+        let half = group / 8;
+        let plane = (group % 8) / 2;
+        let offset = 16 * (group % 2);
+        let low = 64 * half + 32 * (plane % 2) + offset;
+        let high = 128 + 32 * half + offset;
+        let mut dot = 0i64;
+        for lane in 0..16 {
+            let code = ((row[low + lane] >> (4 * (plane / 2))) & 0x0f)
+                | (((row[high + lane] >> (2 * plane)) & 3) << 4);
+            dot += i64::from(code) * i64::from(q[4 + 16 * group + lane] as i8);
+        }
+        let sums = &q[4 + Q8_K_LANES..];
+        let sum = i64::from(i16::from_le_bytes([sums[2 * group], sums[2 * group + 1]]));
+        let scale = i64::from(row[Q6_K_SCALES + group] as i8);
+        exact += ((dot - 32 * sum) * scale) as f64;
+    }
+    let exact = exact * f64::from(f32::from_bits(le_u32(q))) * f64::from(half(&row[Q6_K_SCALE..]));
+    let got = f64::from(prepared.dot_row(&row).unwrap());
+    assert!(
+        (got - exact).abs() <= 2e-6 * exact.abs(),
+        "{got} vs {exact}"
+    );
 }

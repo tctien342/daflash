@@ -1,5 +1,5 @@
 use super::{encoded, *};
-use crate::kernels::decode_row;
+use crate::kernels::{decode_row, dot_row};
 use std::{collections::BTreeMap, env, fs};
 
 #[test]

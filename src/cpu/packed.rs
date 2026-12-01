@@ -116,15 +116,31 @@ impl Packed {
         self.mv_plane(0, input)
     }
 
+    /// Dot one plane with the pinned GGML CPU activation for the stored dtype,
+    /// prepared once here and reused by every row. A dtype without a prepared
+    /// form (F16, Q4_K, Q5_K) keeps the plain row dot.
     pub(super) fn mv_plane(&self, plane: usize, input: &[f32]) -> Result<Vec<f32>, CpuError> {
         if input.len() != self.width {
             return Err(self.error("projection input width mismatch"));
         }
+        let dtype = self.view.info().dtype;
+        let prepared = match kernels::prepare_projection_input(dtype, input) {
+            Ok(prepared) => Some(prepared),
+            Err(kernels::ActivationError::UnsupportedWeightDtype { .. }) => None,
+            Err(e) => return Err(self.error(e.to_string())),
+        };
         let mut result = zeros(self.rows)?;
         for (r, out) in result.iter_mut().enumerate() {
-            *out = kernels::dot_row(self.view.info().dtype, self.bytes_at(r, plane)?, input)
-                .map_err(|e| self.error(e.to_string()))?;
+            let row = self.bytes_at(r, plane)?;
+            *out = match prepared.as_ref() {
+                Some(prepared) => prepared.dot_row(row),
+                None => kernels::dot_row(dtype, row, input),
+            }
+            .map_err(|e| self.error(e.to_string()))?;
         }
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests;

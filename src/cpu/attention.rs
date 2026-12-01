@@ -163,23 +163,28 @@ impl Qsa {
         &self,
         state: &mut QsaState,
         x: &[f32],
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] device: Option<
+            &mut crate::gpu_experts::QsaDevice,
+        >,
     ) -> Result<(Vec<f32>, QsaUpdate), CpuError> {
-        let (y, delta) = state
-            .prepare(
-                &self.params,
-                QsaInput {
-                    q_gate: self.q.mv(x)?,
-                    key: self.k.mv(x)?,
-                    value: self.v.mv(x)?,
-                    index_query: self.index_q.mv(x)?,
-                    index_key: self.index_k.mv(x)?,
-                    q_norm: &self.q_norm,
-                    k_norm: &self.k_norm,
-                    index_q_norm: &self.index_q_norm,
-                    index_k_norm: &self.index_k_norm,
-                },
-            )
-            .map_err(CpuError::Qsa)?;
+        let inputs = QsaInput {
+            q_gate: self.q.mv(x)?,
+            key: self.k.mv(x)?,
+            value: self.v.mv(x)?,
+            index_query: self.index_q.mv(x)?,
+            index_key: self.index_k.mv(x)?,
+            q_norm: &self.q_norm,
+            k_norm: &self.k_norm,
+            index_q_norm: &self.index_q_norm,
+            index_k_norm: &self.index_k_norm,
+        };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let (y, delta) = match device {
+            Some(device) => state.prepare_device(&self.params, inputs, device),
+            None => state.prepare(&self.params, inputs).map_err(CpuError::Qsa),
+        }?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let (y, delta) = state.prepare(&self.params, inputs).map_err(CpuError::Qsa)?;
         Ok((self.output.mv(&y)?, delta))
     }
 }

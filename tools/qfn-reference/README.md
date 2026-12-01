@@ -28,10 +28,10 @@ for any other pack, quantization, KV type or thread count.
 |---|---|
 | `qfn_logits.cpp` | CPU-only executor: explicit token IDs, one decode call per token, full f32 logits, greedy ID, JSON receipt |
 | `CMakeLists.txt` | standalone project over the unmodified pinned tree; one target, every GPU/BLAS backend off |
-| `compare_logits.py` | predeclared comparator + strict-JSON receipt |
+| `compare_logits.py` | predeclared comparator + strict-JSON receipt; `--protocol v1` (default) or `v2` |
 | `build-x86-linux.sh` | reproducible static x86_64 Linux cross build with a private Zig toolchain |
 | `build-x86-docker.sh`, `Dockerfile.x86` | Docker `--platform linux/amd64` route (daemon required) |
-| `tests/test_compare_logits.py` | comparator tests: gates, malformed rows, zero-norm, non-finite, strict JSON |
+| `tests/test_compare_logits.py` | comparator tests: v1 and v2 gates, malformed rows, zero-norm, non-finite, strict JSON, v1 replay |
 | `tests/make_tiny_gguf.py`, `tests/smoke_runner.sh` | synthetic runner mechanics smoke (no third-party packages) |
 
 ## Build
@@ -107,6 +107,8 @@ python3 tools/qfn-reference/compare_logits.py ref.f32le cand.f32le \
   --n-vocab 248320 --json g1-receipt.json
 ```
 
+### Protocol v1 (default, unchanged)
+
 Predeclared gates, per position over the whole vocabulary: greedy equality at every non-fragile
 position (reference top-1 minus top-2 margin ≥ `0.01`), cosine ≥ `0.9999`, relative L2 ≤ `1e-3`,
 `|cand[g_ref] − ref[g_ref]|` ≤ `0.02`. Fragile positions are reported, not silently passed. The
@@ -114,6 +116,48 @@ receipt records both digests, thresholds, per-row metrics and the verdict. Exit 
 `1` gate failure, `2` usage/unreadable input, `3` invalid comparison (layout, row count,
 non-finite value, zero-norm row). Zero-norm and non-finite rows produce a verdict and a strict-JSON
 receipt (`allow_nan=False`); they never become `NaN` metrics.
+
+v1 is frozen: its stdout and receipt bytes are unchanged from the revision that scored the November
+runs (`sha256 86ff2fe5…`), so a recorded v1 receipt still replays. The committed
+[`g1-compare.json`](../../docs/evidence/g1-20261129/README.md) pins its schema in the tests.
+
+### Protocol v2
+
+```sh
+python3 tools/qfn-reference/compare_logits.py ref.f32le cand.f32le \
+  --n-vocab 248320 --protocol v2 --json g1-v2-receipt.json
+```
+
+[`docs/cpu-reference.md`](../../docs/cpu-reference.md) "G1 protocol v2", decided before any v2
+result existed. Per position over the full vocabulary, a candidate must meet all of:
+
+| Gate | Bound |
+|---|---|
+| `KL(reference ‖ candidate)` | ≤ `1e-2` nats per position, and mean ≤ `1e-3` nats |
+| `log p_cand(g_ref) − log p_ref(g_ref)` | ≤ `0.05` nats, absolute |
+| greedy equality | only where the reference top-1 margin ≥ `0.1` |
+
+KL uses the log-probability form, `Σ p_ref·(log p_ref − log p_cand)`, with the row maximum
+subtracted before the normalizer: a large common offset cannot swallow it, and a logit far below
+the maximum underflows to `0` (contributing `0` to the sum) instead of producing `inf` or a
+division by zero. The receipt keeps v1's raw cosine, relative L2 and `|Δ logit|` per row, plus a
+`greedy_mismatches` list, as **diagnostics**: they do not gate. A constant shift of every logit
+leaves the distribution, both greedy IDs and the margin unchanged, but moves cosine, relative L2 and
+`|Δ logit|`; the raw bounds therefore reject a candidate that differs only by such a shift. Pass
+still requires zero invalid rows and every row passing.
+
+The v2 bounds are the predeclared constants above and take **no override**: a caller cannot loosen a
+qualification threshold from the command line, and no non-finite value can reach the receipt. Under
+`--protocol v2` the v1 gate flags (`--cos-min`, `--rel-l2-max`, `--top1-abs-max`) and
+`--margin-floor` are usage errors rather than silent no-ops. Exit codes are shared with v1, and the
+input gates are identical: wrong row count, a partial row, a non-finite value and a zero-norm row
+are invalid comparisons under both protocols. Zero-norm stays invalid in v2 even though the softmax
+of a zero row is defined, so a dump of uninitialised zeros is reported as a broken artifact instead
+of being scored as a distribution.
+
+v2 scores artifacts only. It does not run tier 1 of the protocol (per-layer teacher-forced relative
+L2 ≤ `1e-4`), which needs the reference's residual and state per layer, and it does not make a
+failed v1 receipt into a pass: v1 stays the record of the November runs.
 
 ## Tests
 
@@ -142,7 +186,7 @@ not model behaviour.
 | Native arm64 macOS build (`Apple clang 21`, `cmake 4.4.5`) | binary `b15ea93e…c6069033`; `--selftest` CPU-only; links only `libSystem`/`libc++` |
 | x86_64 cross build (`Zig 0.14.1`, static musl) | binary `922ccb5c…25bdb916`; `ELF 64-bit LSB executable, x86-64, statically linked`; no `PT_INTERP`/`PT_DYNAMIC`; AVX2/FMA instructions present; no GPU backend symbols |
 | Synthetic smoke | receipt, f32le layout and greedy IDs agree with an independent argmax |
-| Comparator tests | 15 tests, including malformed rows, zero-norm, non-finite, strict JSON |
+| Comparator tests | 33 tests: v1 and v2 gates, hand-computed directional KL, large offsets and underflow, malformed rows, zero-norm, non-finite, strict JSON, frozen v1 stdout and schema |
 | Real-pack load and logits | Two byte-identical x86 reference captures; candidate **failed 0/12 passing rows** ([receipt](../../docs/evidence/g1-20261129/README.md)) |
 
 ## Limits and failure modes
