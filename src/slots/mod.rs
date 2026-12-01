@@ -292,19 +292,60 @@ impl<D, E> Drop for SlotClaim<'_, D, E> {
     }
 }
 
-impl<D, E> Drop for SlotPool<D, E> {
-    fn drop(&mut self) {
-        let entries = &mut self.state.get_mut().unwrap().entries;
-        for entry in &*entries {
+#[derive(Debug, PartialEq, Eq)]
+enum JoinOutcome {
+    Joined,
+    Panicked,
+    SkippedSelf,
+}
+
+impl<D, E> SlotPool<D, E> {
+    fn cancel_all_and_join(&mut self, mut record: impl FnMut(usize, JoinOutcome)) {
+        let mut entries = std::mem::take(&mut self.state.get_mut().unwrap().entries);
+        for entry in &entries {
             entry.channel.cancel(None);
         }
-        for worker in entries.iter_mut().filter_map(|entry| entry.worker.take()) {
-            // A job that owns the last Arc to the pool can initiate shutdown.
-            // It is already canceled and still occupies its bounded worker.
-            if worker.thread().id() != thread::current().id() {
-                let _ = worker.join();
-            }
+
+        let current = thread::current().id();
+        let mut panic_payloads = Vec::new();
+        for slot in 0..entries.len() {
+            // Keep channels alive through shutdown, but take the handle by
+            // value so no entry borrow or lock is held across join.
+            let Some(worker) = entries[slot].worker.take() else {
+                continue;
+            };
+            let outcome = if worker.thread().id() == current {
+                // Dropping the handle only detaches it. The current worker
+                // still owns its job until it actually exits.
+                drop(worker);
+                JoinOutcome::SkippedSelf
+            } else {
+                match worker.join() {
+                    Ok(()) => JoinOutcome::Joined,
+                    Err(payload) => {
+                        panic_payloads.push(payload);
+                        JoinOutcome::Panicked
+                    }
+                }
+            };
+            record(slot, outcome);
         }
+        // Panic payloads can have destructors that unwind. Dispose of them
+        // only after every non-self join, without holding any locks.
+        drop(panic_payloads);
+    }
+
+    #[cfg(test)]
+    fn shutdown_for_test(mut self) -> Vec<(usize, JoinOutcome)> {
+        let mut outcomes = Vec::new();
+        self.cancel_all_and_join(|slot, outcome| outcomes.push((slot, outcome)));
+        outcomes
+    }
+}
+
+impl<D, E> Drop for SlotPool<D, E> {
+    fn drop(&mut self) {
+        self.cancel_all_and_join(|_, _| {});
     }
 }
 
