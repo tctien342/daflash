@@ -25,6 +25,19 @@ Run `cargo test --offline --locked --lib scheduler`. See the
 [SCH-03, SCH-06 and SLT-01 CPU scope](../../modules/scheduler/README.md) for
 accounting exclusions and the disconnect/drain fixture.
 
+## Test-only logical-budget observation (SCH-03/06, OPS-01/02)
+
+A unit-test budget can attach a two-fact observation buffer before its first
+reservation. Successful nonzero charges and refunds finalize a fact or a drop
+under the existing ledger mutex. Denial and zero leave both counts unchanged.
+No other lock, allocation, I/O, wait or callback is added to the mutation.
+
+Only the fixture's owner handle can drain or copy a cut; the OPS collector gets
+sealed read-only values and cannot sample or lock the ledger. Closing the
+observation freezes its sequence and loss, preserves buffered facts for drain,
+and refuses later cuts without stopping budget accounting. This is a scripted
+unit-test handshake, not a concurrent mailbox, a live gauge, or a public API.
+
 ## Bounded pending admission candidate (M2 Task 1)
 
 The [internal policy core](admission/README.md) exercises the pending portions

@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 pub(crate) mod admission;
 #[cfg(test)]
+pub(crate) mod budget_observation;
+#[cfg(test)]
 mod checkpoint_accounting;
 #[cfg(test)]
 mod tests;
@@ -59,7 +61,14 @@ pub struct CpuByteBudget {
 #[derive(Debug)]
 struct Ledger {
     limit_bytes: usize,
-    used_bytes: Mutex<usize>,
+    state: Mutex<LedgerState>,
+}
+
+#[derive(Debug, Default)]
+struct LedgerState {
+    used_bytes: usize,
+    #[cfg(test)]
+    observation: Option<budget_observation::Observation>,
 }
 
 impl Ledger {
@@ -76,16 +85,29 @@ impl Ledger {
         }
 
         let additional_bytes = required_bytes - held_bytes;
-        let mut used_bytes = self.used_bytes.lock().unwrap();
-        let available_bytes = self.limit_bytes - *used_bytes;
+        let mut state = self.state.lock().unwrap();
+        let available_bytes = self.limit_bytes - state.used_bytes;
         if additional_bytes > available_bytes {
             return Err(CpuByteAdmissionError::Full {
                 additional_bytes,
                 available_bytes,
             });
         }
-        *used_bytes += additional_bytes;
+        state.used_bytes += additional_bytes;
+        #[cfg(test)]
+        state.observe_nonzero(additional_bytes);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl LedgerState {
+    fn observe_nonzero(&mut self, bytes: usize) {
+        if bytes != 0
+            && let Some(observation) = &mut self.observation
+        {
+            observation.record(self.used_bytes);
+        }
     }
 }
 
@@ -94,7 +116,7 @@ impl CpuByteBudget {
         Self {
             ledger: Arc::new(Ledger {
                 limit_bytes,
-                used_bytes: Mutex::new(0),
+                state: Mutex::new(LedgerState::default()),
             }),
         }
     }
@@ -105,7 +127,7 @@ impl CpuByteBudget {
 
     /// Snapshot of reserved payload, not allocator usage or resident memory.
     pub fn used_bytes(&self) -> usize {
-        *self.ledger.used_bytes.lock().unwrap()
+        self.ledger.state.lock().unwrap().used_bytes
     }
 
     /// Charge the checked requirement for the first step before attempting to
@@ -147,6 +169,9 @@ impl CpuByteReservation {
 
 impl Drop for CpuByteReservation {
     fn drop(&mut self) {
-        *self.budget.ledger.used_bytes.lock().unwrap() -= self.held_bytes;
+        let mut state = self.budget.ledger.state.lock().unwrap();
+        state.used_bytes -= self.held_bytes;
+        #[cfg(test)]
+        state.observe_nonzero(self.held_bytes);
     }
 }
