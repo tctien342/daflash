@@ -7,6 +7,10 @@ use std::time::Duration;
 
 use super::{SlotCancelled, SlotEvent};
 
+#[cfg(test)]
+#[path = "grant_witness.rs"]
+mod grant_witness;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Owner {
     pub slot: usize,

@@ -22,5 +22,19 @@ terminal acknowledgment or detachment; the next submission joins the retired
 worker before replacing it. Shutdown cancels all channels before joining their
 workers. The module depends only on the Rust standard library.
 
+The SLT-02 to SLT-04 ownership boundary is observed, not extended, by the
+test-only `channel::grant_witness` child registered from `channel.rs`. It observes
+the SLT-02 owner, epoch and sequence identity and the SLT-04 drain-before-reuse
+transition. For SLT-03, publication still requires an active owner with no
+in-flight reservation. Its observer binds to a real `SlotWriter`'s channel allocation and
+epoch, reads bookkeeping under the existing channel state mutex, and compares a
+presented observation with the reservation in flight, returning `Current`,
+`Stale` or `Inactive`. It cannot reserve, complete, publish, cancel or retire a
+slot: a match is evidence, and `SlotWriter::step` completion remains decisive.
+The fixture `old_slot_grant_observation_is_not_current_after_reuse` shows a real
+observation from a canceled epoch going stale after same-slot reuse even when
+its physical slot and step sequence repeat; run it with the exact selector
+`slots::channel::grant_witness::old_slot_grant_observation_is_not_current_after_reuse`.
+
 Run `cargo test --offline --locked --lib slots`. See [SLT-01–04](../../modules/slots/README.md)
 for the milestone boundary and fixtures.

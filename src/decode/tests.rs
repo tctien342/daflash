@@ -115,6 +115,35 @@ fn exact_sampled_boundaries_and_correction_depths() {
 }
 
 #[test]
+fn masked_sampled_target_and_draft_support() {
+    // DEC-03: ID 2 is allowed on both sides at the first position.
+    let first = &[0., 0., 1., 0., 0., 0., 0.];
+    let prefix = sampled(2, first, first, 0., 0.);
+
+    // After ID 2, the target masks it out but the actual draft still has
+    // mass there. Independently normalized p/16 and q/32 give p(1)/q(1)
+    // = 1/2. The positive residual has equal mass on IDs 3 (shared
+    // support) and 5 (target only), with a masked hole at ID 4.
+    let p = &[0., 2., 0., 8., 0., 6., 0.];
+    let q = &[8., 8., 12., 4., 0., 0., 0.];
+    let w = window(7, 2);
+    let half = 0.5_f64;
+    assert_eq!(
+        verify_sampled(w, &[prefix, sampled(1, p, q, half.next_down(), 0.)], None),
+        Ok(candidate(2, None, None))
+    );
+    for (id, reject_at) in [(1, half), (2, 0.)] {
+        for (draw, correction) in [(half.next_down(), 3), (half, 5)] {
+            assert_eq!(
+                verify_sampled(w, &[prefix, sampled(id, p, q, reject_at, draw)], None),
+                Ok(candidate(1, Some(Extra::Correction(correction)), None)),
+                "proposal {id}, residual draw {draw}"
+            );
+        }
+    }
+}
+
+#[test]
 fn large_finite_masses_keep_the_near_one_acceptance_cutoff() {
     let near_one = 1.0_f64.next_down();
     let scale = (f64::MAX / 2.0).next_up();
@@ -419,4 +448,450 @@ fn malformed_greedy_rows_and_window_headers_do_not_produce_candidates() {
             Err(VerifyError::TokenOutOfVocab)
         );
     }
+}
+
+#[test]
+fn reordered_verifier_discards_cancelled_epoch() {
+    // DEC-02/04/05: toy descriptors associate returned rows by owner and epoch.
+    // They are not pool receipts; the slot still owns reservation and enqueue.
+    use crate::slots::{SlotCancelled, SlotEvent, SlotPool, SlotReceiver, SlotWriter, SubmitError};
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+    use std::time::Duration;
+
+    type Row = [f32; 4];
+    const WAIT: Duration = Duration::from_secs(5);
+    #[derive(Clone, Copy, Debug)]
+    enum Request {
+        A,
+        B,
+        C,
+    }
+    use Request::{A, B, C};
+
+    fn target(request: Request, prefix: &[u32]) -> Row {
+        match (request, prefix) {
+            (A, [0, 2, 0]) => [0., 8., -2., 1.],
+            (A, [0, 2, 0, 1]) => [1., 0., 9., -1.],
+            (A, [0, 2, 0, 1, 2]) => [-4., 3., 0., 2.],
+            (B, [3]) => [0., 1., 2., 8.],
+            (B, [3, 3]) => [1., -1., 3., 0.],
+            (C, [1]) => [9., 2., 1., 0.],
+            (C, [1, 0]) => [4., 6., -3., 1.],
+            _ => panic!("no target row at {request:?} {prefix:?}"),
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Phase {
+        Thinking,
+        Answering,
+    }
+    use Phase::{Answering, Thinking};
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Delta {
+        id: u32,
+        position: u64,
+        phase: Phase,
+        successor: [u32; 4],
+    }
+    #[derive(Debug, PartialEq, Eq)]
+    enum End {
+        Length {
+            prompt: usize,
+            output: usize,
+            total: usize,
+        },
+        Detached,
+    }
+
+    // The reference walks exact prefixes, never a draft, descriptor or slot.
+    fn target_only(request: Request, prompt: &[u32], phases: &[Phase]) -> Vec<Delta> {
+        let mut prefix = prompt.to_vec();
+        phases
+            .iter()
+            .map(|&phase| {
+                let row = target(request, &prefix);
+                let (id, best) = row
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .unwrap();
+                assert_eq!(row.iter().filter(|x| *x == best).count(), 1);
+                prefix.push(id as u32);
+                Delta {
+                    id: id as u32,
+                    position: prefix.len() as u64,
+                    phase,
+                    successor: target(request, &prefix).map(f32::to_bits),
+                }
+            })
+            .collect()
+    }
+    let want_a = target_only(A, &[0, 2, 0], &[Thinking, Answering]);
+    let want_b = target_only(B, &[3], &[Answering]);
+    let want_c = target_only(C, &[1], &[Answering]);
+    assert_eq!(
+        (want_a[0].id, want_a[1].id, want_b[0].id, want_c[0].id),
+        (1, 2, 3, 0)
+    );
+    assert_eq!(
+        (want_a[0].position, want_a[1].position, want_c[0].position),
+        (4, 5, 2)
+    );
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct Grant {
+        slot: usize,
+        epoch: u64,
+        ordinal: u64,
+        revision: &'static str,
+        position: u64,
+    }
+    let a = Grant {
+        slot: 0,
+        epoch: 1,
+        ordinal: 1,
+        revision: "Target/toy-target-r1",
+        position: 3,
+    };
+    let b = Grant {
+        slot: 1,
+        position: 1,
+        ..a
+    };
+    let c = Grant { epoch: 2, ..b };
+    #[derive(Clone, Copy)]
+    struct Span {
+        grant: Grant,
+        offset: usize,
+        len: usize,
+    }
+    #[derive(Debug, PartialEq, Eq)]
+    enum FixtureError {
+        StaleOwner,
+        WrongGrant,
+        BadSpan,
+        Decision(VerifyError),
+        Cancelled,
+    }
+
+    fn check_grant(expected: Grant, returned: Grant) -> Result<(), FixtureError> {
+        if (expected.slot, expected.epoch) != (returned.slot, returned.epoch) {
+            return Err(FixtureError::StaleOwner);
+        }
+        if expected != returned {
+            return Err(FixtureError::WrongGrant);
+        }
+        Ok(())
+    }
+    fn verify_span(
+        expected: Grant,
+        span: Span,
+        flat: &[Row],
+        draft: &[u32],
+        boundary: Option<u32>,
+    ) -> Result<Candidate, FixtureError> {
+        check_grant(expected, span.grant)?;
+        let end = span
+            .offset
+            .checked_add(span.len)
+            .ok_or(FixtureError::BadSpan)?;
+        let rows = flat
+            .get(span.offset..end)
+            .filter(|rows| rows.len() == draft.len())
+            .ok_or(FixtureError::BadSpan)?;
+        let proposals: Vec<_> = draft
+            .iter()
+            .zip(rows)
+            .map(|(&id, row)| greedy_proposal(id, row))
+            .collect();
+        let w = Window {
+            phase_boundary: boundary,
+            ..window(4, draft.len())
+        };
+        verify_greedy(w, &proposals, None).map_err(FixtureError::Decision)
+    }
+    fn associate(
+        expected: Grant,
+        spans: &[Span],
+        flat: &[Row],
+        draft: &[u32],
+        boundary: Option<u32>,
+    ) -> Result<Candidate, FixtureError> {
+        let span = spans
+            .iter()
+            .find(|s| s.grant.slot == expected.slot)
+            .ok_or(FixtureError::StaleOwner)?;
+        verify_span(expected, *span, flat, draft, boundary)
+    }
+    fn selected(draft: &[u32], decision: Candidate) -> Vec<u32> {
+        draft[..decision.accepted]
+            .iter()
+            .copied()
+            .chain(decision.extra.map(|extra| match extra {
+                Extra::Correction(id) | Extra::Bonus(id) => id,
+            }))
+            .collect()
+    }
+
+    let (a3, a4, b1) = (
+        target(A, &[0, 2, 0]),
+        target(A, &[0, 2, 0, 1]),
+        target(B, &[3]),
+    );
+    let a_span = Span {
+        grant: a,
+        offset: 0,
+        len: 2,
+    };
+    let b_span = Span {
+        grant: b,
+        offset: 0,
+        len: 1,
+    };
+    let forward = [
+        a_span,
+        Span {
+            offset: 2,
+            ..b_span
+        },
+    ];
+    let reverse = [
+        b_span,
+        Span {
+            offset: 1,
+            ..a_span
+        },
+    ];
+    let reverse_rows = [b1, a3, a4];
+    let a_decision = candidate(1, Some(Extra::Correction(2)), Some(Stop::PhaseBoundary));
+    let b_decision = candidate(1, None, None);
+    for (spans, rows) in [(&forward, [a3, a4, b1]), (&reverse, reverse_rows)] {
+        assert_eq!(associate(a, spans, &rows, &[1, 0], Some(2)), Ok(a_decision));
+        assert_eq!(associate(b, spans, &rows, &[3], None), Ok(b_decision));
+    }
+    assert_eq!(
+        verify_span(a, reverse[0], &reverse_rows, &[1, 0], Some(2)),
+        Err(FixtureError::StaleOwner)
+    );
+    assert_eq!(
+        verify_span(b, reverse[1], &reverse_rows, &[3], None),
+        Err(FixtureError::StaleOwner)
+    );
+    assert_eq!(
+        verify_span(
+            a,
+            Span {
+                len: 1,
+                ..reverse[1]
+            },
+            &reverse_rows,
+            &[1, 0],
+            Some(2)
+        ),
+        Err(FixtureError::BadSpan)
+    );
+    for wrong in [
+        Grant { position: 4, ..a },
+        Grant {
+            revision: "Target/toy-target-r2",
+            ..a
+        },
+    ] {
+        assert_eq!(
+            verify_span(
+                a,
+                Span {
+                    grant: wrong,
+                    ..reverse[1]
+                },
+                &[],
+                &[1, 0],
+                Some(2)
+            ),
+            Err(FixtureError::WrongGrant)
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Frontier {
+        prefix: Vec<u32>,
+        phase: Phase,
+        materializations: usize,
+        enqueue_calls: usize,
+        committed: usize,
+    }
+    impl Frontier {
+        fn new(prefix: &[u32], phase: Phase) -> Self {
+            Self {
+                prefix: prefix.to_vec(),
+                phase,
+                materializations: 0,
+                enqueue_calls: 0,
+                committed: 0,
+            }
+        }
+        fn emit(
+            &mut self,
+            slot: &mut SlotWriter<Delta, End>,
+            expected: Grant,
+            returned: Grant,
+            request: Request,
+            ids: &[u32],
+            boundary: Option<u32>,
+        ) -> Result<(), FixtureError> {
+            check_grant(expected, returned)?;
+            for &id in ids {
+                self.materializations += 1;
+                let (prefix, delta) = slot
+                    .step(|| {
+                        let phase = if boundary == Some(id) {
+                            Answering
+                        } else {
+                            self.phase
+                        };
+                        let mut prefix = self.prefix.clone();
+                        prefix.push(id);
+                        let delta = Delta {
+                            id,
+                            position: prefix.len() as u64,
+                            phase,
+                            successor: target(request, &prefix).map(f32::to_bits),
+                        };
+                        (prefix, delta)
+                    })
+                    .map_err(|SlotCancelled| FixtureError::Cancelled)?;
+                self.enqueue_calls += 1;
+                slot.commit(delta)
+                    .map_err(|SlotCancelled| FixtureError::Cancelled)?;
+                (self.prefix, self.phase) = (prefix, delta.phase);
+                self.committed += 1;
+            }
+            Ok(())
+        }
+        fn end(&self) -> End {
+            End::Length {
+                prompt: self.prefix.len() - self.committed,
+                output: self.committed,
+                total: self.prefix.len(),
+            }
+        }
+    }
+    fn deliver(rx: &mut SlotReceiver<Delta, End>, event: SlotEvent<Delta, End>) {
+        assert_eq!(rx.recv_timeout(WAIT), Ok(event));
+        rx.ack();
+    }
+
+    let mut pool = SlotPool::new(2, 1);
+    let reuse = pool.observe_reuse();
+    // Controller-owned senders drop before the pool joins on unwind. Each
+    // signal is sent once with try_send and every worker gate has a deadline.
+    let (start_a, wait_a) = sync_channel(1);
+    let (finish_a, wait_a_finish) = sync_channel(1);
+    let (b_ready, observe_b) = sync_channel(1);
+    let (release_b, wait_b_release) = sync_channel(1);
+    let (b_done, observe_b_done) = sync_channel(1);
+    let mut a_rx = pool
+        .try_submit(move |slot| {
+            wait_a.recv_timeout(WAIT).unwrap();
+            let chosen = slot
+                .step(|| associate(a, &reverse, &reverse_rows, &[1, 0], Some(2)))
+                .unwrap()
+                .unwrap();
+            assert_eq!(chosen, a_decision);
+            let ids = selected(&[1, 0], chosen);
+            let mut progress = Frontier::new(&[0, 2, 0], Thinking);
+            progress.emit(slot, a, a, A, &ids[..1], Some(2)).unwrap();
+            wait_a_finish.recv_timeout(WAIT).unwrap();
+            progress.emit(slot, a, a, A, &ids[1..], Some(2)).unwrap();
+            progress.end()
+        })
+        .unwrap();
+    let mut b_rx = pool
+        .try_submit(move |slot| {
+            let mut progress = Frontier::new(&[3], Answering);
+            let retired = slot.step(|| {
+                let chosen = associate(b, &reverse, &reverse_rows, &[3], None).unwrap();
+                b_ready.try_send(chosen).unwrap();
+                wait_b_release.recv_timeout(WAIT).unwrap();
+                chosen
+            });
+            if let Ok(chosen) = &retired {
+                progress
+                    .emit(slot, b, b, B, &selected(&[3], *chosen), None)
+                    .unwrap();
+            }
+            b_done.try_send((retired, progress)).unwrap();
+            End::Detached
+        })
+        .unwrap();
+
+    assert_eq!(observe_b.recv_timeout(WAIT), Ok(b_decision));
+    let before = reuse.revision().unwrap();
+    b_rx.cancel();
+    assert_eq!(b_rx.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
+    assert!(matches!(
+        pool.try_submit(|_| End::Detached),
+        Err(SubmitError::Full)
+    ));
+    start_a.try_send(()).unwrap();
+    deliver(&mut a_rx, SlotEvent::Delta(want_a[0]));
+    assert_eq!(reuse.revision(), Some(before));
+    release_b.try_send(()).unwrap();
+    let (retired, progress) = observe_b_done.recv_timeout(WAIT).unwrap();
+    assert_eq!(retired, Err(SlotCancelled));
+    assert_eq!(progress, Frontier::new(&[3], Answering));
+    assert!(reuse.wait_after(before, WAIT).is_some());
+
+    // A is still occupied. C can only have claimed the slot released by B.
+    // Replay a copy of the old descriptor, never its old row buffer or Step.
+    let mut c_rx = pool
+        .try_submit(move |slot| {
+            let c_span = Span { grant: c, ..b_span };
+            let chosen = slot
+                .step(|| {
+                    assert_eq!(
+                        associate(c, &[b_span], &[], &[2], None),
+                        Err(FixtureError::StaleOwner)
+                    );
+                    associate(c, &[c_span], &[target(C, &[1])], &[2], None).unwrap()
+                })
+                .unwrap();
+            assert_eq!(chosen, candidate(0, Some(Extra::Correction(0)), None));
+            let mut progress = Frontier::new(&[1], Answering);
+            let ids = selected(&[2], chosen);
+            // No real grant is in flight now. Even with credit, a stale descriptor
+            // cannot reach the materializer or call SlotWriter::commit.
+            assert_eq!(
+                progress.emit(slot, c, b_span.grant, C, &ids, None),
+                Err(FixtureError::StaleOwner)
+            );
+            assert_eq!(progress, Frontier::new(&[1], Answering));
+            progress.emit(slot, c, c_span.grant, C, &ids, None).unwrap();
+            progress.end()
+        })
+        .unwrap();
+    deliver(&mut c_rx, SlotEvent::Delta(want_c[0]));
+    deliver(
+        &mut c_rx,
+        SlotEvent::End(End::Length {
+            prompt: 1,
+            output: 1,
+            total: 2,
+        }),
+    );
+    assert_eq!(c_rx.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
+    assert_eq!(b_rx.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
+
+    finish_a.try_send(()).unwrap();
+    deliver(&mut a_rx, SlotEvent::Delta(want_a[1]));
+    deliver(
+        &mut a_rx,
+        SlotEvent::End(End::Length {
+            prompt: 3,
+            output: 2,
+            total: 5,
+        }),
+    );
+    assert_eq!(a_rx.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
 }
