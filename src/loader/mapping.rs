@@ -86,6 +86,16 @@ impl VerifiedShard {
         &self.0.index
     }
 
+    /// Borrow a checked tensor from this snapshot without cloning its owner.
+    #[cfg(test)]
+    pub(super) fn tensor_ref(&self, name: &str) -> Option<(&TensorInfo, &[u8])> {
+        let backing = &self.0;
+        let info = backing.index.tensors.iter().find(|t| t.name == name)?;
+        // parse_shard checked this range against the same immutable mapping.
+        let bytes = backing.mapping.bytes().get(info.range.clone())?;
+        Some((info, bytes))
+    }
+
     pub fn tensor(&self, name: &str) -> Option<TensorView> {
         let index = self.0.index.tensors.iter().position(|t| t.name == name)?;
         Some(TensorView {

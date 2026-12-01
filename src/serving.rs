@@ -1,24 +1,32 @@
 //! The first CPU Chat route. No simulator, fallback text or external inference service.
+#[cfg(test)]
+use crate::scheduler::CpuByteBudget;
 use crate::{
     cpu::greedy,
-    model::{self, OutputToken, QfnTokenizer},
+    model::{OutputToken, QfnTokenizer},
     pack::QfnPack,
-    profiles::{OperatorPolicy, ProfileError, RopeScale, RouteCapabilities},
+    profiles::ProfileError,
     request::{ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Generation, StartError},
-    scheduler::{CpuByteAdmissionError, CpuByteBudget},
+    scheduler::CpuByteAdmissionError,
     slots::{SlotPool, SlotWriter, SubmitError},
 };
-use std::{num::NonZeroUsize, sync::Arc};
+#[cfg(test)]
+use std::sync::Arc;
+use std::{fmt::Display, num::NonZeroUsize};
 
+mod coordinator;
 mod prefill;
 pub(crate) mod session;
+use coordinator::CpuCoordinator;
 use prefill::{Prefill, Progress};
-use session::{CpuAdmission, OwnedCpuSession, SessionError};
+use session::{OwnedCpuSession, SessionError};
 
 #[cfg(test)]
 mod admission;
 #[cfg(test)]
 mod cpu_wire_tests;
+#[cfg(test)]
+mod mod04_readiness;
 #[cfg(test)]
 mod verification;
 
@@ -26,13 +34,7 @@ pub const MODEL: &str = "qwen3.8-flash-next";
 /// Shared logical state cap, independent of weight snapshots and scratch RSS.
 pub const DEFAULT_STATE_BUDGET_MIB: usize = 1024;
 
-pub struct CpuChat {
-    pack: Arc<QfnPack>,
-    tokenizer: Arc<QfnTokenizer>,
-    policy: OperatorPolicy,
-    state_budget: CpuByteBudget,
-    pool: SlotPool<Delta, ChatEnd>,
-}
+pub struct CpuChat(CpuCoordinator);
 
 impl CpuChat {
     /// Do not bind a text-ready route on the strength of `inspect` alone. Exercise
@@ -47,71 +49,13 @@ impl CpuChat {
         context_limit: usize,
         state_budget_bytes: usize,
     ) -> Result<Self, String> {
-        if slots == 0
-            || context_limit == 0
-            || context_limit as u64 > pack.schema().config.context_length
-        {
-            return Err("invalid slot count or CPU native context limit".into());
-        }
-        let policy = OperatorPolicy::new(
-            MODEL,
-            context_limit,
-            RouteCapabilities {
-                base_context_limit: context_limit,
-                rope_scales: vec![RopeScale::X1],
-                qualified_aliases: Vec::new(),
-            },
-        )
-        .map_err(|e| e.to_string())?;
-        let tokenizer = QfnTokenizer::from_metadata(pack.metadata())?;
-        let state_budget = CpuByteBudget::new(state_budget_bytes);
-        let pack = Arc::new(pack);
-        let mut canary = CpuAdmission::reserve(Arc::clone(&pack), &state_budget)
-            .map_err(|e| e.to_string())?
-            .bind()
-            .map_err(|e| e.to_string())?;
-        let logits = canary
-            .step(model::END_OF_TEXT_ID)
-            .map_err(|e| e.to_string())?;
-        if logits.len() as u64 != pack.schema().config.vocab_size || greedy(&logits).is_none() {
-            return Err("CPU startup canary did not return finite vocabulary logits".into());
-        }
-        drop(canary);
-        Ok(Self {
-            pack,
-            tokenizer: Arc::new(tokenizer),
-            policy,
-            state_budget,
-            pool: SlotPool::new(slots, 2),
-        })
+        CpuCoordinator::prepare(pack, slots, context_limit, state_budget_bytes).map(Self)
     }
 }
 
 impl ChatEngine for CpuChat {
     fn start(&self, request: ChatRequest) -> Result<Generation, StartError> {
-        let profile = self
-            .policy
-            .resolve(&request.model, request.context_limit, None)
-            .map_err(start_error)?;
-        let prompt = model::render_text_chat(&self.tokenizer, &request.messages)
-            .map_err(StartError::Invalid)?;
-        let prompt_tokens = prompt.len();
-        profile
-            .check_budget(prompt_tokens, request.max_tokens)
-            .map_err(start_error)?;
-        let tokenizer = Arc::clone(&self.tokenizer);
-        let events = submit_immediate(
-            &self.pool,
-            || CpuAdmission::reserve(Arc::clone(&self.pack), &self.state_budget),
-            move |admission, slot| {
-                generate(admission, &tokenizer, prompt, request.max_tokens, slot)
-                    .unwrap_or_else(ChatEnd::Failed)
-            },
-        )?;
-        Ok(Generation {
-            prompt_tokens,
-            events,
-        })
+        self.0.offer(request)
     }
 }
 
@@ -131,6 +75,8 @@ fn submit_immediate<A: Send + 'static, D: Send + 'static, E: Send + 'static>(
         }
         _ => StartError::Unavailable(e.to_string()),
     })?;
+    #[cfg(test)]
+    mod04_readiness::observe(|| mod04_readiness::Event::Offer);
     pool.try_submit(move |slot| run(admission, slot))
         .map_err(|e| match e {
             SubmitError::Full => StartError::Full,
@@ -152,28 +98,71 @@ type Writer = SlotWriter<Delta, ChatEnd>;
 
 const PREFILL_QUANTUM: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
-fn generate(
-    admission: CpuAdmission,
-    tok: &QfnTokenizer,
-    prompt: Vec<u32>,
-    limit: usize,
-    slot: &mut Writer,
-) -> Result<ChatEnd, String> {
-    let cpu = slot
-        .step(|| admission.bind())
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
-    generate_after_bind(cpu, tok, prompt, limit, slot)
+trait ChargedTarget {
+    type Error: Display;
+
+    fn position(&self) -> u64;
+    fn step(&mut self, id: u32) -> Result<Vec<f32>, Self::Error>;
+
+    #[cfg(test)]
+    fn kv_rows(&self) -> &[[f32; 4]] {
+        &[]
+    }
 }
 
-fn generate_after_bind(
-    cpu: OwnedCpuSession,
-    tok: &QfnTokenizer,
+impl ChargedTarget for OwnedCpuSession {
+    type Error = SessionError;
+
+    fn position(&self) -> u64 {
+        OwnedCpuSession::position(self)
+    }
+
+    fn step(&mut self, id: u32) -> Result<Vec<f32>, Self::Error> {
+        OwnedCpuSession::step(self, id)
+    }
+}
+
+trait TargetText {
+    fn select(&self, logits: &[f32]) -> Option<u32>;
+    fn classify(&self, id: u32) -> Option<OutputToken>;
+    fn text_bytes(&self, id: u32) -> Result<Vec<u8>, String>;
+    fn starts_in_reasoning(&self) -> bool;
+}
+
+impl TargetText for QfnTokenizer {
+    fn select(&self, logits: &[f32]) -> Option<u32> {
+        greedy(logits)
+    }
+
+    fn classify(&self, id: u32) -> Option<OutputToken> {
+        self.classify_output(id)
+    }
+
+    fn text_bytes(&self, id: u32) -> Result<Vec<u8>, String> {
+        self.decode_bytes(&[id])
+    }
+
+    fn starts_in_reasoning(&self) -> bool {
+        true
+    }
+}
+
+fn generate_for_target(
+    cpu: impl ChargedTarget,
+    tok: &impl TargetText,
     prompt: Vec<u32>,
     limit: usize,
     slot: &mut Writer,
 ) -> Result<ChatEnd, String> {
-    let mut prefill = Prefill::new(prompt, cpu)?;
+    generate_from_prefill(Prefill::new(prompt, cpu)?, tok, limit, slot)
+}
+
+fn generate_from_prefill<T: ChargedTarget>(
+    mut prefill: Prefill<T>,
+    tok: &impl TargetText,
+    limit: usize,
+    slot: &mut Writer,
+) -> Result<ChatEnd, String> {
     // Chunk boundaries are local to this worker; this isn't a scheduling yield.
     let (mut cpu, mut logits) = loop {
         match prefill.advance(slot, PREFILL_QUANTUM)? {
@@ -182,12 +171,12 @@ fn generate_after_bind(
         }
     };
     let mut output = OutputText {
-        reasoning: true,
+        reasoning: tok.starts_in_reasoning(),
         pending: Vec::new(),
     };
     for committed in 0..limit {
-        let id = greedy(&logits).ok_or("no finite target decision")?;
-        let kind = tok.classify_output(id).ok_or_else(|| {
+        let id = tok.select(&logits).ok_or("no finite target decision")?;
+        let kind = tok.classify(id).ok_or_else(|| {
             format!("target selected unsupported control ID {id} on the text-only route")
         })?;
         if matches!(kind, OutputToken::Stop) {
@@ -201,10 +190,20 @@ fn generate_after_bind(
         // canceled CPU call owns its old session until it returns; its logits
         // and its state cannot become a different request's output/checkpoint.
         drop(logits);
+        #[cfg(test)]
+        let before = cpu.position();
         logits = slot
             .step(|| cpu.step(id))
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        mod04_readiness::observe(|| mod04_readiness::Event::FeedbackRetired {
+            id,
+            before,
+            after: cpu.position(),
+            row: logits.clone(),
+            kv: cpu.kv_rows().to_vec(),
+        });
         match kind {
             OutputToken::Stop => unreachable!(),
             OutputToken::ThinkStart | OutputToken::ThinkEnd => {
@@ -212,9 +211,17 @@ fn generate_after_bind(
                 output.reasoning = matches!(kind, OutputToken::ThinkStart);
             }
             OutputToken::Text => {
-                let bytes = tok.decode_bytes(&[id])?;
+                let bytes = tok.text_bytes(id)?;
                 if let Some(text) = output.push(&bytes, false) {
-                    slot.commit(text).map_err(|e| e.to_string())?;
+                    #[cfg(test)]
+                    mod04_readiness::observe(|| mod04_readiness::Event::BeforeCommit {
+                        id,
+                        position: cpu.position(),
+                    });
+                    let outcome = slot.commit(text);
+                    #[cfg(test)]
+                    mod04_readiness::observe(|| mod04_readiness::Event::Commit { id, outcome });
+                    outcome.map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -224,6 +231,18 @@ fn generate_after_bind(
         reason: FinishReason::Length,
         completion_tokens: limit,
     })
+}
+
+// Existing reduced wire and PLE fixtures borrow the concrete QFN codec.
+#[cfg(test)]
+fn generate_after_bind(
+    cpu: OwnedCpuSession,
+    tokenizer: &QfnTokenizer,
+    prompt: Vec<u32>,
+    limit: usize,
+    slot: &mut Writer,
+) -> Result<ChatEnd, String> {
+    generate_for_target(cpu, tokenizer, prompt, limit, slot)
 }
 
 #[cfg(test)]

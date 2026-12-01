@@ -319,15 +319,88 @@ impl<D, E> SlotWriter<D, E> {
     /// that its result still belongs to the live request. Never use a step
     /// closure to start work that can outlive the closure.
     pub fn step<T>(&mut self, operation: impl FnOnce() -> T) -> Result<T, SlotCancelled> {
+        self.step_with_ticket(|_, _| operation())
+    }
+
+    fn step_with_ticket<T>(
+        &mut self,
+        operation: impl FnOnce(&Arc<Channel<D, E>>, channel::Step) -> T,
+    ) -> Result<T, SlotCancelled> {
         let ticket = self.channel.reserve(self.owner)?;
-        let result = operation();
+        let result = operation(&self.channel, ticket);
         self.channel.complete(ticket)?;
         Ok(result)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_step<T>(
+        &mut self,
+        entry: &Arc<()>,
+        operation: impl FnOnce(&mut InstallTurn<'_, D, E>) -> T,
+    ) -> Result<T, SlotCancelled> {
+        self.step_with_ticket(|channel, ticket| {
+            operation(&mut InstallTurn {
+                channel,
+                ticket,
+                entry,
+                issued: false,
+            })
+        })
     }
 
     /// Publish one already-decided delta, waiting for credit if necessary.
     pub fn commit(&mut self, delta: D) -> Result<(), SlotCancelled> {
         self.channel.publish(self.owner, SlotEvent::Delta(delta))
+    }
+}
+
+// A proposal retains allocation identity only. It cannot reserve, run, or
+// retire an operation and does not pin either the slot or the retained bytes.
+#[cfg(test)]
+pub(crate) struct InstallProposal<D, E> {
+    channel: std::sync::Weak<Channel<D, E>>,
+    entry: std::sync::Weak<()>,
+    ticket: channel::Step,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallRefusal {
+    StaleGrant,
+    Detached,
+    AlreadyIssued,
+}
+
+#[cfg(test)]
+pub(crate) struct InstallTurn<'a, D, E> {
+    channel: &'a Arc<Channel<D, E>>,
+    entry: &'a Arc<()>,
+    ticket: channel::Step,
+    issued: bool,
+}
+
+#[cfg(test)]
+impl<D, E> InstallTurn<'_, D, E> {
+    pub(crate) fn proposal(&self) -> InstallProposal<D, E> {
+        InstallProposal {
+            channel: Arc::downgrade(self.channel),
+            entry: Arc::downgrade(self.entry),
+            ticket: self.ticket,
+        }
+    }
+
+    pub(crate) fn issue<T>(
+        &mut self,
+        proposal: InstallProposal<D, E>,
+        private: impl FnOnce() -> T,
+    ) -> Result<T, InstallRefusal> {
+        let same_binding = proposal.channel.as_ptr() == Arc::as_ptr(self.channel)
+            && proposal.entry.as_ptr() == Arc::as_ptr(self.entry);
+        self.channel
+            .issue_install(self.ticket, proposal.ticket, same_binding, &mut self.issued)?;
+        // The channel guard is gone. Completion still decides whether this
+        // one bounded private result can leave the synchronous step.
+        Ok(private())
     }
 }
 

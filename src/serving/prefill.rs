@@ -1,8 +1,16 @@
 //! Bounded target prefill for one request (SCH-05, SLT-03/04).
 use std::num::NonZeroUsize;
 
-use super::session::OwnedCpuSession;
+use super::{ChargedTarget, session::OwnedCpuSession};
 use crate::slots::SlotWriter;
+
+#[cfg(test)]
+use super::{
+    Writer,
+    mod04_readiness::{ChargedMoe, RestoredMoeP2, SealedMoeP2},
+};
+#[cfg(test)]
+use crate::scheduler::CpuByteBudget;
 
 #[cfg(test)]
 mod tests;
@@ -11,21 +19,48 @@ pub(super) use tests::{StepPhase, observe_steps};
 
 /// One original prompt and its uniquely charged graph. The graph's committed position
 /// is the only frontier; no token IDs or logits leave an unfinished chunk.
-pub(super) struct Prefill {
+pub(super) struct Prefill<T = OwnedCpuSession> {
     prompt: Vec<u32>,
-    cpu: OwnedCpuSession,
+    cpu: T,
 }
 
-pub(super) enum Progress {
-    Pending(Prefill),
-    Complete {
-        cpu: OwnedCpuSession,
-        logits: Vec<f32>,
-    },
+pub(super) enum Progress<T = OwnedCpuSession> {
+    Pending(Prefill<T>),
+    Complete { cpu: T, logits: Vec<f32> },
 }
 
-impl Prefill {
-    pub(super) fn new(prompt: Vec<u32>, cpu: OwnedCpuSession) -> Result<Self, String> {
+#[cfg(test)]
+impl Prefill<ChargedMoe> {
+    pub(super) fn seal_retained_p2(
+        &self,
+        slot: &mut Writer,
+        retention: &CpuByteBudget,
+    ) -> Result<SealedMoeP2, String> {
+        self.cpu.seal_retained_p2(&self.prompt, slot, retention)
+    }
+
+    pub(super) fn from_retired_p2(
+        prompt: Vec<u32>,
+        prefix: &[u32; 2],
+        retired: RestoredMoeP2,
+    ) -> Result<Self, String> {
+        let cpu = retired.into_session();
+        if prompt.len() <= prefix.len() || !prompt.starts_with(prefix) || cpu.position() != 2 {
+            return Err("retired child does not fit retained p2 prompt".into());
+        }
+        Ok(Self { prompt, cpu })
+    }
+
+    /// Only the original pending cursor can consume the retired child.
+    pub(super) fn replace_p2(self, slot: &mut Writer) -> Result<Self, String> {
+        let Self { prompt, cpu } = self;
+        let child = cpu.restore_own_p2(&prompt, slot)?.into_session();
+        Ok(Self { prompt, cpu: child })
+    }
+}
+
+impl<T: ChargedTarget> Prefill<T> {
+    pub(super) fn new(prompt: Vec<u32>, cpu: T) -> Result<Self, String> {
         if prompt.is_empty() {
             return Err("cannot prefill an empty prompt".into());
         }
@@ -41,7 +76,7 @@ impl Prefill {
         mut self,
         slot: &mut SlotWriter<D, E>,
         quantum: NonZeroUsize,
-    ) -> Result<Progress, String> {
+    ) -> Result<Progress<T>, String> {
         let start = usize::try_from(self.cpu.position())
             .map_err(|_| "CPU prefill position does not fit a prompt index")?;
         let remaining = self
