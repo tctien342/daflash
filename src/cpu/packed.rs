@@ -56,7 +56,7 @@ impl Packed {
         })
     }
 
-    fn error(&self, detail: impl Into<String>) -> CpuError {
+    pub(super) fn error(&self, detail: impl Into<String>) -> CpuError {
         CpuError::Tensor {
             name: self.view.info().name.clone(),
             detail: detail.into(),
@@ -69,6 +69,23 @@ impl Packed {
         }
         let start = (plane * self.rows + row) * self.stride;
         Ok(&self.view.bytes()[start..start + self.stride])
+    }
+
+    /// Borrow one plane of this bound tensor without decoding or reordering.
+    pub(super) fn q5_down_plane(&self, plane: usize) -> Option<kernels::q5_linked::PackedQ5Plane<'_>> {
+        if plane >= self.planes {
+            return None;
+        }
+        let plane_len = self.rows.checked_mul(self.stride)?;
+        let start = plane.checked_mul(plane_len)?;
+        let bytes = self.view.bytes().get(start..start.checked_add(plane_len)?)?;
+        kernels::q5_linked::PackedQ5Plane::checked(
+            self.view.info().dtype,
+            self.width,
+            self.rows,
+            self.stride,
+            bytes,
+        )
     }
 
     pub(super) fn read_row_into(&self, row: usize, output: &mut [f32]) -> Result<(), CpuError> {

@@ -12,6 +12,34 @@ packed size before accessing them.
 See the [KER-01/04 contract](../../modules/kernels/README.md) and run
 `cargo test --offline --locked --lib kernels` for the C-reference golden checks.
 
+## Shared Q5_0 down offer (KER-01, KER-04, DEV-02)
+
+`q5_linked::offer_q5_down` is a common decision for one ready, raw ordered
+F32 down projection. It borrows the caller's bound Q5_0 down plane (2,560
+rows at 440 bytes per row) and the real 640 post-SiLU values. The caller owns
+tensor and plane identity; the checked view guarantees the exact packed layout.
+
+Missing proof or an AVX2 mask declines before scanning or allocating. On the
+positive path, check the bounded activation and every packed scale, reserve
+one private 2,560-word result, and recheck the held worker before the AVX2
+executor. There is no other heap scratch, batching wait, or partial publication.
+Only a pre-touch decline permits the unchanged raw scalar continuation. An
+allocation error propagates; after the executor enters there is no scalar retry.
+
+Proof creation, the AVX2 executor, and entry observations exist only in
+x86-64 Linux unit tests. No non-test caller can mint a native proof. The fixture
+supplies proof and policy but cannot select an executor itself. Separate counters
+record common-offer, executor, and row-leaf entry; an off-graph replay cannot
+establish linked dispatch.
+
+Focused selector `kernels::q5_linked::q5_linked_admission_leaves_output_private`
+is ignored by default. The exact `--ignored` run requires a permitted held
+singleton CPU and actual positive proof. It compares a
+valid native call with refusal after corrupting only the last block's scale, and
+checks that masked and absent-proof cases never enter the executor. The separate
+MoE fixture uses the shared caller and an independent ordered oracle. Neither
+fixture qualifies release discovery, native placement, or a production route.
+
 ## Opt-in projection activations (KER-01, KER-04, DEV-02)
 
 Call `prepare_projection_input(weight_dtype, input)` once and reuse its
