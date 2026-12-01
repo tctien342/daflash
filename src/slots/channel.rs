@@ -18,7 +18,7 @@ pub(super) struct Owner {
 }
 
 #[derive(Clone, Copy)]
-#[cfg_attr(all(test, target_os = "macos"), derive(PartialEq, Eq))]
+#[cfg_attr(all(test, any(target_os = "macos", target_os = "linux")), derive(PartialEq, Eq))]
 pub(super) struct Step {
     owner: Owner,
     sequence: u64,
@@ -266,7 +266,7 @@ impl<D, E> Channel<D, E> {
         }
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(super) fn detached_step(&self) -> Option<Step> {
         let s = self.state.lock().unwrap();
         if s.attached || s.done {
@@ -278,7 +278,7 @@ impl<D, E> Channel<D, E> {
         })
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
     pub(super) fn retired_grants(&self, step: Step) -> Option<u64> {
         let s = self.state.lock().unwrap();
         (s.owner == step.owner && !s.occupied() && s.in_flight.is_none()).then_some(s.step_sequence)

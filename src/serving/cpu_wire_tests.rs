@@ -29,9 +29,9 @@ use std::{
     time::Duration,
 };
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod fin;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod survivors;
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -63,7 +63,7 @@ struct FixtureChat {
     policy: OperatorPolicy,
     budget: CpuByteBudget,
     pool: SlotPool<Delta, ChatEnd>,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     prefill_observer: std::sync::Mutex<Option<fin::PrefillObserver>>,
 }
 
@@ -87,7 +87,7 @@ impl FixtureChat {
             .unwrap(),
             budget: CpuByteBudget::new(cap),
             pool: SlotPool::new(slot_cap, 2),
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             prefill_observer: Default::default(),
         }
     }
@@ -128,7 +128,7 @@ impl ChatEngine for FixtureChat {
         let admission = ReducedAdmission::reserve(self.cfg, Arc::clone(&self.shard), &self.budget)
             .map_err(|err| StartError::Unavailable(err.to_string()))?;
         let tok = Arc::clone(&self.tok);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let observe_prefill = self.prefill_observer.lock().unwrap().take();
         let events = self
             .pool
@@ -138,7 +138,7 @@ impl ChatEngine for FixtureChat {
                         .step(|| admission.bind())
                         .map_err(|err| err.to_string())?
                         .map_err(|err| err.to_string())?;
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     if let Some(observe) = observe_prefill {
                         super::prefill::observe_steps(observe);
                     }
