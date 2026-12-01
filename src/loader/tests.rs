@@ -406,6 +406,182 @@ impl Drop for TempFile {
 }
 
 #[test]
+fn file_backed_shard_serves_verified_bytes_and_refuses_a_swapped_path() {
+    let mut f = Fixture::new(1, 0);
+    f.tensor("first_row", &[1], 0, 0);
+    let base = f.data(32, 4);
+    f.0[base..].copy_from_slice(&0.75_f32.to_le_bytes());
+    let original = TempFile::new(&f.0);
+    let link = original.0.with_extension("link.gguf");
+    std::os::unix::fs::symlink(&original.0, &link).unwrap();
+    let len = f.0.len() as u64;
+    let digest = Sha256::digest(&f.0).into();
+
+    // SAFETY: This fixture never writes to the opened inode. The swap below only
+    // repoints the name at another file, so the mapped bytes cannot change.
+    let shard = unsafe { VerifiedShard::open_file_backed(&link, len, digest) }.unwrap();
+    assert_eq!(*shard.index(), parse_shard(&f.0).unwrap());
+    assert_eq!(shard.tensor("first_row").unwrap().bytes(), &f.0[base..]);
+    shard.verify_unchanged().unwrap();
+    // The same manifest ceiling and length check apply in mapped mode.
+    // SAFETY: A refused open publishes no view and modifies nothing.
+    assert!(
+        unsafe { VerifiedShard::open_file_backed(&link, len - 1, digest) }
+            .err()
+            .unwrap()
+            .contains("length")
+    );
+    // A directory is not an ordinary inode.
+    let dir = original.0.with_extension("dir");
+    fs::create_dir(&dir).unwrap();
+    // SAFETY: As above; this refusal returns before mapping anything.
+    let refused = unsafe { VerifiedShard::open_file_backed(&dir, len, digest) }
+        .err()
+        .unwrap();
+    fs::remove_dir(&dir).unwrap();
+    assert!(refused.contains("not a regular file"), "{refused}");
+
+    // Repoint the name at a different inode with identical bytes, so only the
+    // identity check can refuse it. The verified inode keeps its own contents and
+    // length, and no byte behind the live mapping is ever written.
+    let other = TempFile::new(&f.0);
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&other.0, &link).unwrap();
+    let error = shard.verify_unchanged().err().unwrap();
+    assert!(error.contains("changed"), "{error}");
+    assert!(error.contains(&link.display().to_string()), "{error}");
+    fs::remove_file(&link).unwrap();
+}
+
+#[test]
+fn trusted_open_skips_only_the_payload_digest() {
+    let mut f = Fixture::new(1, 0);
+    f.tensor("first_row", &[1], 0, 0);
+    let base = f.data(32, 4);
+    f.0[base..].copy_from_slice(&0.5_f32.to_le_bytes());
+    let source = TempFile::new(&f.0);
+    let len = f.0.len() as u64;
+    // A structurally valid shard whose manifest digest names different bytes.
+    let wrong = [0xa5; 32];
+
+    // SAFETY: No fixture in this test writes to an opened inode; the replacement
+    // below only publishes a new file under the old name.
+    let refused = unsafe { VerifiedShard::open_file_backed(&source.0, len, wrong) }
+        .err()
+        .unwrap();
+    assert!(refused.contains("SHA-256"), "{refused}");
+
+    // Trusted mode skips only that hash. The manifest length, the regular-file
+    // check, the indexed header and tensor ranges, and the recorded identity are
+    // unchanged, and the served bytes are the file's own.
+    let shard = unsafe { VerifiedShard::open_trusted_file_backed(&source.0, len, wrong) }.unwrap();
+    assert_eq!(*shard.index(), parse_shard(&f.0).unwrap());
+    assert_eq!(shard.tensor("first_row").unwrap().bytes(), &f.0[base..]);
+    shard.verify_unchanged().unwrap();
+
+    // The cheap checks stay mandatory in trusted mode: manifest length, file type
+    // and a header the parser can index.
+    let shortened = unsafe { VerifiedShard::open_trusted_file_backed(&source.0, len - 1, wrong) }
+        .err()
+        .unwrap();
+    assert!(shortened.contains("length"), "{shortened}");
+    let dir = source.0.with_extension("dir");
+    fs::create_dir(&dir).unwrap();
+    let not_file = unsafe { VerifiedShard::open_trusted_file_backed(&dir, len, wrong) }
+        .err()
+        .unwrap();
+    fs::remove_dir(&dir).unwrap();
+    assert!(not_file.contains("not a regular file"), "{not_file}");
+    let mut malformed = f.0.clone();
+    malformed[..4].copy_from_slice(b"XXXX");
+    let bad = TempFile::new(&malformed);
+    let error = unsafe { VerifiedShard::open_trusted_file_backed(&bad.0, len, wrong) }
+        .err()
+        .unwrap();
+    assert!(error.contains("invalid GGUF magic"), "{error}");
+
+    // The immutability obligation is unchanged: a path that now names another
+    // inode is refused even though no digest was checked.
+    fs::remove_file(&source.0).unwrap();
+    fs::write(&source.0, &f.0).unwrap();
+    let error = shard.verify_unchanged().err().unwrap();
+    assert!(error.contains("changed"), "{error}");
+}
+
+#[test]
+fn plain_files_report_no_verity_seal_so_auto_imports_verified_snapshots() {
+    let mut f = Fixture::new(1, 0);
+    f.tensor("first_row", &[1], 0, 0);
+    let base = f.data(32, 4);
+    f.0[base..].copy_from_slice(&0.75_f32.to_le_bytes());
+    let first = TempFile::new(&f.0);
+    let second = TempFile::new(&f.0);
+    let link = first.0.with_extension("link.gguf");
+    std::os::unix::fs::symlink(&first.0, &link).unwrap();
+    let len = f.0.len() as u64;
+    let digest = Sha256::digest(&f.0).into();
+
+    // Neither of these ordinary files carries an fs-verity seal, and the
+    // filesystem reports no mask bit that would claim one, so the automatic route
+    // must copy both shards instead of mapping them.
+    let shards =
+        VerifiedShard::open_pack_auto(&[(&link, len, digest), (&second.0, len, digest)]).unwrap();
+    assert_eq!(shards.len(), 2);
+    for shard in &shards {
+        assert_eq!(shard.tensor("first_row").unwrap().bytes(), &f.0[base..]);
+    }
+
+    // Repoint the name at an identical inode without writing any byte behind a
+    // live mapping. A copied shard is independent of the source, so only a shard
+    // the route wrongly mapped could refuse this re-identification.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&second.0, &link).unwrap();
+    for shard in &shards {
+        shard.verify_unchanged().unwrap();
+    }
+
+    // The route is chosen once: a mismatched digest fails the import instead of
+    // falling back to the other one.
+    let error = VerifiedShard::open_pack_auto(&[(&link, len, [0; 32])])
+        .err()
+        .unwrap();
+    assert!(error.contains("SHA-256"), "{error}");
+    assert!(error.contains(&link.display().to_string()), "{error}");
+    std::fs::remove_file(&link).unwrap();
+}
+
+#[test]
+fn only_a_mapped_file_shard_offers_page_advice() {
+    let mut f = Fixture::new(1, 0);
+    f.tensor("first_row", &[1], 0, 0);
+    let base = f.data(32, 4);
+    f.0[base..].copy_from_slice(&0.25_f32.to_le_bytes());
+    let source = TempFile::new(&f.0);
+    let len = f.0.len() as u64;
+    let digest = Sha256::digest(&f.0).into();
+
+    // SAFETY: This fixture never writes to the opened inode.
+    let mapped = unsafe { VerifiedShard::open_file_backed(&source.0, len, digest) }.unwrap();
+    assert_eq!(mapped.file_mapping_len(), Some(f.0.len()));
+    // The whole mapping is one advisory range and the served bytes are unchanged.
+    // A platform without page advice reports the skip instead of a false count.
+    let advised = mapped.advise_pages(0, f.0.len()).unwrap();
+    assert!(
+        advised.is_none() || advised == Some(f.0.len()),
+        "{advised:?}"
+    );
+    assert_eq!(mapped.tensor("first_row").unwrap().bytes(), &f.0[base..]);
+    // A range outside the mapping is refused before it reaches the kernel.
+    assert!(mapped.advise_pages(f.0.len(), 1).is_err());
+
+    // An imported snapshot has no file behind it, so it is never advised: a warmup
+    // must skip it rather than count a hint that read nothing.
+    let copied = VerifiedShard::open(&source.0, len, digest).unwrap();
+    assert_eq!(copied.file_mapping_len(), None);
+    assert_eq!(copied.advise_pages(0, 1), Ok(Some(0)));
+}
+
+#[test]
 fn immutable_snapshot_outlives_shard_and_mutated_source_until_final_consumer() {
     let mut f = Fixture::new(1, 0);
     f.tensor("first_row", &[1], 0, 0);
