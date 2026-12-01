@@ -2,6 +2,7 @@
 
 mod activation;
 mod ggml_tables;
+pub(crate) mod q5_linked;
 
 pub use activation::{ActivationError, PreparedInput, prepare_projection_input};
 

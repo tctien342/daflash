@@ -1,9 +1,14 @@
 //! Softmax over all experts, normalized top-K and a separately gated shared expert.
+use crate::kernels::q5_linked::{Q5DownOutcome, Q5DownPolicy, offer_q5_down};
+
 use super::{
     CpuError, finite,
     packed::{Packed, TensorSource},
     sigmoid, silu, zeros,
 };
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod q5_routed_tests;
 
 struct Expert {
     gate: Packed,
@@ -12,13 +17,37 @@ struct Expert {
 }
 
 impl Expert {
-    fn run(&self, plane: usize, x: &[f32]) -> Result<Vec<f32>, CpuError> {
+    fn run(
+        &self,
+        plane: usize,
+        x: &[f32],
+        routed_policy: Option<&Q5DownPolicy<'_>>,
+        #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))] mut observe: Option<
+            &mut q5_routed_tests::DownWitness,
+        >,
+    ) -> Result<Vec<f32>, CpuError> {
         let gate = self.gate.mv_plane(plane, x)?;
         let mut up = self.up.mv_plane(plane, x)?;
         for (u, g) in up.iter_mut().zip(gate) {
             *u *= silu(g);
         }
-        self.down.mv_plane(plane, &up)
+        let offered = routed_policy
+            .map(|policy| offer_q5_down(self.down.q5_down_plane(plane), &up, policy))
+            .transpose()
+            .map_err(|err| self.down.error(err.to_string()))?;
+        #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+        if let Some(witness) = observe.as_mut() {
+            witness.offer(plane, &up, offered.as_ref().expect("routed offer"));
+        }
+        let output = match offered {
+            Some(Q5DownOutcome::Completed { output, .. }) => output,
+            Some(Q5DownOutcome::Declined(_)) | None => self.down.mv_plane(plane, &up)?,
+        };
+        #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+        if let Some(witness) = observe {
+            witness.output(&output);
+        }
+        Ok(output)
     }
 }
 
@@ -61,14 +90,44 @@ impl Moe {
     }
 
     pub(super) fn run(&self, x: &[f32]) -> Result<Vec<f32>, CpuError> {
+        self.run_inner(
+            x,
+            &Q5DownPolicy::portable(),
+            #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+            None,
+        )
+    }
+
+    fn run_inner(
+        &self,
+        x: &[f32],
+        routed_policy: &Q5DownPolicy<'_>,
+        #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))] mut observe: Option<
+            &mut q5_routed_tests::DownWitness,
+        >,
+    ) -> Result<Vec<f32>, CpuError> {
         let mut output = zeros(x.len())?;
         for (expert, weight) in route(self.router.mv(x)?, self.k)? {
-            for (out, value) in output.iter_mut().zip(self.routed.run(expert, x)?) {
+            let projected = self.routed.run(
+                expert,
+                x,
+                Some(routed_policy),
+                #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+                observe.as_deref_mut(),
+            )?;
+            for (out, value) in output.iter_mut().zip(projected) {
                 *out += value * weight;
             }
         }
         let shared_gate = sigmoid(self.shared_router.mv(x)?[0]);
-        for (out, value) in output.iter_mut().zip(self.shared.run(0, x)?) {
+        let shared = self.shared.run(
+            0,
+            x,
+            None,
+            #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+            None,
+        )?;
+        for (out, value) in output.iter_mut().zip(shared) {
             *out += value * shared_gate;
         }
         Ok(output)
