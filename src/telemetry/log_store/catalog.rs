@@ -1,50 +1,69 @@
 //! Plan one retirement without filesystem or catalog publication authority.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Identity {
-    store: u128,
-    generation: u64,
+pub(super) struct Identity {
+    pub(super) store: u128,
+    pub(super) generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Segment {
-    root: u64,
-    file: u128,
-    ordinal: u64,
+pub(super) struct Segment {
+    pub(super) root: u64,
+    pub(super) file: u128,
+    pub(super) ordinal: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Charge {
+pub(super) enum Charge {
+    Active {
+        extent: u64,
+        complete: u64,
+    },
+    /// Verified retained length of a closed or temporary segment.
     Retained(u64),
     DeletePending(u64),
     Unknown,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Entry {
-    segment: Segment,
-    charge: Charge,
+pub(super) struct Entry {
+    pub(super) segment: Segment,
+    pub(super) charge: Charge,
 }
 
 /// Plain contents; constructing a catalog confers no publication authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Catalog {
-    identity: Identity,
-    all_roots_verified: bool,
-    entries: Vec<Entry>,
+pub(super) struct Catalog {
+    pub(super) identity: Identity,
+    pub(super) all_roots_verified: bool,
+    pub(super) entries: Vec<Entry>,
 }
 
 impl Catalog {
-    fn charged_bytes(&self) -> Option<u64> {
+    pub(super) fn charged_bytes(&self) -> Option<u64> {
         if !self.all_roots_verified {
             return None;
         }
+        let mut files = std::collections::BTreeSet::new();
         self.entries.iter().try_fold(0_u64, |sum, entry| {
+            if !files.insert((entry.segment.root, entry.segment.file)) {
+                return None;
+            }
             let bytes = match entry.charge {
+                Charge::Active { extent, complete } if complete <= extent => extent,
                 Charge::Retained(bytes) | Charge::DeletePending(bytes) => bytes,
-                Charge::Unknown => return None,
+                Charge::Active { .. } | Charge::Unknown => return None,
             };
             sum.checked_add(bytes)
+        })
+    }
+
+    pub(super) fn active_extent(&self, segment: Segment) -> Option<(u64, u64)> {
+        self.entries.iter().find_map(|entry| match entry.charge {
+            Charge::Active { extent, complete } if entry.segment == segment => {
+                Some((extent, complete))
+            }
+            _ => None,
         })
     }
 }
@@ -54,46 +73,50 @@ mod observation {
 
     /// Identity, ordering, root ownership and CURRENT publication/reopen
     /// barriers belong to the native observer, not the retirement planner.
-    pub(super) struct VerifiedCurrent<'a>(&'a Catalog);
+    pub(in crate::telemetry::log_store) struct VerifiedCurrent<'a>(&'a Catalog);
 
     impl<'a> VerifiedCurrent<'a> {
-        pub(super) fn contents(&self) -> &'a Catalog {
+        pub(in crate::telemetry::log_store) fn contents(&self) -> &'a Catalog {
             self.0
         }
 
         // No native constructor until that observer is implemented.
         #[cfg(test)]
-        pub(super) fn fixture_observation(catalog: &'a Catalog) -> Self {
+        pub(in crate::telemetry::log_store) fn fixture_observation(catalog: &'a Catalog) -> Self {
             Self(catalog)
         }
     }
 }
 
-use observation::VerifiedCurrent;
+pub(super) use observation::VerifiedCurrent;
 
 /// The native owner supplies this only after exact-name absence under the
 /// pending intent and a successful barrier on the verified data root.
 #[derive(Clone, Copy)]
-struct VerifiedAbsence {
-    base: Identity,
-    segment: Segment,
-    charged_bytes: u64,
+pub(super) struct VerifiedAbsence {
+    pub(super) base: Identity,
+    pub(super) segment: Segment,
+    pub(super) charged_bytes: u64,
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum Refusal {
+pub(super) enum Refusal {
     WrongBase,
     IncompleteInventory,
     WrongIntent,
     GenerationExhausted,
 }
 
-struct Retirement {
+pub(super) struct Retirement<'a> {
+    base: &'a Catalog,
     candidate: Catalog,
 }
 
-impl Retirement {
-    fn prepare(base: &VerifiedCurrent<'_>, absence: VerifiedAbsence) -> Result<Self, Refusal> {
+impl<'a> Retirement<'a> {
+    pub(super) fn prepare(
+        base: &VerifiedCurrent<'a>,
+        absence: VerifiedAbsence,
+    ) -> Result<Self, Refusal> {
         let base = base.contents();
         if base.identity != absence.base {
             return Err(Refusal::WrongBase);
@@ -123,17 +146,24 @@ impl Retirement {
         let mut candidate = base.clone();
         candidate.identity.generation = generation;
         candidate.entries.remove(index);
-        Ok(Self { candidate })
+        Ok(Self { base, candidate })
+    }
+
+    pub(super) fn matches_base(&self, base: &Catalog) -> bool {
+        self.base == base
     }
 
     /// The proposed contents, not a confirmed inventory or byte credit.
-    fn candidate(&self) -> &Catalog {
+    pub(super) fn candidate(&self) -> &Catalog {
         &self.candidate
     }
 
     /// The caller supplies Some only after establishing authenticated CURRENT
     /// through the publication/reopen barriers and revalidation.
-    fn confirmed_charge(&self, observation: Option<&VerifiedCurrent<'_>>) -> Option<u64> {
+    pub(super) fn confirmed_charge(
+        &self,
+        observation: Option<&VerifiedCurrent<'_>>,
+    ) -> Option<u64> {
         let current = observation?.contents();
         if current != &self.candidate {
             return None;
