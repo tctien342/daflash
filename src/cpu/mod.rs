@@ -526,6 +526,8 @@ pub(crate) mod charged_session_tests;
 #[cfg(test)]
 mod f32_diff;
 #[cfg(test)]
+pub(crate) mod mod04_moe;
+#[cfg(test)]
 mod owned_tests;
 #[cfg(test)]
 mod ple_source_tests;

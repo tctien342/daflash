@@ -3,6 +3,8 @@
 mod bpe;
 mod chat;
 mod config;
+#[cfg(test)]
+mod family;
 mod output;
 mod tensors;
 mod tokenizer;
@@ -12,6 +14,11 @@ pub use bpe::QfnTokenizer;
 pub(crate) use bpe::test_fixture::text_chat_tokenizer;
 pub use chat::render_text_chat;
 pub use config::{Attention, GdnConfig, MoeConfig, PleConfig, QfnConfig, QsaConfig};
+#[cfg(test)]
+pub(crate) use family::{
+    FamilyKind, FamilyValidationError, MandatoryOp, OpKind, OpLayout, PositionEncoding,
+    SchemaValidatedFamilyPlan, validate_family,
+};
 pub use output::{END_OF_TEXT_ID, EOT_ID, OutputToken, THINK_END_ID, THINK_START_ID};
 
 use std::collections::BTreeMap;
