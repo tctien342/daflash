@@ -45,5 +45,16 @@ claim. Full extent without a completion acknowledgment stays fenced.
 
 File witness: `cargo test --offline --locked --no-default-features --lib telemetry::log_store::append::file::descriptor_local_append_respects_ticket_and_fence -- --exact`.
 
+`append/file/reopen.rs` inspects one old Active file in a private Unix fixture.
+The fixture closes the only writable descriptor, retaining a pinned directory
+and read-only inode anchor. Reopen is read-only, relative to that directory,
+and refuses links, nonregular or substituted files, and a failed identity or
+extent recheck. It must observe EOF within a byte budget before classifying a
+structural frame prefix. The catalog charges the entire measured extent,
+including a tail. This fixture cannot authenticate `CURRENT`, resume append,
+infer a seal, or establish restart or durability behavior.
+
+Reopen witness: `cargo test --offline --locked --no-default-features --lib telemetry::log_store::append::file::reopen::old_active_reopen_measures_only_the_bound_inode -- --exact`.
+
 Focused check: `cargo test --offline --locked --no-default-features --lib telemetry::log_store::append::tests::versioned_frame_append_preserves_verified_byte_charge -- --exact`.
 Integrated test-target check: `cargo test --offline --locked --no-default-features --lib telemetry::`.
