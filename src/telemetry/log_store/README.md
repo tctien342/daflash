@@ -31,8 +31,19 @@ bytes, and fences further append. An unverified outcome leaves usage unknown
 and also fences; this fixture has no reset or reopen operation. No candidate,
 unlink, or absence alone authorizes byte credit.
 
-The frame layout is not a release format. Native file identity, write outcome,
-seal/recovery, platform barriers and durability are outside this cut.
+The frame layout is not a release format. No native catalog, seal/recovery,
+platform barrier or durability is qualified.
+
+The Unix unit-test witness in `append/file.rs` binds one newly created regular
+file to a fixture segment by descriptor device/inode. It uses the existing
+admission and settlement states, checks the bound descriptor's extent just
+before one positional write without append mode, and verifies that rename
+cannot redirect that write to a replacement name. This is single-writer
+fixture evidence, not an atomic extent-and-write operation. The short case
+submits one strict frame prefix deliberately; it is not a kernel short-write
+claim. Full extent without a completion acknowledgment stays fenced.
+
+File witness: `cargo test --offline --locked --no-default-features --lib telemetry::log_store::append::file::descriptor_local_append_respects_ticket_and_fence -- --exact`.
 
 Focused check: `cargo test --offline --locked --no-default-features --lib telemetry::log_store::append::tests::versioned_frame_append_preserves_verified_byte_charge -- --exact`.
 Integrated test-target check: `cargo test --offline --locked --no-default-features --lib telemetry::`.
