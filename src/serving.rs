@@ -6,7 +6,10 @@ use crate::{
     model::{OutputToken, QfnTokenizer},
     pack::QfnPack,
     profiles::ProfileError,
-    request::{ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Generation, StartError},
+    request::{
+        ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Generation, Preflight,
+        PromptRequest, StartError,
+    },
     scheduler::CpuByteAdmissionError,
     slots::{SlotPool, SlotWriter, SubmitError},
 };
@@ -17,6 +20,7 @@ use std::{fmt::Display, num::NonZeroUsize};
 mod coordinator;
 mod prefill;
 pub(crate) mod session;
+pub mod startup;
 use coordinator::CpuCoordinator;
 use prefill::{Prefill, Progress};
 use session::{OwnedCpuSession, SessionError};
@@ -55,7 +59,27 @@ impl CpuChat {
 
 impl ChatEngine for CpuChat {
     fn start(&self, request: ChatRequest) -> Result<Generation, StartError> {
-        self.0.offer(request)
+        self.0.offer(request, Preflight::default())
+    }
+
+    fn start_with(
+        &self,
+        request: ChatRequest,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        self.0.offer(request, preflight)
+    }
+
+    fn count_tokens(&self, request: PromptRequest) -> Result<usize, StartError> {
+        self.0.count_tokens(request, Preflight::default())
+    }
+
+    fn count_tokens_with(
+        &self,
+        request: PromptRequest,
+        preflight: Preflight,
+    ) -> Result<usize, StartError> {
+        self.0.count_tokens(request, preflight)
     }
 }
 
@@ -84,14 +108,11 @@ fn submit_immediate<A: Send + 'static, D: Send + 'static, E: Send + 'static>(
         })
 }
 
-fn start_error(e: ProfileError) -> StartError {
-    match e {
-        ProfileError::UnknownModel | ProfileError::UnqualifiedAlias { .. } => {
-            StartError::UnknownModel
-        }
-        ProfileError::UnsupportedRopeScale { .. } => StartError::Unavailable(e.to_string()),
-        _ => StartError::Invalid(e.to_string()),
-    }
+/// Keep the resolver's typed rejection for the binding, which owns its error
+/// schema: a missing capability and a bad request are distinct variants, and no
+/// caller has to re-derive a status from a message.
+pub(crate) fn start_error(e: ProfileError) -> StartError {
+    StartError::Profile(e)
 }
 
 type Writer = SlotWriter<Delta, ChatEnd>;

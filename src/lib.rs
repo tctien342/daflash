@@ -1,5 +1,6 @@
 //! CPU-first DaFlash inference engine.
 pub mod assets;
+pub mod config;
 pub mod kernels;
 pub mod loader;
 pub mod manifest;
@@ -13,6 +14,12 @@ pub mod wire;
 
 pub mod cpu;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod backends;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "backends/cuda/mod.rs"]
+pub mod gpu_experts;
+
 // Internal verifier fixture only; the release graph has no verification caller.
 #[cfg(test)]
 mod decode;
@@ -24,6 +31,7 @@ pub mod serving;
 #[cfg(test)]
 mod tools_media;
 
+mod vision;
 // Internal host-transfer candidate; no runtime caller.
 #[cfg(test)]
 mod transport;

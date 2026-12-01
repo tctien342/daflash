@@ -2,6 +2,46 @@
 
 **API-07 · Release target.** An operator can inspect every engine setting in the DaFlash Web Panel and change any setting the running engine can safely apply. Startup and the Panel share one operator-selected YAML file (default `daflash.yaml`) and one typed configuration schema. The runtime publishes the active revision and each setting's effective value, mutability and reason when unavailable. Defaults may be omitted from YAML. Keep request-specific overrides, secret values, session data and transient autotuner measurements out of the Panel's persisted defaults. Preserve secret references and unrelated settings when saving.
 
+## Startup YAML subset
+
+[`src/config`](../src/config/README.md) reads that file through a std-only codec. It accepts one UTF-8 document of two-space block mappings, scalar values, `- ` block lists and `#` comments. Everything else fails closed rather than being approximated: anchors, aliases, tags, flow collections, block scalars, directives, document markers, multiple documents, tabs, raw control characters, odd indentation, unquoted hashes and ambiguous scalars are errors. A key is a plain ASCII name of letters, digits, `_`, `.` or `-`. An unknown, repeated or misindented key is an error, and style is semantic, so a quoted value is never re-read as a plain one.
+
+The read is bounded: a file above 256 KiB, a scalar above 64 KiB, more than 4096 entries or nesting deeper than eight blocks is rejected. The codec has no write path; the apply step owns persistence and the store owns the exact bytes it replaces. An error names an enumerated setting path or says only that a key is unknown, a static reason and, for syntax, a line number. No value or document key from the file appears in an error, in `Debug` output or in status, so a malformed secret reference or an attacker-chosen key cannot leak.
+
+Known startup fields:
+
+| Path | Type and bounds | Default |
+|---|---|---|
+| `profiles.context_limit` | plain decimal, 1–4096 tokens | unset; startup supplies it |
+| `slots.limit` | plain decimal, 1–4 | 4 |
+| `scheduler.state_budget_mib` | plain decimal, at least 1; the byte budget must not overflow | 1024 |
+| `panel.operator_token_ref` | `env:NAME`, uppercase ASCII letters, digits and `_`, at most 128 bytes, no leading digit | unset |
+| `daflash_meta.revision` | canonical plain decimal without leading zeros | 0 |
+
+A list, a nested mapping or a quoted scalar in a field that takes a plain scalar is rejected. Startup resolves the reference and never stores the credential. `daflash_meta.revision` is the operator's persisted revision; a wire revision derived from these bytes is the store's decision, not the codec's. Sections and fields without a descriptor and a real caller are rejected, so a save cannot silently drop or duplicate an unrelated operator section. The proposed status entry is `path`, `effective`, `secret`, `mutable` and a static `reason`; the apply/status work publishes it.
+
+## Startup boot and the Panel listener
+
+`daflash serve` and the Panel fixtures call one boot path in [`src/wire`](../src/wire/README.md). It merges the command line over the YAML file into one typed `EffectiveSettings`, builds the engine from those values before binding either socket, binds both loopback sockets before serving either, and joins both listeners on shutdown.
+
+| Setting | CLI flag | YAML path | Default |
+|---|---|---|---|
+| Context limit | `--context <1..4096>` | `profiles.context_limit` | none; one source is required |
+| Slot cap | `--slots <1..4>` | `slots.limit` | 4 |
+| CPU state budget | `--state-budget-mib <MiB>` | `scheduler.state_budget_mib` | 1024 |
+| Persisted revision | — | `daflash_meta.revision` | 0 |
+| Operator token reference | — | `panel.operator_token_ref` | required when the Panel is enabled |
+
+Precedence: a CLI flag wins over the same YAML field, an omitted flag keeps the YAML value, and an omitted YAML field keeps the default. Context has no default, so startup fails when neither source names it. `--config <path>` alone selects the YAML file and keeps the legacy single inference listener. `--panel-listen <numeric loopback IP:port>` is opt-in and requires `--config`; a non-loopback address is rejected.
+
+With the Panel enabled, startup resolves only `panel.operator_token_ref` (`env:NAME`) and requires exactly 64 lowercase hex characters. The token and the reference never appear in status, an error, a log line or `Debug` output; an unset environment variable or an unqualified value fails startup. A disabled Panel never reads the environment.
+
+The Panel listener is a separate loopback socket from inference. It accepts only an exact `Host` equal to the address it bound and, when present, an exact same `Origin` (`http://<authority>`), and it never sends a CORS header. `GET /panel/` serves the packaged self-contained HTML with its `<meta name="daflash-panel-api" content="1.0">` declaration and a `Content-Security-Policy` that authorizes exactly its inline style and script by SHA-256 hash. `GET /panel/api/status` requires `Authorization: Bearer <token>` and returns the API version, packaged UI hash, persisted revision and effective startup values; every other target or method is unavailable (`404`, or `405` with `Allow: GET`).
+
+The boot builds the engine first and then binds both listeners before serving, so an occupied Panel port fails startup, releases the inference port and drops the engine. Shutdown closes both listeners and joins both accept loops, and an active inference request ends without a success terminal. This slice is read-only: it has no apply, override, statistics or write route and never modifies the YAML file.
+
+Verification: `cargo test --offline --locked --lib wire::panel` drives the shared boot entry with a fixture engine factory. It covers the YAML context at the limit and one above it, CLI-over-YAML precedence, the redacted status, missing and mismatched bearer tokens (`401`), packaged bytes and CSP hashes, exact Host and Origin, a GET head with trailing bytes, a fake credential environment that observes zero lookups while the Panel is disabled, no default Panel listener, an unchanged YAML file, an occupied Panel port rolling the inference bind back after the engine was built, and joint stop cancelling an active inference request and freeing both ports. Real apply, override reload, statistics and live-engine acceptance remain open.
+
 ## Built-in Panel and optional HTML override
 
 By default the management listener serves the self-contained HTML packaged with the running binary. Starting the engine creates no Panel file. The optional serve flag `--panel-override <path>` selects a trusted operator-owned HTML file with inline styles and scripts. Resolve a relative path against the process working directory at startup. The engine only reads this file. Report the active source (built-in or override), API version, UI content revision and last load error in management diagnostics.

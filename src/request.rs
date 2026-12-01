@@ -1,5 +1,6 @@
 //! Transport-independent, text-only contract for the first CPU target route.
-use crate::slots::SlotReceiver;
+use crate::{profiles::ProfileError, slots::SlotReceiver};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -21,6 +22,56 @@ pub struct ChatRequest {
     pub max_tokens: usize,
     /// Optional ceiling for the rendered prompt plus requested completion.
     pub context_limit: Option<usize>,
+}
+
+/// Prompt-only preflight input for token counting: no output allowance, no
+/// sampling and no slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptRequest {
+    pub model: String,
+    pub messages: Vec<Message>,
+}
+
+/// A quality mode a client named with `X-Engine-Quality`. The M1 route is
+/// lossless only: naming it selects no different path, and a binding rejects any
+/// other value before the engine runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quality {
+    Lossless,
+}
+
+impl Quality {
+    /// The exact value the extension accepts for this mode.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lossless => "lossless",
+        }
+    }
+}
+
+/// The request controls a binding resolved before model resolution. `ChatRequest`
+/// and `PromptRequest` keep their transport-independent fields, so an engine that
+/// does not model these controls keeps the default `ChatEngine` methods.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Preflight {
+    /// The absolute deadline the wire's ingress read started with. `None` is a
+    /// direct call with no transport deadline.
+    pub deadline: Option<Instant>,
+    /// The quality the client asked for, or `None` when it sent no extension.
+    pub quality: Option<Quality>,
+}
+
+impl Preflight {
+    /// The ingress deadline has passed: do not resolve, render or reserve.
+    pub fn expired(&self) -> bool {
+        self.expired_at(Instant::now())
+    }
+
+    /// The same check against a supplied instant, so a caller can confirm the
+    /// deadline still holds after a slow render without sleeping.
+    pub fn expired_at(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +98,11 @@ pub enum ChatEnd {
 #[derive(Debug, PartialEq, Eq)]
 pub enum StartError {
     Invalid(String),
+    /// The resolver's typed rejection. The binding maps the variant onto its own
+    /// error schema; it never parses this message to pick a status.
+    Profile(ProfileError),
+    /// The request outlived its absolute ingress deadline before admission.
+    Deadline,
     UnknownModel,
     Full,
     StateTooLarge(String),
@@ -59,8 +115,91 @@ pub struct Generation {
     pub events: SlotReceiver<Delta, ChatEnd>,
 }
 
+/// What the loopback health route reports. The default engine was built before
+/// its listener could serve, so it is already ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Readiness {
+    /// The listener is serving. Its health route is written by a live listener, so
+    /// this holds in every response; a failed startup reports both stages false.
+    pub live: bool,
+    /// The renderer and tokenizer can count a prompt before the slot can run it.
+    pub count_ready: bool,
+    /// The checked canary passed: generation may start.
+    pub text_ready: bool,
+}
+
+impl Readiness {
+    pub const READY: Self = Self {
+        live: true,
+        count_ready: true,
+        text_ready: true,
+    };
+}
+
 pub trait ChatEngine: Send + Sync {
     /// Before returning a receiver, resolve the model, render the prompt, check the
     /// context budget and admit the slot. A dropped receiver cancels CPU execution.
     fn start(&self, request: ChatRequest) -> Result<Generation, StartError>;
+
+    /// Count the rendered prompt through the same model resolution, renderer and
+    /// tokenizer as `start`, checking the prompt against the context ceiling
+    /// without reserving output or admitting a slot. An implementation that does
+    /// not share that preflight stays unavailable instead of guessing a count.
+    fn count_tokens(&self, _request: PromptRequest) -> Result<usize, StartError> {
+        Err(StartError::Unavailable(
+            "token counting is not available for this engine".into(),
+        ))
+    }
+
+    /// `start` with the controls the binding resolved. An engine that resolves
+    /// profiles overrides this so the named quality and the ingress deadline reach
+    /// its one preflight pass. The default refuses an already-expired deadline
+    /// rather than dropping it, then calls `start`.
+    fn start_with(
+        &self,
+        request: ChatRequest,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        if preflight.expired() {
+            return Err(StartError::Deadline);
+        }
+        self.start(request)
+    }
+
+    /// The counting counterpart of `start_with`: same resolution, renderer and
+    /// tokenizer, plus the same request controls.
+    fn count_tokens_with(
+        &self,
+        request: PromptRequest,
+        preflight: Preflight,
+    ) -> Result<usize, StartError> {
+        if preflight.expired() {
+            return Err(StartError::Deadline);
+        }
+        self.count_tokens(request)
+    }
+
+    /// The readiness `GET /healthz` reports. An engine that finishes before its
+    /// listener can serve is ready; one that builds beside the listener overrides
+    /// this to publish its phases.
+    fn readiness(&self) -> Readiness {
+        Readiness::READY
+    }
+
+    /// Hold one decoded generation request until this engine may start it. The
+    /// loopback binding calls this after body decode and before dispatch on the
+    /// three generation routes; the two count routes and the health route never
+    /// queue. `live` is false once the client disconnected or the server is
+    /// stopping, so a queued request is not kept for a client that left.
+    ///
+    /// It answers how long the request actually waited, and the binding holds its
+    /// ingress deadline still by exactly that much: time spent queued does not
+    /// spend the engine preflight's remaining budget, and the deadline itself is
+    /// never reset. `StartError::Full` means no admission seat or the bounded wait
+    /// expired, which the binding reports as overload; `StartError::Unavailable`
+    /// means startup failed and must not describe why. An engine with no startup
+    /// phase waits for nothing.
+    fn wait_for_startup(&self, _live: &dyn Fn() -> bool) -> Result<Duration, StartError> {
+        Ok(Duration::ZERO)
+    }
 }

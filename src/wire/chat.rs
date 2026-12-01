@@ -1,19 +1,15 @@
 //! API-01/API-04: normalize the Chat subset and deliver committed engine events.
-use super::http::{Connection, HttpError, POLL};
-use crate::request::{
-    ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Message, Role, StartError,
-};
-use crate::slots::SlotEvent;
+use super::body::{reject_extra, take_bool, take_string};
+use super::http::{Connection, HttpError, start_error};
+use super::pump::{self, Delivery};
+use crate::request::{ChatEngine, ChatRequest, Delta, FinishReason, Message, Role};
 use serde_json::{Map, Value, json};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::RecvTimeoutError;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_MAX_TOKENS: usize = 256;
 const MAX_TOKENS: u64 = 4096;
-const MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
-const GENERATION_BUDGET: Duration = Duration::from_secs(30 * 60);
 
 pub(super) struct Chat {
     request: ChatRequest,
@@ -119,32 +115,6 @@ pub(super) fn decode(body: &[u8]) -> Result<Chat, HttpError> {
     })
 }
 
-fn take_string(map: &mut Map<String, Value>, key: &str) -> Result<String, HttpError> {
-    match map.remove(key) {
-        Some(Value::String(s)) => Ok(s),
-        _ => Err(HttpError::invalid(format!("{key} must be a string"))),
-    }
-}
-
-fn take_bool(map: &mut Map<String, Value>, key: &str) -> Result<bool, HttpError> {
-    match map.remove(key) {
-        None => Ok(false),
-        Some(Value::Bool(value)) => Ok(value),
-        _ => Err(HttpError::invalid(format!("{key} must be a boolean"))),
-    }
-}
-
-fn reject_extra(map: &Map<String, Value>, context: &str) -> Result<(), HttpError> {
-    if let Some(key) = map.keys().next() {
-        // Do not echo arbitrarily large client-provided field names into a response.
-        let key: String = key.chars().take(64).collect();
-        return Err(HttpError::invalid(format!(
-            "unsupported {context} field {key:?}"
-        )));
-    }
-    Ok(())
-}
-
 pub(super) fn complete(
     conn: &mut Connection<'_>,
     engine: &dyn ChatEngine,
@@ -157,7 +127,7 @@ pub(super) fn complete(
     } = chat;
     let model = request.model.clone();
     let max_tokens = request.max_tokens;
-    let result = engine.start(request);
+    let result = engine.start_with(request, conn.preflight());
     if !conn.is_live() {
         return Ok(());
     }
@@ -165,125 +135,17 @@ pub(super) fn complete(
         Ok(generation) => generation,
         Err(error) => return conn.error(&start_error(error)),
     };
-    let mut events = generation.events;
     let meta = ResponseMeta::new(model, generation.prompt_tokens);
-    let mut output = if stream {
-        conn.start_sse()?;
-        frame(
-            conn,
-            &meta.chunk(json!({"role":"assistant"}), None, include_usage),
-        )?;
-        Output::Stream { include_usage }
-    } else {
-        Output::Buffered {
-            content: String::new(),
-            reasoning: String::new(),
-        }
-    };
-    let deadline = Instant::now() + GENERATION_BUDGET;
-    let mut bytes = 0usize;
-    loop {
-        if !conn.is_live() {
-            return Ok(());
-        }
-        let time_left = deadline.saturating_duration_since(Instant::now());
-        if time_left.is_zero() {
-            drop(events);
-            return output.fail(
-                conn,
-                &HttpError::new(
-                    504,
-                    "engine did not finish within the generation deadline",
-                    "generation_timeout",
-                ),
-            );
-        }
-        let event = match events.recv_timeout(time_left.min(POLL)) {
-            Ok(event) => event,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => {
-                drop(events);
-                return output.fail(
-                    conn,
-                    &HttpError::new(
-                        500,
-                        "engine closed without a terminal event",
-                        "missing_terminal",
-                    ),
-                );
-            }
-        };
-        if !conn.is_live() {
-            return Ok(());
-        }
-        match event {
-            SlotEvent::Delta(delta) => {
-                bytes = bytes.saturating_add(delta_text(&delta).len());
-                if bytes > MAX_OUTPUT_BYTES {
-                    drop(events);
-                    return output.fail(
-                        conn,
-                        &HttpError::new(
-                            500,
-                            "engine output exceeds the 8 MiB wire limit",
-                            "output_too_large",
-                        ),
-                    );
-                }
-                output.deliver(conn, &meta, delta)?;
-                events.ack();
-            }
-            SlotEvent::End(end) => {
-                match end {
-                    ChatEnd::Finished {
-                        reason,
-                        completion_tokens,
-                    } => {
-                        let count_matches_finish = match reason {
-                            FinishReason::Length => completion_tokens == max_tokens,
-                            FinishReason::Stop => completion_tokens <= max_tokens,
-                        };
-                        let Some(usage) = meta.usage(completion_tokens).filter(|_| {
-                            count_matches_finish && (bytes == 0 || completion_tokens != 0)
-                        }) else {
-                            drop(events);
-                            return output.fail(
-                                conn,
-                                &HttpError::new(
-                                    500,
-                                    "engine returned invalid token counts",
-                                    "invalid_usage",
-                                ),
-                            );
-                        };
-                        output.finish(conn, &meta, reason, usage)?;
-                    }
-                    ChatEnd::Failed(message) => {
-                        output.fail(conn, &HttpError::new(500, message, "generation_failed"))?;
-                    }
-                }
-                events.ack();
-                return Ok(());
-            }
-        }
-    }
-}
-
-fn start_error(error: StartError) -> HttpError {
-    match error {
-        StartError::Invalid(message) => HttpError::invalid(message),
-        StartError::UnknownModel => HttpError::new(404, "unknown model", "model_not_found"),
-        StartError::StateTooLarge(msg) => HttpError::new(400, msg, "state_capacity_exceeded"),
-        StartError::StateBusy(msg) => HttpError::new(429, msg, "state_capacity_busy"),
-        StartError::Full => HttpError::new(429, "the inference slot is busy", "slot_full"),
-        StartError::Unavailable(message) => HttpError::new(503, message, "model_unavailable"),
-    }
-}
-
-fn delta_text(delta: &Delta) -> &str {
-    match delta {
-        Delta::Content(text) | Delta::Reasoning(text) => text,
-    }
+    pump::pump(
+        conn,
+        generation.events,
+        max_tokens,
+        Output {
+            meta,
+            include_usage,
+            buffered: (!stream).then_some(Buffered::default()),
+        },
+    )
 }
 
 struct ResponseMeta {
@@ -334,30 +196,46 @@ impl ResponseMeta {
     }
 }
 
-enum Output {
-    Stream { include_usage: bool },
-    Buffered { content: String, reasoning: String },
+struct Output {
+    meta: ResponseMeta,
+    include_usage: bool,
+    /// Present for non-streaming requests only.
+    buffered: Option<Buffered>,
 }
 
-impl Output {
-    fn deliver(
-        &mut self,
-        conn: &mut Connection<'_>,
-        meta: &ResponseMeta,
-        delta: Delta,
-    ) -> io::Result<()> {
-        match self {
-            Self::Stream { include_usage } => {
+#[derive(Default)]
+struct Buffered {
+    content: String,
+    reasoning: String,
+}
+
+impl Delivery for Output {
+    fn begin(&mut self, conn: &mut Connection<'_>) -> io::Result<()> {
+        if self.buffered.is_none() {
+            conn.start_sse()?;
+            frame(
+                conn,
+                &self
+                    .meta
+                    .chunk(json!({"role":"assistant"}), None, self.include_usage),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn delta(&mut self, conn: &mut Connection<'_>, delta: Delta) -> io::Result<()> {
+        match &mut self.buffered {
+            None => {
                 let delta = match delta {
                     Delta::Content(text) => json!({"content": text}),
                     Delta::Reasoning(text) => json!({"reasoning_content": text}),
                 };
-                frame(conn, &meta.chunk(delta, None, *include_usage))
+                frame(conn, &self.meta.chunk(delta, None, self.include_usage))
             }
-            Self::Buffered { content, reasoning } => {
+            Some(buffered) => {
                 match delta {
-                    Delta::Content(text) => content.push_str(&text),
-                    Delta::Reasoning(text) => reasoning.push_str(&text),
+                    Delta::Content(text) => buffered.content.push_str(&text),
+                    Delta::Reasoning(text) => buffered.reasoning.push_str(&text),
                 }
                 Ok(())
             }
@@ -367,38 +245,43 @@ impl Output {
     fn finish(
         self,
         conn: &mut Connection<'_>,
-        meta: &ResponseMeta,
         reason: FinishReason,
-        usage: Value,
+        completion_tokens: usize,
     ) -> io::Result<()> {
+        let Some(usage) = self.meta.usage(completion_tokens) else {
+            return self.fail(conn, &pump::invalid_usage());
+        };
         let finish = match reason {
             FinishReason::Stop => "stop",
             FinishReason::Length => "length",
         };
-        match self {
-            Self::Stream { include_usage } => {
-                frame(conn, &meta.chunk(json!({}), Some(finish), include_usage))?;
-                if include_usage {
-                    frame(conn, &meta.chunk_with_choices(json!([]), Some(usage)))?;
+        match self.buffered {
+            None => {
+                frame(
+                    conn,
+                    &self.meta.chunk(json!({}), Some(finish), self.include_usage),
+                )?;
+                if self.include_usage {
+                    frame(conn, &self.meta.chunk_with_choices(json!([]), Some(usage)))?;
                 }
                 conn.write(b"data: [DONE]\n\n")
             }
-            Self::Buffered { content, reasoning } => {
+            Some(Buffered { content, reasoning }) => {
                 let mut message = json!({"role": "assistant", "content": content});
                 if !reasoning.is_empty() {
                     message["reasoning_content"] = Value::String(reasoning);
                 }
-                conn.json(200, &json!({"id": meta.id, "object": "chat.completion", "created": meta.created,
-                    "model": meta.model,
+                conn.json(200, &json!({"id": self.meta.id, "object": "chat.completion", "created": self.meta.created,
+                    "model": self.meta.model,
                     "choices": [{"index": 0, "message": message, "finish_reason": finish}], "usage": usage}))
             }
         }
     }
 
     fn fail(self, conn: &mut Connection<'_>, error: &HttpError) -> io::Result<()> {
-        match self {
-            Self::Stream { .. } => frame(conn, &error.value()),
-            Self::Buffered { .. } => conn.error(error),
+        match self.buffered {
+            None => frame(conn, &error.value()),
+            Some(_) => conn.error(error),
         }
     }
 }

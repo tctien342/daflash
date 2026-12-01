@@ -1,13 +1,115 @@
-use daflash::{assets, pack::QfnPack};
+use daflash::{assets, config::StartupOptions, pack::QfnPack};
 use sha2::{Digest, Sha256};
-use std::{env, ffi::OsString, path::PathBuf, process::ExitCode};
+use std::{env, ffi::OsString, path::Path, path::PathBuf, process::ExitCode};
 
 mod eval;
 
 const USAGE: &str = "Usage: daflash inspect <UD-IQ4_XS-directory> --weight-budget-gib <GiB>\n\
-       daflash eval <directory> --weight-budget-gib <GiB> --tokens <id[,id...]> [--logits <final-row-file> | --all-logits <all-rows-file>]\n\
-       daflash serve <directory> --weight-budget-gib <GiB> --listen <loopback-IP:port> --context <1..4096> [--slots <1..4>] [--state-budget-mib <MiB>]\n\
-The ceiling covers weight snapshots only; it is not a reservation of RAM.";
+       daflash eval <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] [--gpu-experts] --tokens <id[,id...]> [--logits <final-row-file> | --all-logits <all-rows-file>]\n\
+       daflash serve <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] --listen <loopback-IP:port> [--context <1..4096>] [--slots <1..4>] [--state-budget-mib <MiB>] [--startup-admission-seconds <1..600>] [--config <path> [--panel-listen <loopback-IP:port>]]\n\
+The ceiling caps logical weight bytes in both modes; it is not a reservation of RAM.\n\
+serve reads a context limit from --context or profiles.context_limit in --config; one is\n\
+required. A CLI number wins over the same setting in --config. --panel-listen starts the\n\
+operator Panel on its own loopback socket, requires --config, and resolves\n\
+panel.operator_token_ref (env:NAME) to a 64-character lowercase hex bearer token.\n\
+serve binds its listeners first and then builds the route on one worker: GET /healthz\n\
+answers the readiness phases meanwhile, and a generation request waits at most\n\
+--startup-admission-seconds (default 120) for the canary before it is refused.\n\
+--snapshot-weights copies and verifies every shard in private anonymous memory, and the\n\
+source may change afterwards. --mmap-weights authenticates every shard by hashing the opened\n\
+descriptor with 1 MiB buffered reads, then serves tensors from a read-only MAP_SHARED view of\n\
+that same file instead of an imported copy. The hash itself prefaults no weight page. It\n\
+requires the operator to keep those shard files unmodified and untruncated until the process\n\
+ends: a timestamp and identity check runs before the mapping and again before the pack is used,\n\
+but it cannot stop a write that arrives later. --trust-weights may follow --mmap-weights to\n\
+skip only that payload hash, which keeps the manifest length, regular-file, header, identity\n\
+and schema checks plus the same immutability promise, and prints for every shard the digest it\n\
+did not check and the inode identity it recorded. Without a weight-mode flag, eval and serve\n\
+map every shard only when the kernel reports an fs-verity seal on each opened descriptor, and\n\
+otherwise copy the whole pack. inspect always copies.\n\
+--gpu-experts (eval only) uses the SM120 cubin at DAFLASH_EXPERT_CUBIN for resident experts.";
+
+/// The bounded startup wait one generation request may spend before `serve`
+/// answers overload, so a client is never held for a load with no ceiling.
+const DEFAULT_STARTUP_ADMISSION_SECONDS: u64 = 120;
+const MAX_STARTUP_ADMISSION_SECONDS: u64 = 600;
+
+/// How `eval` and `serve` hold shard bytes; the omitted flag means `Auto`. A
+/// weight-mode flag may later join this one enum (for example native experts off
+/// the device), so every caller keeps one `open` seam and one CLI position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeightMode {
+    Auto,
+    Mmap,
+    /// `--mmap-weights --trust-weights`: map the pack and skip the payload hash.
+    TrustedMmap,
+    Snapshot,
+}
+
+impl WeightMode {
+    fn of(flag: &OsString) -> Option<Self> {
+        match flag.to_str()? {
+            "--mmap-weights" => Some(Self::Mmap),
+            "--snapshot-weights" => Some(Self::Snapshot),
+            _ => None,
+        }
+    }
+
+    /// Open the pack this way. Only the mapped modes assert the operator's
+    /// immutability promise; `Auto` maps a shard only when the kernel sealed it, and
+    /// `Snapshot` maps nothing. `TrustedMmap` skips just the payload digest, which
+    /// the loader prints for every shard.
+    fn open(self, dir: &Path, budget: u64) -> Result<QfnPack, String> {
+        match self {
+            Self::Auto => QfnPack::open_auto(dir, budget),
+            // SAFETY: `--mmap-weights` is an operator statement that the shard
+            // files named by this directory stay unmodified and untruncated for
+            // the whole run; the pack then serves tensor bytes straight from those
+            // inodes. The per-shard digest, descriptor and path identity checks run
+            // before the mapping and again before the pack is used, but a write that
+            // arrives after the last check is neither prevented nor observed.
+            // `--trust-weights` keeps that promise and drops only the digest check,
+            // on the operator's statement that these are the pinned bytes.
+            Self::Mmap => unsafe { QfnPack::open_file_backed(dir, budget) },
+            Self::TrustedMmap => unsafe { QfnPack::open_trusted_file_backed(dir, budget) },
+            Self::Snapshot => QfnPack::open(dir, budget),
+        }
+    }
+}
+
+/// Read the optional weight-mode flag, accepted only directly after the
+/// `--weight-budget-gib` value. Returns the mode and the first argument the caller
+/// still has to read. The explicit modes are mutually exclusive, so a second flag
+/// in that position is an error rather than an override. `--trust-weights` is a
+/// modifier of `--mmap-weights` alone and must follow it directly; anywhere else it
+/// is an unknown flag the caller rejects.
+fn weight_mode(
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<(WeightMode, Option<OsString>), String> {
+    let Some(first) = args.next() else {
+        return Ok((WeightMode::Auto, None));
+    };
+    let Some(mut mode) = WeightMode::of(&first) else {
+        return Ok((WeightMode::Auto, Some(first)));
+    };
+    let mut next = args.next();
+    if mode == WeightMode::Mmap && next.as_deref() == Some("--trust-weights".as_ref()) {
+        mode = WeightMode::TrustedMmap;
+        next = args.next();
+    }
+    if next.as_ref().and_then(WeightMode::of).is_some() {
+        return Err(USAGE.into());
+    }
+    Ok((mode, next))
+}
+
+/// Read the weight mode and the flags that follow it for `serve`.
+fn serve_options(
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<(WeightMode, ServeOptions), String> {
+    let (mode, next) = weight_mode(args)?;
+    Ok((mode, ServeOptions::parse(next.into_iter().chain(args))?))
+}
 
 fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let cmd = args
@@ -31,6 +133,8 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
         .and_then(|v| v.parse::<u64>().ok())
         .and_then(|v| v.checked_mul(1 << 30))
         .ok_or("invalid --weight-budget-gib")?;
+    // The weight mode is shared by eval and serve and fixed to this position;
+    // inspect takes no mode flag and keeps copying.
     match cmd.as_str() {
         "inspect" => {
             if args.next().is_some() {
@@ -39,7 +143,10 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
             inspect(&QfnPack::open(&dir, budget)?)
         }
         "eval" => {
-            if args.next().as_deref() != Some("--tokens".as_ref()) {
+            let (mode, next) = weight_mode(&mut args)?;
+            let gpu_experts = next.as_deref() == Some("--gpu-experts".as_ref());
+            let next = if gpu_experts { args.next() } else { next };
+            if next.as_deref() != Some("--tokens".as_ref()) {
                 return Err(USAGE.into());
             }
             let ids = args
@@ -65,59 +172,104 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
             if args.next().is_some() {
                 return Err(USAGE.into());
             }
-            eval::evaluate(
-                &QfnPack::open(&dir, budget)?,
-                &ids,
-                selection,
-                out.as_deref(),
-            )
+            let pack = mode.open(&dir, budget)?;
+            if gpu_experts {
+                eval::evaluate_with_gpu_experts(&pack, &ids, selection, out.as_deref())
+            } else {
+                eval::evaluate(&pack, &ids, selection, out.as_deref())
+            }
         }
         "serve" => {
-            let ServeOptions {
-                addr,
+            let (mode, options) = serve_options(&mut args)?;
+            let config = match &options.config {
+                Some(path) => Some(StartupOptions::load(path).map_err(|error| error.to_string())?),
+                None => None,
+            };
+            let settings = daflash::wire::EffectiveSettings::merge(options.cli, config.as_ref())?;
+            let panel = daflash::wire::PanelConfig::resolve(options.panel_listen, config.as_ref())?;
+            // The listener binds first and takes the startup shell as its engine, so
+            // health answers and requests queue before any model work exists. The
+            // numbers the build needs are copied out now: `settings` does not move.
+            let (slots, context) = (settings.slot_limit(), settings.context_limit());
+            let state_budget = settings.state_budget_bytes();
+            let startup = daflash::serving::startup::Startup::new(
                 slots,
-                context,
-                state_budget_bytes,
-            } = ServeOptions::parse(args)?;
-            let engine = daflash::serving::CpuChat::prepare_with_state_budget(
-                QfnPack::open(&dir, budget)?,
-                slots,
-                context,
-                state_budget_bytes,
-            )?;
-            let server = daflash::wire::Server::bind(addr, std::sync::Arc::new(engine))
-                .map_err(|e| e.to_string())?;
-            eprintln!(
-                "listening={} backend=cpu mode=greedy model={}",
-                server.local_addr().map_err(|e| e.to_string())?,
-                daflash::serving::MODEL
+                std::time::Duration::from_secs(options.startup_admission_seconds),
             );
-            server
-                .serve(&std::sync::atomic::AtomicBool::new(false))
-                .map_err(|e| e.to_string())
+            let shell: std::sync::Arc<dyn daflash::request::ChatEngine> = startup.clone();
+            let boot =
+                daflash::wire::Boot::prepare(settings, options.listen, panel, move |_| Ok(shell))?;
+            let inference = boot.inference_addr().map_err(|error| error.to_string())?;
+            let panel = boot
+                .panel_addr()
+                .map(|addr| addr.map_err(|error| error.to_string()))
+                .transpose()?;
+            match panel {
+                Some(panel) => eprintln!(
+                    "listening={inference} backend=cpu mode=greedy model={} panel={panel}",
+                    daflash::serving::MODEL
+                ),
+                None => eprintln!(
+                    "listening={inference} backend=cpu mode=greedy model={}",
+                    daflash::serving::MODEL
+                ),
+            }
+            // One flag stops the listeners and the advisory warmup pass. It is not a
+            // readiness phase: a published route keeps answering until it is set.
+            let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let warm_cancel = std::sync::Arc::clone(&shutdown);
+            // One worker owns the model from here: it opens the pack, checks the
+            // route, publishes the counting stage and runs the canary. `text_ready`
+            // is printed only after that canary passed.
+            let build = std::thread::Builder::new()
+                .name("daflash-startup".into())
+                .spawn(move || {
+                    let ready = mode
+                        .open(&dir, budget)
+                        .and_then(|pack| startup.start_cpu(pack, slots, context, state_budget));
+                    match ready {
+                        Ok(()) => {
+                            eprintln!("text_ready=true");
+                            // Readiness is already published, so what is left on this
+                            // worker is the finite advisory warmup: no request and no
+                            // phase waits for it.
+                            startup.warm(&warm_cancel);
+                        }
+                        Err(error) => {
+                            startup.fail();
+                            eprintln!("text_ready=false error={error}");
+                        }
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            let served = boot.serve(&shutdown);
+            let _ = build.join();
+            served
         }
         _ => unreachable!(),
     }
 }
 
 struct ServeOptions {
-    addr: std::net::SocketAddr,
-    slots: usize,
-    context: usize,
-    state_budget_bytes: usize,
+    listen: std::net::SocketAddr,
+    cli: daflash::wire::CliSettings,
+    config: Option<PathBuf>,
+    panel_listen: Option<std::net::SocketAddr>,
+    startup_admission_seconds: u64,
 }
 
 impl ServeOptions {
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
-        let (mut addr, mut slots, mut context, mut state_budget_mib) = (None, None, None, None);
+        let (mut listen, mut slots, mut context, mut state_budget_mib) = (None, None, None, None);
+        let (mut config, mut panel_listen, mut startup_admission) = (None, None, None);
         while let Some(flag) = args.next() {
             let v = args
                 .next()
                 .and_then(|s| s.into_string().ok())
                 .ok_or(USAGE)?;
             match flag.to_str() {
-                Some("--listen") if addr.is_none() => {
-                    addr = Some(
+                Some("--listen") if listen.is_none() => {
+                    listen = Some(
                         v.parse::<std::net::SocketAddr>()
                             .map_err(|_| "invalid listen address")?,
                     )
@@ -132,25 +284,39 @@ impl ServeOptions {
                 Some("--context") if context.is_none() => {
                     context = Some(v.parse::<usize>().map_err(|_| "invalid context limit")?)
                 }
+                Some("--config") if config.is_none() => config = Some(PathBuf::from(v)),
+                Some("--startup-admission-seconds") if startup_admission.is_none() => {
+                    startup_admission = Some(
+                        v.parse::<u64>()
+                            .ok()
+                            .filter(|seconds| (1..=MAX_STARTUP_ADMISSION_SECONDS).contains(seconds))
+                            .ok_or("invalid startup admission wait")?,
+                    )
+                }
+                Some("--panel-listen") if panel_listen.is_none() => {
+                    panel_listen = Some(
+                        v.parse::<std::net::SocketAddr>()
+                            .map_err(|_| "invalid Panel listen address")?,
+                    )
+                }
                 _ => return Err(USAGE.into()),
             }
         }
-        let addr = addr.ok_or("missing --listen")?;
-        let context = context.ok_or("missing --context")?;
-        let slots = slots.unwrap_or(daflash::slots::DEFAULT_SLOT_CAP);
-        if !addr.ip().is_loopback() || !(1..=4).contains(&slots) || !(1..=4096).contains(&context) {
+        let listen = listen.ok_or("missing --listen")?;
+        if !listen.ip().is_loopback() {
             return Err(USAGE.into());
         }
-        let state_budget_bytes = state_budget_mib
-            .unwrap_or(daflash::serving::DEFAULT_STATE_BUDGET_MIB)
-            .checked_mul(1 << 20)
-            .filter(|&n| n != 0)
-            .ok_or("invalid CPU state budget")?;
         Ok(Self {
-            addr,
-            slots,
-            context,
-            state_budget_bytes,
+            listen,
+            cli: daflash::wire::CliSettings {
+                context_limit: context,
+                slot_limit: slots,
+                state_budget_mib,
+            },
+            config,
+            panel_listen,
+            startup_admission_seconds: startup_admission
+                .unwrap_or(DEFAULT_STARTUP_ADMISSION_SECONDS),
         })
     }
 }
@@ -196,25 +362,256 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse(flags: &[&str]) -> Result<ServeOptions, String> {
+        ServeOptions::parse(flags.iter().map(OsString::from))
+    }
+
+    fn settings(
+        flags: &[&str],
+        config: Option<&StartupOptions>,
+    ) -> Result<daflash::wire::EffectiveSettings, String> {
+        daflash::wire::EffectiveSettings::merge(parse(flags)?.cli, config)
+    }
+
     #[test]
-    fn shared_pool_defaults_to_four_and_accepts_an_explicit_lower_cap() {
-        let options = |flags: &[&str]| ServeOptions::parse(flags.iter().map(OsString::from));
+    fn merged_settings_default_the_pool_and_accept_an_explicit_lower_cap() {
         let base = ["--context", "1024", "--listen", "127.0.0.1:0"];
-        let defaults = options(&base).unwrap();
-        assert_eq!(defaults.slots, 4);
+        let defaults = settings(&base, None).unwrap();
+        assert_eq!(defaults.slot_limit(), 4);
         assert_eq!(
-            defaults.state_budget_bytes,
+            defaults.state_budget_bytes(),
             daflash::serving::DEFAULT_STATE_BUDGET_MIB << 20
         );
         for invalid in ["0", "18446744073709551615", "-1"] {
             let mut args = base.to_vec();
             args.extend(["--state-budget-mib", invalid]);
-            assert!(options(&args).is_err());
+            assert!(settings(&args, None).is_err());
         }
         let mut explicit = base.to_vec();
         explicit.extend(["--slots", "1"]);
-        assert_eq!(options(&explicit).unwrap().slots, 1);
+        assert_eq!(settings(&explicit, None).unwrap().slot_limit(), 1);
         explicit.extend(["--slots", "2"]);
-        assert!(options(&explicit).is_err());
+        assert!(parse(&explicit).is_err());
+    }
+
+    #[test]
+    fn cli_numbers_win_over_yaml_and_either_source_may_name_the_context() {
+        let config = StartupOptions::from_bytes(
+            b"profiles:\n  context_limit: 2048\nslots:\n  limit: 2\nscheduler:\n  state_budget_mib: 512\ndaflash_meta:\n  revision: 7\n",
+        )
+        .unwrap();
+        let from_yaml = settings(&["--listen", "127.0.0.1:0"], Some(&config)).unwrap();
+        assert_eq!(from_yaml.context_limit(), 2048);
+        assert_eq!(from_yaml.slot_limit(), 2);
+        assert_eq!(from_yaml.state_budget_mib(), 512);
+        assert_eq!(from_yaml.revision(), 7);
+        let overridden = settings(
+            &[
+                "--listen",
+                "127.0.0.1:0",
+                "--context",
+                "64",
+                "--slots",
+                "3",
+                "--state-budget-mib",
+                "256",
+            ],
+            Some(&config),
+        )
+        .unwrap();
+        assert_eq!(overridden.context_limit(), 64);
+        assert_eq!(overridden.slot_limit(), 3);
+        assert_eq!(overridden.state_budget_mib(), 256);
+        // Neither source names a context: the merged startup has no default.
+        assert!(settings(&["--listen", "127.0.0.1:0"], None).is_err());
+        assert!(
+            settings(
+                &["--listen", "127.0.0.1:0"],
+                Some(&StartupOptions::default())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn serve_flags_name_the_config_file_and_an_opt_in_panel_listener() {
+        let options = parse(&[
+            "--listen",
+            "127.0.0.1:0",
+            "--config",
+            "daflash.yaml",
+            "--panel-listen",
+            "127.0.0.1:8765",
+        ])
+        .unwrap();
+        assert_eq!(options.config.as_deref(), Some(Path::new("daflash.yaml")));
+        assert_eq!(
+            options.panel_listen,
+            Some("127.0.0.1:8765".parse().unwrap())
+        );
+        // A hostname is not a numeric listener, and each flag appears once.
+        assert!(parse(&["--listen", "localhost:0"]).is_err());
+        assert!(
+            parse(&[
+                "--listen",
+                "127.0.0.1:0",
+                "--panel-listen",
+                "localhost:8765"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["--listen", "127.0.0.1:0", "--config", "a", "--config", "b",]).is_err());
+    }
+
+    #[test]
+    fn startup_admission_wait_is_optional_and_bounded() {
+        let base = ["--listen", "127.0.0.1:0", "--context", "8"];
+        let default = parse(&base).unwrap().startup_admission_seconds;
+        assert_eq!(default, DEFAULT_STARTUP_ADMISSION_SECONDS);
+        for seconds in ["1", "120", "600"] {
+            let mut args = base.to_vec();
+            args.extend(["--startup-admission-seconds", seconds]);
+            let parsed = parse(&args).unwrap().startup_admission_seconds;
+            assert_eq!(parsed, seconds.parse::<u64>().unwrap());
+        }
+        for invalid in ["0", "601", "-1", "1s"] {
+            let mut args = base.to_vec();
+            args.extend(["--startup-admission-seconds", invalid]);
+            assert!(parse(&args).is_err(), "{invalid} was accepted");
+        }
+        let mut repeated = base.to_vec();
+        repeated.extend([
+            "--startup-admission-seconds",
+            "5",
+            "--startup-admission-seconds",
+            "6",
+        ]);
+        assert!(parse(&repeated).is_err());
+    }
+
+    #[test]
+    fn weight_mode_follows_the_budget_and_rejects_a_second_flag() {
+        let mode = |flags: &[&str]| weight_mode(&mut flags.iter().map(OsString::from));
+        for (flag, expected) in [
+            ("--mmap-weights", WeightMode::Mmap),
+            ("--snapshot-weights", WeightMode::Snapshot),
+        ] {
+            assert_eq!(
+                mode(&[flag, "--tokens"]).unwrap(),
+                (expected, Some(OsString::from("--tokens")))
+            );
+            assert_eq!(
+                mode(&[flag, "--listen"]).unwrap(),
+                (expected, Some(OsString::from("--listen")))
+            );
+        }
+        // `--trust-weights` is a modifier of the mapped mode and must follow it
+        // directly; the caller still receives the next flag it owns.
+        assert_eq!(
+            mode(&["--mmap-weights", "--trust-weights", "--tokens"]).unwrap(),
+            (WeightMode::TrustedMmap, Some(OsString::from("--tokens")))
+        );
+        // An omitted flag leaves the automatic choice, and any other flag is
+        // handed back untouched to the caller that owns it.
+        assert_eq!(
+            mode(&["--tokens"]).unwrap(),
+            (WeightMode::Auto, Some(OsString::from("--tokens")))
+        );
+        assert_eq!(mode(&[]).unwrap(), (WeightMode::Auto, None));
+        // Trust is never a mode of its own; the caller refuses it in this position.
+        assert_eq!(
+            mode(&["--trust-weights", "--tokens"]).unwrap(),
+            (WeightMode::Auto, Some(OsString::from("--trust-weights")))
+        );
+        assert_eq!(
+            mode(&["--snapshot-weights", "--trust-weights"]).unwrap(),
+            (
+                WeightMode::Snapshot,
+                Some(OsString::from("--trust-weights"))
+            )
+        );
+        // Both explicit modes in the one position they may occupy are a
+        // contradiction, including the same flag twice or one after the modifier.
+        for both in [
+            &["--mmap-weights", "--snapshot-weights"][..],
+            &["--snapshot-weights", "--mmap-weights"][..],
+            &["--mmap-weights", "--mmap-weights"][..],
+            &["--mmap-weights", "--trust-weights", "--snapshot-weights"][..],
+            &["--mmap-weights", "--trust-weights", "--mmap-weights"][..],
+        ] {
+            assert_eq!(mode(both).unwrap_err(), USAGE);
+        }
+    }
+
+    #[test]
+    fn serve_route_accepts_both_explicit_modes_and_rejects_the_wrong_position() {
+        let serve = |flags: &[&str]| serve_options(&mut flags.iter().map(OsString::from));
+        let base = ["--listen", "127.0.0.1:0", "--context", "8"];
+        for (flag, expected) in [
+            (None, WeightMode::Auto),
+            (Some("--mmap-weights"), WeightMode::Mmap),
+            (Some("--snapshot-weights"), WeightMode::Snapshot),
+            (
+                Some("--mmap-weights --trust-weights"),
+                WeightMode::TrustedMmap,
+            ),
+        ] {
+            let mut flags = flag
+                .map(|flag| flag.split(' ').collect::<Vec<_>>())
+                .unwrap_or_default();
+            flags.extend(base);
+            let (mode, options) = serve(&flags).unwrap();
+            assert_eq!(mode, expected);
+            assert_eq!(options.cli.context_limit, Some(8));
+        }
+        let mut duplicated = vec!["--mmap-weights", "--snapshot-weights"];
+        duplicated.extend(base);
+        assert!(matches!(serve(&duplicated), Err(e) if e == USAGE));
+        // A mode flag anywhere but directly after the budget is not a mode flag,
+        // and trust without the mapped mode it modifies is not accepted either.
+        assert!(serve(&["--context", "8", "--snapshot-weights"]).is_err());
+        assert!(serve(&["--snapshot-weights", "--trust-weights"]).is_err());
+        assert!(serve(&["--trust-weights", "--listen", "127.0.0.1:0"]).is_err());
+        assert!(serve(&["--mmap-weights", "--tokens", "--listen", "127.0.0.1:0"]).is_err());
+    }
+
+    #[test]
+    fn eval_accepts_trust_only_directly_after_the_mapped_mode() {
+        let cli = |flags: &[&str]| run(flags.iter().map(OsString::from));
+        let prefix = ["eval", "absent", "--weight-budget-gib", "100"];
+        let with = |flags: &[&str]| {
+            let mut args = prefix.to_vec();
+            args.extend(flags);
+            cli(&args)
+        };
+        // The accepted shape parses through to the pack open, which fails only
+        // because this directory holds no shards.
+        let reached = with(&["--mmap-weights", "--trust-weights", "--tokens", "1"]).unwrap_err();
+        assert_ne!(reached, USAGE);
+        // Trust is not a mode of its own, and not a modifier of the snapshot mode.
+        assert_eq!(
+            with(&["--trust-weights", "--tokens", "1"]).unwrap_err(),
+            USAGE
+        );
+        assert_eq!(
+            with(&["--snapshot-weights", "--trust-weights", "--tokens", "1"]).unwrap_err(),
+            USAGE
+        );
+    }
+
+    #[test]
+    fn inspect_still_takes_no_weight_mode() {
+        let cli = |flags: &[&str]| run(flags.iter().map(OsString::from));
+        for flags in [
+            vec!["--mmap-weights"],
+            vec!["--snapshot-weights"],
+            vec!["--mmap-weights", "--trust-weights"],
+            vec!["--trust-weights"],
+        ] {
+            let mut args = vec!["inspect", "absent", "--weight-budget-gib", "100"];
+            args.extend(flags);
+            assert_eq!(cli(&args).unwrap_err(), USAGE);
+        }
     }
 }

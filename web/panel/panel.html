@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="daflash-panel-api" content="1.0">
+<title>DaFlash Panel</title>
+<style>
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  --page: #f7f7f5;
+  --ink: #17181a;
+  --muted: #5a5f66;
+  --line: #d5d7da;
+  --field: #ffffff;
+  --accent: #1d4ed8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #141517;
+    --ink: #eceef0;
+    --muted: #a0a6ad;
+    --line: #33363a;
+    --field: #1c1e21;
+    --accent: #7aa2ff;
+  }
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--page);
+  color: var(--ink);
+}
+main {
+  max-width: 44rem;
+  margin: 0 auto;
+  padding: 3rem 1.25rem;
+}
+header {
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 2rem;
+  padding-bottom: 1rem;
+}
+.brand {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+h1 {
+  margin: 0.25rem 0 0;
+  font-size: 1.6rem;
+  font-weight: 600;
+}
+h2 {
+  margin: 0 0 0.5rem;
+  font-size: 1rem;
+  font-weight: 600;
+}
+.hint {
+  margin: 0 0 0.75rem;
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+.row {
+  display: flex;
+  gap: 0.5rem;
+}
+label {
+  display: block;
+  margin-bottom: 0.35rem;
+  font-size: 0.9rem;
+  font-weight: 500;
+}
+input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+}
+input:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+button {
+  padding: 0.55rem 1rem;
+  border: 1px solid var(--accent);
+  border-radius: 0.4rem;
+  background: var(--accent);
+  color: #ffffff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+button:hover {
+  filter: brightness(1.08);
+}
+.connection {
+  margin: 0.75rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+pre {
+  min-height: 8rem;
+  margin: 1.5rem 0 0;
+  padding: 1rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: var(--field);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <p class="brand">DaFlash</p>
+    <h1>Operator Panel</h1>
+  </header>
+  <section aria-labelledby="access-title">
+    <h2 id="access-title">Operator access</h2>
+    <p class="hint" id="token-help">Paste the operator token. It stays in this page's memory for the request and is never stored.</p>
+    <form id="connect" autocomplete="off">
+      <label for="token">Operator token</label>
+      <div class="row">
+        <input id="token" type="password" autocomplete="off" spellcheck="false" aria-describedby="token-help" required>
+        <button type="submit">Connect</button>
+      </div>
+    </form>
+    <p class="connection" id="connection" role="status">Not connected</p>
+  </section>
+  <pre id="status" aria-live="polite"></pre>
+</main>
+<script>
+"use strict";
+const form = document.getElementById("connect");
+const token = document.getElementById("token");
+const connection = document.getElementById("connection");
+const status = document.getElementById("status");
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const value = token.value.trim();
+  token.value = "";
+  if (value === "") {
+    connection.textContent = "Not connected";
+    status.textContent = "";
+    return;
+  }
+  connection.textContent = "Connecting";
+  status.textContent = "";
+  try {
+    const response = await fetch("/panel/api/status", {
+      method: "GET",
+      headers: { "Authorization": "Bearer " + value },
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error"
+    });
+    const text = await response.text();
+    connection.textContent = response.ok ? "Connected" : "Rejected (" + response.status + ")";
+    status.textContent = text;
+  } catch (error) {
+    connection.textContent = "Unreachable";
+    status.textContent = String(error);
+  }
+});
+</script>
+</body>
+</html>

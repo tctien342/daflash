@@ -8,12 +8,15 @@ use crate::{
     cpu::greedy,
     model::{self, QfnTokenizer},
     pack::QfnPack,
-    profiles::{OperatorPolicy, RopeScale, RouteCapabilities},
-    request::{ChatEnd, ChatRequest, Delta, Generation, Message, StartError},
+    profiles::{OperatorPolicy, ProfileError, ResolvedProfile, RopeScale, RouteCapabilities},
+    request::{
+        ChatEnd, ChatRequest, Delta, Generation, Message, Preflight, PromptRequest, Quality,
+        StartError,
+    },
     scheduler::CpuByteBudget,
     slots::SlotPool,
 };
-use std::{fmt::Display, sync::Arc};
+use std::{fmt::Display, sync::Arc, time::Instant};
 
 #[cfg(test)]
 use super::mod04_readiness::{self, ChargedMoe, Event, MoeAdmission, MoeReadyError, RetainedP2};
@@ -60,7 +63,11 @@ pub(super) enum MoeIntent {
 pub(super) const MOE_MODEL: &str = "mod04-moe-v1";
 
 impl CpuCoordinator {
-    pub(super) fn prepare(
+    /// Check everything the route needs before the canary and keep the result:
+    /// the slot count and native context ceiling, the operator policy, the
+    /// tokenizer and the shared state ledger. Text counting already works on the
+    /// value this returns; generation does not, because no canary has run.
+    pub(super) fn build(
         pack: QfnPack,
         slots: usize,
         context_limit: usize,
@@ -75,20 +82,9 @@ impl CpuCoordinator {
         let policy = native_policy(context_limit)?;
         let tokenizer = QfnTokenizer::from_metadata(pack.metadata())?;
         let state_budget = CpuByteBudget::new(state_budget_bytes);
-        let pack = Arc::new(pack);
-        check_startup_canary(
-            || {
-                CpuAdmission::reserve(Arc::clone(&pack), &state_budget)
-                    .map_err(|e| e.to_string())?
-                    .bind()
-                    .map_err(|e| e.to_string())
-            },
-            model::END_OF_TEXT_ID,
-            pack.schema().config.vocab_size,
-        )?;
         Ok(Self {
             family: ReadyFamily::Qfn {
-                pack,
+                pack: Arc::new(pack),
                 tokenizer: Arc::new(tokenizer),
             },
             policy,
@@ -97,6 +93,51 @@ impl CpuCoordinator {
             #[cfg(test)]
             retained: None,
         })
+    }
+
+    /// Exercise the complete scalar target on a fresh position-zero session from
+    /// this route's own pack and ledger. It runs after `build` and before anything
+    /// may start: a route that cannot take one step is not text-ready.
+    pub(super) fn canary(&self) -> Result<(), String> {
+        match &self.family {
+            ReadyFamily::Qfn { pack, .. } => {
+                let state_budget = &self.state_budget;
+                check_startup_canary(
+                    || {
+                        CpuAdmission::reserve(Arc::clone(pack), state_budget)
+                            .map_err(|e| e.to_string())?
+                            .bind()
+                            .map_err(|e| e.to_string())
+                    },
+                    model::END_OF_TEXT_ID,
+                    pack.schema().config.vocab_size,
+                )
+            }
+            // The MoE fixture canaries inside its own prepare; it has no separate stage.
+            #[cfg(test)]
+            ReadyFamily::Moe(_) => Err("the MoE fixture has no separate canary stage".into()),
+        }
+    }
+
+    /// The mapped pack this route serves from: the startup warmup advises the same
+    /// lease the canary and generation already hold, so no second owner exists.
+    pub(super) fn pack(&self) -> Option<Arc<QfnPack>> {
+        match &self.family {
+            ReadyFamily::Qfn { pack, .. } => Some(Arc::clone(pack)),
+            #[cfg(test)]
+            ReadyFamily::Moe(_) => None,
+        }
+    }
+
+    pub(super) fn prepare(
+        pack: QfnPack,
+        slots: usize,
+        context_limit: usize,
+        state_budget_bytes: usize,
+    ) -> Result<Self, String> {
+        let ready = Self::build(pack, slots, context_limit, state_budget_bytes)?;
+        ready.canary()?;
+        Ok(ready)
     }
 
     #[cfg(test)]
@@ -145,7 +186,8 @@ impl CpuCoordinator {
         if matches!(intent, MoeIntent::Mtp) {
             return Err(MoeOfferError::UnsupportedMtp);
         }
-        self.offer(request).map_err(MoeOfferError::Start)
+        self.offer(request, Preflight::default())
+            .map_err(MoeOfferError::Start)
     }
 
     #[cfg(test)]
@@ -211,9 +253,10 @@ impl CpuCoordinator {
         let ReadyFamily::Moe(model) = &self.family else {
             return Err(StartError::UnknownModel);
         };
-        let CheckedOffer { prompt, limit } = check_offer(&self.policy, request, |messages| {
-            model.render(messages).map_err(|e| e.to_string())
-        })?;
+        let CheckedOffer { prompt, limit } =
+            check_offer(&self.policy, None, request, |messages| {
+                model.render(messages).map_err(|e| e.to_string())
+            })?;
         let retained = self
             .retained
             .as_mut()
@@ -267,7 +310,7 @@ impl CpuCoordinator {
         + Send
         + 'static,
     ) -> Result<Generation, StartError> {
-        let checked = check_offer(&self.policy, request, |messages| {
+        let checked = check_offer(&self.policy, None, request, |messages| {
             model.render(messages).map_err(|e| e.to_string())
         })?;
         launch_with(
@@ -285,11 +328,19 @@ impl CpuCoordinator {
         )
     }
 
-    pub(super) fn offer(&self, request: ChatRequest) -> Result<Generation, StartError> {
+    pub(super) fn offer(
+        &self,
+        request: ChatRequest,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
         match &self.family {
             ReadyFamily::Qfn { pack, tokenizer } => {
-                let checked = check_offer(&self.policy, request, |messages| {
-                    model::render_text_chat(tokenizer, messages)
+                // Resolution and rendering happen once, between the deadline checks:
+                // only a request that outlives both of them may charge state.
+                let checked = within_deadline(preflight, Instant::now, || {
+                    check_offer(&self.policy, preflight.quality, request, |messages| {
+                        model::render_text_chat(tokenizer, messages)
+                    })
                 })?;
                 launch_offer(
                     &self.pool,
@@ -307,6 +358,51 @@ impl CpuCoordinator {
             }
         }
     }
+
+    /// Count the prompt this route would render for generation. It shares model
+    /// resolution, renderer and tokenizer with `offer`, checks only the prompt
+    /// against the context ceiling, and touches no slot or state charge.
+    pub(super) fn count_tokens(
+        &self,
+        request: PromptRequest,
+        preflight: Preflight,
+    ) -> Result<usize, StartError> {
+        let render = |messages: &[Message]| match &self.family {
+            ReadyFamily::Qfn { tokenizer, .. } => model::render_text_chat(tokenizer, messages),
+            #[cfg(test)]
+            ReadyFamily::Moe(model) => model.render(messages).map_err(|e| e.to_string()),
+        };
+        let (profile, prompt) = within_deadline(preflight, Instant::now, || {
+            resolve_prompt(
+                &self.policy,
+                &request.model,
+                None,
+                preflight.quality,
+                &request.messages,
+                render,
+            )
+        })?;
+        prompt_count(&profile, prompt)
+    }
+}
+
+/// Run one preflight pass between two checks of the absolute ingress deadline, so
+/// a slow render cannot reserve or answer for a client that already gave up. The
+/// cheap check comes first; the second is the last one before admission. The clock
+/// is a parameter so a fixture can drive the second check without sleeping.
+fn within_deadline<P>(
+    preflight: Preflight,
+    now: impl Fn() -> Instant + Copy,
+    pass: impl FnOnce() -> Result<P, StartError>,
+) -> Result<P, StartError> {
+    if preflight.expired_at(now()) {
+        return Err(StartError::Deadline);
+    }
+    let product = pass()?;
+    if preflight.expired_at(now()) {
+        return Err(StartError::Deadline);
+    }
+    Ok(product)
 }
 
 fn native_policy(context_limit: usize) -> Result<OperatorPolicy, String> {
@@ -356,13 +452,18 @@ struct CheckedOffer {
 
 fn check_offer(
     policy: &OperatorPolicy,
+    quality: Option<Quality>,
     request: ChatRequest,
     render: impl FnOnce(&[Message]) -> Result<Vec<u32>, String>,
 ) -> Result<CheckedOffer, StartError> {
-    let profile = policy
-        .resolve(&request.model, request.context_limit, None)
-        .map_err(start_error)?;
-    let prompt = render(&request.messages).map_err(StartError::Invalid)?;
+    let (profile, prompt) = resolve_prompt(
+        policy,
+        &request.model,
+        request.context_limit,
+        quality,
+        &request.messages,
+        render,
+    )?;
     profile
         .check_budget(prompt.len(), request.max_tokens)
         .map_err(start_error)?;
@@ -370,6 +471,36 @@ fn check_offer(
         prompt,
         limit: request.max_tokens,
     })
+}
+
+/// A count checks only the prompt against the profile ceiling: no output
+/// allowance is reserved and no state is charged.
+fn prompt_count(profile: &ResolvedProfile, prompt: Vec<u32>) -> Result<usize, StartError> {
+    if prompt.len() > profile.context_limit() {
+        return Err(start_error(ProfileError::TokenBudgetExceeded {
+            required: prompt.len(),
+            limit: profile.context_limit(),
+        }));
+    }
+    Ok(prompt.len())
+}
+
+/// The preflight both Chat generation and token counting share: resolve the
+/// requested model, quality and context in one pass, then render its prompt with
+/// the route's own tokenizer.
+fn resolve_prompt(
+    policy: &OperatorPolicy,
+    model: &str,
+    context_limit: Option<usize>,
+    quality: Option<Quality>,
+    messages: &[Message],
+    render: impl FnOnce(&[Message]) -> Result<Vec<u32>, String>,
+) -> Result<(ResolvedProfile, Vec<u32>), StartError> {
+    let profile = policy
+        .resolve(model, context_limit, quality.map(Quality::name))
+        .map_err(start_error)?;
+    let prompt = render(messages).map_err(StartError::Invalid)?;
+    Ok((profile, prompt))
 }
 
 fn launch_offer<A: Send + 'static, T: ChargedTarget, E: Display>(
@@ -495,7 +626,9 @@ mod tests {
         }
 
         fn check(&self, request: ChatRequest) -> Result<CheckedOffer, StartError> {
-            check_offer(&self.policy, request, |messages| self.render(messages))
+            check_offer(&self.policy, None, request, |messages| {
+                self.render(messages)
+            })
         }
 
         fn canary(
@@ -536,8 +669,8 @@ mod tests {
         let pool = SlotPool::new(1, OUTPUT_CREDIT);
         let renders = Cell::new(0);
         let reserves = Cell::new(0);
-        let offer = |request, render_error: Option<&str>| {
-            check_offer(&fixture.policy, request, |messages| {
+        let offer = |request, quality: Option<Quality>, render_error: Option<&str>| {
+            check_offer(&fixture.policy, quality, request, |messages| {
                 renders.set(renders.get() + 1);
                 if let Some(error) = render_error {
                     return Err(error.into());
@@ -563,13 +696,14 @@ mod tests {
             model: "unknown".into(),
             ..request()
         };
+        // The resolver's typed rejection travels; the binding owns its status.
         assert_eq!(
-            offer(invalid_model, None).err(),
-            Some(StartError::UnknownModel)
+            offer(invalid_model, None, None).err(),
+            Some(StartError::Profile(ProfileError::UnknownModel))
         );
         assert_eq!(renders.get(), 0);
         assert_eq!(
-            offer(request(), Some("renderer rejected the input")).err(),
+            offer(request(), None, Some("renderer rejected the input")).err(),
             Some(StartError::Invalid("renderer rejected the input".into()))
         );
         assert_eq!(renders.get(), 1);
@@ -577,15 +711,86 @@ mod tests {
             context_limit: Some(33),
             ..request()
         };
-        let expected = crate::profiles::ProfileError::TokenBudgetExceeded {
-            required: 34,
-            limit: 33,
-        };
         assert_eq!(
-            offer(overflow, None).err(),
-            Some(StartError::Invalid(expected.to_string()))
+            offer(overflow, None, None).err(),
+            Some(StartError::Profile(ProfileError::TokenBudgetExceeded {
+                required: 34,
+                limit: 33,
+            }))
         );
+        // The resolver's typed rejection survives the engine boundary; the binding
+        // owns the status mapping, so nothing here parses its message.
         assert_eq!(renders.get(), 2);
+        // A named lossless quality resolves through the same single preflight pass.
+        let lossless = check_offer(
+            &fixture.policy,
+            Some(Quality::Lossless),
+            request(),
+            |messages| {
+                renders.set(renders.get() + 1);
+                fixture.render(messages)
+            },
+        );
+        assert!(lossless.is_ok(), "{:?}", lossless.err());
+        assert_eq!(renders.get(), 3);
+        assert_eq!(reserves.get(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    /// The ingress deadline must fire twice: before the render and again before the
+    /// state charge. A scripted clock shows both without sleeping.
+    #[test]
+    fn expired_ingress_deadline_never_renders_or_reserves() {
+        let fixture = Fixture::new();
+        let budget = CpuByteBudget::new(FIRST);
+        let pool = SlotPool::new(1, OUTPUT_CREDIT);
+        let renders = Cell::new(0);
+        let reserves = Cell::new(0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let run = |at: &[Instant]| {
+            let step = Cell::new(0);
+            let now = || {
+                let index = step.get().min(at.len() - 1);
+                step.set(step.get() + 1);
+                at[index]
+            };
+            within_deadline(
+                Preflight {
+                    deadline: Some(deadline),
+                    quality: None,
+                },
+                now,
+                || {
+                    check_offer(&fixture.policy, None, request(), |messages| {
+                        renders.set(renders.get() + 1);
+                        fixture.render(messages)
+                    })
+                },
+            )
+            .and_then(|checked| {
+                launch_offer(
+                    &pool,
+                    Arc::clone(&fixture.tokenizer),
+                    checked,
+                    || {
+                        reserves.set(reserves.get() + 1);
+                        fixture.reserve(&budget)
+                    },
+                    |_| -> Result<OwnedCpuSession, super::super::session::BindError> {
+                        panic!("an expired request bound a graph")
+                    },
+                )
+            })
+        };
+        // Already expired: the early check stops before resolution or rendering.
+        assert_eq!(run(&[deadline]).err(), Some(StartError::Deadline));
+        assert_eq!(renders.get(), 0);
+        assert_eq!(reserves.get(), 0);
+        // Live at the early check, expired by the pre-reserve check: the request
+        // renders, then stops before any state is charged or refunded.
+        let expired = run(&[deadline - Duration::from_secs(1), deadline]);
+        assert_eq!(expired.err(), Some(StartError::Deadline));
+        assert_eq!(renders.get(), 1);
         assert_eq!(reserves.get(), 0);
         assert_eq!(budget.used_bytes(), 0);
     }
@@ -639,6 +844,8 @@ mod tests {
         );
         assert_eq!(denied.err(), Some(contender));
         assert_eq!(attempts.get(), 1);
+        // An out-of-slots contender may debit inside its attempt (`charged`), but the
+        // ledger afterwards holds only the held request's first step.
         assert_eq!(observed_debit.get(), charged);
         assert_eq!(budget.used_bytes(), INITIAL);
 
@@ -730,6 +937,7 @@ mod tests {
             ),
             (33, 1, 34)
         );
+        // Every accepted request has drained: nothing the refusals touched remains.
         assert_eq!(budget.used_bytes(), 0);
         assert!(matches!(
             pool.try_submit(|_| panic!("End holds the slot until ACK")),
@@ -740,6 +948,55 @@ mod tests {
             next.events.recv_timeout(WAIT),
             Err(RecvTimeoutError::Disconnected)
         );
+    }
+
+    #[test]
+    fn count_checks_a_prompt_only_ceiling_through_the_shared_render() {
+        let fixture = Fixture::new();
+        let resolve = |quality, content: &str| {
+            let messages = [Message {
+                role: Role::User,
+                content: content.into(),
+            }];
+            let render = |messages: &[Message]| fixture.tokenizer.encode(&messages[0].content);
+            resolve_prompt(&fixture.policy, MODEL, None, quality, &messages, render)
+        };
+        let (profile, prompt) = resolve(None, PROMPT).unwrap();
+        assert_eq!(prompt.len(), 33);
+        assert_eq!(prompt_count(&profile, prompt.clone()), Ok(33));
+        // A named lossless quality is the same single pass, not a second resolve.
+        assert_eq!(
+            resolve(Some(Quality::Lossless), PROMPT).unwrap().1.len(),
+            33
+        );
+        // The same prompt cannot be generated with a 3-token allowance.
+        assert_eq!(
+            profile.check_budget(prompt.len(), 3),
+            Err(ProfileError::TokenBudgetExceeded {
+                required: 36,
+                limit: 35
+            })
+        );
+        let over = "AC".repeat(18);
+        let (profile, prompt) = resolve(None, &over).unwrap();
+        assert_eq!(prompt.len(), 36);
+        assert_eq!(
+            prompt_count(&profile, prompt),
+            Err(StartError::Profile(ProfileError::TokenBudgetExceeded {
+                required: 36,
+                limit: 35
+            }))
+        );
+        // Model resolution still decides before any rendering.
+        let renders = Cell::new(0);
+        assert_eq!(
+            resolve_prompt(&fixture.policy, "unknown", None, None, &[], |_| {
+                renders.set(renders.get() + 1);
+                Ok(vec![])
+            }),
+            Err(StartError::Profile(ProfileError::UnknownModel))
+        );
+        assert_eq!(renders.get(), 0);
     }
 
     #[test]
