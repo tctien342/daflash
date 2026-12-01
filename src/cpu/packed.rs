@@ -5,12 +5,26 @@ use super::{CpuError, zeros};
 
 pub(super) type TensorSource<'a> = &'a dyn Fn(&str) -> Option<TensorView>;
 
+/// How one packed projection forms the activation it dots with each stored row.
+///
+/// `PerRow` repeats the raw row kernel on the activation and is what every bound
+/// projection uses unless a caller selects otherwise. `PreparedOnce` prepares
+/// that activation once for the whole projection and reuses it for the contiguous
+/// rows. A dtype without a prepared representation fails the projection instead
+/// of falling back to `PerRow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputForm {
+    PerRow,
+    PreparedOnce,
+}
+
 pub(super) struct Packed {
     view: TensorView,
     width: usize,
     stride: usize,
     rows: usize,
     planes: usize,
+    input: InputForm,
 }
 
 impl Packed {
@@ -53,7 +67,15 @@ impl Packed {
             stride,
             rows,
             planes,
+            input: InputForm::PerRow,
         })
+    }
+
+    /// Select how this projection forms its activation. The stored rows, their
+    /// checked width and extent, and the output length are unchanged.
+    pub(super) fn with_input(mut self, input: InputForm) -> Self {
+        self.input = input;
+        self
     }
 
     fn error(&self, detail: impl Into<String>) -> CpuError {
@@ -103,10 +125,26 @@ impl Packed {
         if input.len() != self.width {
             return Err(self.error("projection input width mismatch"));
         }
+        let dtype = self.view.info().dtype;
         let mut result = zeros(self.rows)?;
-        for (r, out) in result.iter_mut().enumerate() {
-            *out = kernels::dot_row(self.view.info().dtype, self.bytes_at(r, plane)?, input)
-                .map_err(|e| self.error(e.to_string()))?;
+        match self.input {
+            InputForm::PerRow => {
+                for (r, out) in result.iter_mut().enumerate() {
+                    *out = kernels::dot_row(dtype, self.bytes_at(r, plane)?, input)
+                        .map_err(|e| self.error(e.to_string()))?;
+                }
+            }
+            InputForm::PreparedOnce => {
+                // One prepared activation for the whole projection, reused by
+                // every contiguous row; row length is checked by the dot.
+                let prepared = kernels::prepare_projection_input(dtype, input)
+                    .map_err(|e| self.error(e.to_string()))?;
+                for (r, out) in result.iter_mut().enumerate() {
+                    *out = prepared
+                        .dot_row(self.bytes_at(r, plane)?)
+                        .map_err(|e| self.error(e.to_string()))?;
+                }
+            }
         }
         Ok(result)
     }

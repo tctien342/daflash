@@ -15,7 +15,7 @@ use core::fmt;
 use std::sync::Arc;
 
 use crate::{
-    manifest::TensorInfo,
+    manifest::{DType, TensorInfo},
     model::{Attention, QfnConfig},
     pack::QfnPack,
 };
@@ -29,7 +29,7 @@ pub(crate) use checkpoint::{
 use gdn::GdnState;
 use hc::{Mixer, scatter};
 use moe::Moe;
-use packed::{Packed, TensorSource};
+use packed::{InputForm, Packed, TensorSource};
 use ple::{Ple, PleState, PleUpdate};
 #[cfg(test)]
 pub(crate) use ple_source::PackedPleRows;
@@ -231,6 +231,14 @@ struct Frontier {
     pos: u64,
 }
 
+/// DEV-02 / MOD-02: the pinned G1 output head. `model::tensors` (`GLOBAL`) is the
+/// canonical descriptor; the experimental selector re-checks it on the immutable
+/// pack so another head, dtype or vocabulary cannot silently run the prepared arm.
+const OUTPUT_HEAD: &str = "output.weight";
+const G1_HEAD_WIDTH: u64 = 2_560;
+const G1_HEAD_VOCAB: u64 = 248_320;
+const G1_HEAD_DTYPE: DType = DType::Q6K;
+
 /// Ordered state for one text sequence and one validated pinned QFN pack.
 /// Create a fresh instance to start at position zero; there is no rewind or rebasing.
 pub struct QfnCpu<'a> {
@@ -248,12 +256,39 @@ impl<'a> QfnCpu<'a> {
         })
     }
 
+    /// Bind the same graph with the experimental G1 prepared output head.
+    ///
+    /// DEV-02 / MOD-02: the immutable descriptor must be the pinned `output.weight`
+    /// head — Q6_K, width 2560, vocabulary 248320 — and `Packed::load` re-checks
+    /// the stored row width and extent. The step then prepares the real post-HC
+    /// activation once per projection and reuses it for the contiguous vocabulary
+    /// rows. A mismatch is an error: there is no silent fallback to the raw
+    /// projection. Ordinary `eval` and `serve` bind [`QfnCpu::new`] instead.
+    pub fn new_with_g1_prepared_head(pack: &'a QfnPack) -> Result<Self, CpuError> {
+        let schema = pack.schema();
+        let head = pack.tensor(OUTPUT_HEAD).ok_or_else(|| CpuError::Tensor {
+            name: OUTPUT_HEAD.into(),
+            detail: "missing experimental head tensor".into(),
+        })?;
+        Self::bind_with_table(
+            &schema.config,
+            TableSource::Mapped(&schema.native_ple),
+            &|name| pack.tensor(name),
+            g1_head_form(head.info())?,
+        )
+    }
+
     fn bind(
         cfg: &'a QfnConfig,
         native_ple: &TensorInfo,
         source: TensorSource<'_>,
     ) -> Result<Self, CpuError> {
-        Self::bind_with_table(cfg, TableSource::Mapped(native_ple), source)
+        Self::bind_with_table(
+            cfg,
+            TableSource::Mapped(native_ple),
+            source,
+            InputForm::PerRow,
+        )
     }
 
     #[cfg(test)]
@@ -263,13 +298,19 @@ impl<'a> QfnCpu<'a> {
         rows: Arc<dyn PackedPleRows>,
         source: TensorSource<'_>,
     ) -> Result<Self, CpuError> {
-        Self::bind_with_table(cfg, TableSource::Demand(native_ple, rows), source)
+        Self::bind_with_table(
+            cfg,
+            TableSource::Demand(native_ple, rows),
+            source,
+            InputForm::PerRow,
+        )
     }
 
     fn bind_with_table(
         cfg: &'a QfnConfig,
         table: TableSource<'_>,
         source: TensorSource<'_>,
+        input: InputForm,
     ) -> Result<Self, CpuError> {
         let width = cfg.embedding_width as usize;
         let count = cfg.hc_count as usize;
@@ -304,7 +345,7 @@ impl<'a> QfnCpu<'a> {
                 layers,
                 ple,
                 head: Mixer::load(source, "output_hc_", width, count, rank, true)?,
-                output: Packed::load(source, "output.weight", &[width, vocabulary])?,
+                output: Packed::load(source, OUTPUT_HEAD, &[width, vocabulary])?.with_input(input),
             }),
             frontier: Frontier {
                 layers: states,
@@ -482,6 +523,26 @@ fn layer_error(index: usize, source: CpuError) -> CpuError {
     }
 }
 
+/// DEV-02 / MOD-02: accept only the exact pinned G1 output head descriptor and
+/// return the prepared-input policy it selects.
+fn g1_head_form(info: &TensorInfo) -> Result<InputForm, CpuError> {
+    let expected = [G1_HEAD_WIDTH, G1_HEAD_VOCAB];
+    if info.name != OUTPUT_HEAD || info.dtype != G1_HEAD_DTYPE || info.shape != expected {
+        return Err(CpuError::Tensor {
+            name: info.name.clone(),
+            detail: format!(
+                "experimental G1 head requires {head} {dtype:?} {expected:?}, got {actual:?} {shape:?}",
+                head = OUTPUT_HEAD,
+                dtype = G1_HEAD_DTYPE,
+                expected = expected,
+                actual = info.dtype,
+                shape = info.shape
+            ),
+        });
+    }
+    Ok(InputForm::PreparedOnce)
+}
+
 fn zeros(count: usize) -> Result<Vec<f32>, CpuError> {
     let mut x = Vec::new();
     x.try_reserve_exact(count)
@@ -525,6 +586,8 @@ mod charged_drain_tests;
 pub(crate) mod charged_session_tests;
 #[cfg(test)]
 mod f32_diff;
+#[cfg(test)]
+mod g1_prepared_head_tests;
 #[cfg(test)]
 mod owned_tests;
 #[cfg(test)]

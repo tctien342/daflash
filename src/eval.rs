@@ -10,10 +10,32 @@ use std::{
     path::Path,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rows {
     Final,
     All,
+}
+
+/// Output-head projection policy for one run.
+///
+/// `Raw` is the production default and the only policy `serve` can reach.
+/// `G1Prepared` is the experimental opt-in arm: it binds the checked prepared
+/// head and fails instead of falling back to the raw projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Head {
+    Raw,
+    G1Prepared,
+}
+
+/// Refuse to truncate an existing receipt. A short/incomplete dump is never
+/// accepted: consumers check the exit code, expected row count and digest.
+fn output_writer(output: Option<&Path>) -> Result<Box<dyn Write>, String> {
+    match output {
+        Some(path) => Ok(Box::new(BufWriter::new(
+            File::create_new(path).map_err(|e| e.to_string())?,
+        ))),
+        None => Ok(Box::new(std::io::sink())),
+    }
 }
 
 fn record_row(
@@ -38,16 +60,17 @@ pub fn evaluate(
     ids: &[u32],
     rows: Rows,
     output: Option<&Path>,
+    head: Head,
 ) -> Result<(), String> {
-    // Refuse to truncate an existing receipt. A short/incomplete dump is never
-    // accepted: consumers check the exit code, expected row count and digest.
-    let mut writer: Box<dyn Write> = match output {
-        Some(path) => Box::new(BufWriter::new(
-            File::create_new(path).map_err(|e| e.to_string())?,
-        )),
-        None => Box::new(std::io::sink()),
-    };
-    let mut cpu = QfnCpu::new(pack).map_err(|e| e.to_string())?;
+    // DEV-02: bind the actual CPU before the exclusive receipt exists. A failed
+    // bind must not leave an empty file at the one output path, so an unstarted
+    // candidate stays distinguishable from a started one.
+    let mut cpu = match head {
+        Head::Raw => QfnCpu::new(pack),
+        Head::G1Prepared => QfnCpu::new_with_g1_prepared_head(pack),
+    }
+    .map_err(|e| e.to_string())?;
+    let mut writer = output_writer(output)?;
     let mut digest = Sha256::new();
     for (i, &id) in ids.iter().enumerate() {
         let logits = cpu.step(id).map_err(|e| e.to_string())?;
@@ -70,6 +93,7 @@ pub fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn per_position_dump_does_not_change_final_only_layout() {
         for mode in [Rows::All, Rows::Final] {
@@ -87,5 +111,21 @@ mod tests {
             assert_eq!(file, expected);
             assert_eq!(hash.finalize(), Sha256::digest(expected));
         }
+    }
+
+    #[test]
+    fn existing_receipt_is_never_truncated() {
+        let path =
+            std::env::temp_dir().join(format!("daflash-eval-receipt-{}.f32le", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        output_writer(Some(&path))
+            .unwrap()
+            .write_all(&1.0f32.to_le_bytes())
+            .unwrap();
+        assert!(output_writer(Some(&path)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), 1.0f32.to_le_bytes());
+        std::fs::remove_file(&path).unwrap();
+        // No path is a discard sink, not a missing receipt.
+        output_writer(None).unwrap().write_all(&[0; 4]).unwrap();
     }
 }
