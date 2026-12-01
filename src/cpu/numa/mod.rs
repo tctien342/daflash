@@ -247,6 +247,41 @@ mod tests {
         assert_eq!(exec.run_indexed(jobs).unwrap(), [20, 10, 21]);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn error_drains_every_group_and_leaves_pools_reusable() {
+        use std::{sync::mpsc, time::Duration};
+
+        let cpus = allowed_cpus().unwrap();
+        let [a, b, ..] = cpus.as_slice() else {
+            return;
+        };
+        let exec = CpuExecution::with_pools(&[&[*a], &[*b]]).unwrap();
+        let (panicking, panic_started) = mpsc::channel();
+        let (done, other_finished) = mpsc::channel();
+        let jobs: Vec<(Worker, Box<dyn FnOnce() -> usize + Send>)> = vec![
+            (
+                exec.worker(0),
+                Box::new(move || {
+                    panicking.send(()).unwrap();
+                    panic!("first group failed");
+                }),
+            ),
+            (
+                exec.worker(1),
+                Box::new(move || {
+                    panic_started.recv_timeout(Duration::from_secs(5)).unwrap();
+                    done.send(()).unwrap();
+                    21
+                }),
+            ),
+        ];
+        assert!(exec.run_indexed(jobs).is_err());
+        assert_eq!(other_finished.try_recv(), Ok(()));
+        assert_eq!(exec.run_indexed(vec![(exec.worker(0), || 3)]).unwrap(), [3]);
+        assert_eq!(exec.run_indexed(vec![(exec.worker(1), || 4)]).unwrap(), [4]);
+    }
+
     #[test]
     fn splits_uneven_rows_once_in_order() {
         assert_eq!(splits(5..16, 3).collect::<Vec<_>>(), [5..9, 9..13, 13..16]);
