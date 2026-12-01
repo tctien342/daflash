@@ -3,6 +3,9 @@
 use super::catalog::{Catalog, Charge, Identity, Retirement, Segment, VerifiedCurrent};
 use std::sync::Arc;
 
+#[cfg(all(test, unix))]
+mod file;
+
 const HEADER: usize = 12;
 const MAX_FRAME: usize = 44;
 
