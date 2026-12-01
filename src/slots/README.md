@@ -19,8 +19,22 @@ is not successful completion.
 
 The pool owns at most one join handle per slot. Reuse waits for CPU drain and
 terminal acknowledgment or detachment; the next submission joins the retired
-worker before replacing it. Shutdown cancels all channels before joining their
-workers. The module depends only on the Rust standard library.
+worker before replacing it. Shutdown cancels every channel before joining any
+worker. It takes the current handles out of the pool and joins without a pool
+or channel lock. Cancellation does not interrupt a reserved synchronous
+operation or release its job-owned byte charge. The late result cannot publish,
+and the job returns its charge when it exits.
+
+Pool Drop and the private test-only owning shutdown entry share this operation.
+The test entry reports each handle present at shutdown as joined normally,
+joined with a panic, or skipped because it belongs to the calling thread. A
+worker that owns the last pool reference can cancel itself and join peers, but
+skipping its own handle does not mean that it exited. A worker already reaped
+by replacement is not reported. Panic payloads returned by join are kept until
+all non-self joins finish, then dropped without locks. A payload destructor may
+still unwind or abort; shutdown guarantees this order, not a normal return in
+that case. Drop ignores join outcomes, and there is no public shutdown API.
+The module depends only on the Rust standard library.
 
 The SLT-02 to SLT-04 ownership boundary is observed, not extended, by the
 test-only `channel::grant_witness` child registered from `channel.rs`. It observes

@@ -1,7 +1,11 @@
-use super::{InvalidActiveLimit, SlotCancelled, SlotEvent, SlotPool, SlotReceiver, SubmitError};
-use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Barrier;
+use super::{
+    InvalidActiveLimit, JoinOutcome, SlotCancelled, SlotEvent, SlotPool, SlotReceiver, SubmitError,
+};
+use crate::scheduler::CpuByteBudget;
+use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
@@ -474,6 +478,237 @@ fn shutdown_wakes_a_credit_waiter_and_joins_it() {
     });
     assert_eq!(
         receiver.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
+fn owning_shutdown_cancels_all_before_joining_a_charged_step() {
+    let pool = SlotPool::<u32, u32>::new(2, 1);
+    let budget = CpuByteBudget::new(16);
+    let permit = budget.try_reserve(16).unwrap();
+    let (reserved, saw_reservation) = mpsc::channel();
+    let (release_step, step_gate) = mpsc::channel();
+    let (late, saw_late) = mpsc::channel();
+    let (release_job, job_gate) = mpsc::channel();
+    let mut first = pool
+        .try_submit(move |writer| {
+            let step = writer.step(|| {
+                reserved.send(()).unwrap();
+                step_gate.recv_timeout(WAIT).unwrap();
+                7
+            });
+            let next_step = writer.step(|| 8);
+            let commit = writer.commit(7);
+            late.send((step, next_step, commit)).unwrap();
+            job_gate.recv_timeout(WAIT).unwrap();
+            drop(permit);
+            7
+        })
+        .unwrap();
+    let (release_peer, peer_gate) = mpsc::channel();
+    let mut peer = pool
+        .try_submit(move |_| {
+            peer_gate.recv_timeout(WAIT).unwrap();
+            9
+        })
+        .unwrap();
+    saw_reservation.recv_timeout(WAIT).unwrap();
+    assert_eq!((first.owner.slot, peer.owner.slot), (0, 1));
+    let shutdown = thread::spawn(move || pool.shutdown_for_test());
+
+    assert_eq!(
+        first.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    // Slot 0 cannot yet return. A cancel-then-join loop would leave slot 1 attached.
+    assert_eq!(peer.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
+    assert!(!first.channel.is_reusable());
+    assert_eq!(budget.used_bytes(), 16);
+    assert!(budget.try_reserve(1).is_err());
+    assert!(!shutdown.is_finished());
+
+    release_step.send(()).unwrap();
+    assert_eq!(
+        saw_late.recv_timeout(WAIT),
+        Ok((Err(SlotCancelled), Err(SlotCancelled), Err(SlotCancelled)))
+    );
+    assert_eq!(budget.used_bytes(), 16);
+    assert!(!shutdown.is_finished());
+    release_job.send(()).unwrap();
+    release_peer.send(()).unwrap();
+    assert_eq!(
+        shutdown.join().unwrap(),
+        [(0, JoinOutcome::Joined), (1, JoinOutcome::Joined)]
+    );
+    assert_eq!(budget.used_bytes(), 0);
+    assert!(first.channel.is_reusable());
+    assert_eq!(
+        first.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(peer.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
+}
+
+#[test]
+fn owning_shutdown_reports_panic_and_joins_peer() {
+    let pool = SlotPool::<(), ()>::new(2, 1);
+    let (release_panic, panic_gate) = mpsc::channel();
+    let mut panicking = pool
+        .try_submit(move |_| {
+            panic_gate.recv_timeout(WAIT).unwrap();
+            panic!("fixture shutdown panic");
+        })
+        .unwrap();
+    let (release_peer, peer_gate) = mpsc::channel();
+    let (peer_done, peer_finished) = mpsc::channel();
+    let mut peer = pool
+        .try_submit(move |_| {
+            peer_gate.recv_timeout(WAIT).unwrap();
+            peer_done.send(()).unwrap();
+        })
+        .unwrap();
+    let shutdown = thread::spawn(move || pool.shutdown_for_test());
+    assert_eq!(
+        panicking.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(peer.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
+    release_panic.send(()).unwrap();
+    assert!(panicking.channel.wait_drained(WAIT));
+    assert!(!shutdown.is_finished());
+    release_peer.send(()).unwrap();
+    assert_eq!(
+        shutdown.join().unwrap(),
+        [(0, JoinOutcome::Panicked), (1, JoinOutcome::Joined)]
+    );
+    assert_eq!(peer_finished.try_recv(), Ok(()));
+    assert!(peer.channel.is_reusable());
+}
+
+#[test]
+fn shutdown_joins_peer_before_disposing_panicked_worker_payload() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Disposal {
+        peer_joined: bool,
+    }
+
+    struct PanicsOnDrop(Arc<AtomicBool>);
+
+    impl Drop for PanicsOnDrop {
+        fn drop(&mut self) {
+            panic_any(Disposal {
+                peer_joined: self.0.load(Ordering::Relaxed),
+            });
+        }
+    }
+
+    let mut pool = SlotPool::<(), ()>::new(2, 1);
+    let peer_joined = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&peer_joined);
+    let (release_panic, panic_gate) = mpsc::channel();
+    let first = pool
+        .try_submit(move |_| {
+            panic_gate.recv().unwrap();
+            panic_any(PanicsOnDrop(marker));
+        })
+        .unwrap();
+    let mut peer = pool.try_submit(|_| ()).unwrap();
+    assert_eq!((first.owner.slot, peer.owner.slot), (0, 1));
+    // Exiting the job is not evidence that the helper joined its handle.
+    assert_eq!(receive(&mut peer), SlotEvent::End(()));
+    assert!(!peer_joined.load(Ordering::Relaxed));
+    release_panic.send(()).unwrap();
+
+    let unwind = catch_unwind(AssertUnwindSafe(|| {
+        pool.cancel_all_and_join(|slot, outcome| {
+            if slot == peer.owner.slot && outcome == JoinOutcome::Joined {
+                // The shared helper emits Joined only after join() returns Ok.
+                peer_joined.store(true, Ordering::Relaxed);
+            }
+        });
+    }))
+    .expect_err("panic payload destructor did not unwind shutdown");
+    let receipt = unwind.downcast::<Disposal>().expect("unexpected unwind");
+    assert_eq!(*receipt, Disposal { peer_joined: true });
+}
+
+#[test]
+fn owning_shutdown_reports_replacement_not_a_reaped_panic() {
+    let pool = SlotPool::<(), ()>::new(1, 1);
+    let mut old = pool
+        .try_submit(|_| panic!("fixture panic before replacement"))
+        .unwrap();
+    assert_eq!(old.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
+    let mut replacement = pool.try_submit(|_| ()).unwrap();
+    assert_eq!(old.owner.slot, replacement.owner.slot);
+    assert_ne!(old.owner, replacement.owner);
+    assert_eq!(receive(&mut replacement), SlotEvent::End(()));
+    assert_eq!(pool.shutdown_for_test(), [(0, JoinOutcome::Joined)]);
+}
+
+#[test]
+fn owning_shutdown_reports_panic_of_replacement_handle() {
+    let pool = SlotPool::<(), ()>::new(1, 1);
+    let mut old = pool.try_submit(|_| ()).unwrap();
+    assert_eq!(receive(&mut old), SlotEvent::End(()));
+    // The next launch reaps the old handle before installing the new one.
+    let mut replacement = pool
+        .try_submit(|_| panic!("fixture panic after replacement"))
+        .unwrap();
+    assert_eq!(old.owner.slot, replacement.owner.slot);
+    assert_ne!(old.owner, replacement.owner);
+    assert_eq!(
+        replacement.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(pool.shutdown_for_test(), [(0, JoinOutcome::Panicked)]);
+}
+
+#[test]
+fn owning_shutdown_from_last_arc_skips_self_and_joins_peer() {
+    let pool = Arc::new(SlotPool::<(), ()>::new(2, 1));
+    let owned_by_worker = Arc::clone(&pool);
+    let (start, start_gate) = mpsc::channel();
+    let (report, saw_report) = mpsc::channel();
+    let (release_self, self_gate) = mpsc::channel();
+    let (late, saw_late) = mpsc::channel();
+    let mut current = pool
+        .try_submit(move |writer| {
+            start_gate.recv_timeout(WAIT).unwrap();
+            let owner = Arc::try_unwrap(owned_by_worker)
+                .ok()
+                .expect("worker owns the last pool Arc");
+            report.send(owner.shutdown_for_test()).unwrap();
+            self_gate.recv_timeout(WAIT).unwrap();
+            late.send(writer.commit(())).unwrap();
+        })
+        .unwrap();
+    let (release_peer, peer_gate) = mpsc::channel();
+    let mut peer = pool
+        .try_submit(move |_| peer_gate.recv_timeout(WAIT).unwrap())
+        .unwrap();
+    drop(pool);
+    start.send(()).unwrap();
+
+    assert_eq!(
+        current.recv_timeout(WAIT),
+        Err(RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(peer.recv_timeout(WAIT), Err(RecvTimeoutError::Disconnected));
+    assert_eq!(saw_report.try_recv(), Err(mpsc::TryRecvError::Empty));
+    release_peer.send(()).unwrap();
+    assert_eq!(
+        saw_report.recv_timeout(WAIT).unwrap(),
+        [(0, JoinOutcome::SkippedSelf), (1, JoinOutcome::Joined)]
+    );
+    assert!(peer.channel.is_reusable());
+    assert!(!current.channel.is_reusable());
+    release_self.send(()).unwrap();
+    assert_eq!(saw_late.recv_timeout(WAIT), Ok(Err(SlotCancelled)));
+    assert!(current.channel.wait_drained(WAIT));
+    assert_eq!(
+        current.recv_timeout(WAIT),
         Err(RecvTimeoutError::Disconnected)
     );
 }
