@@ -40,3 +40,8 @@ was performed.
   read-only after exclusive handoff. The clean parent with the patch passed
   all 15 telemetry tests. The 92-byte logical extent and 80-byte complete
   frame prefix do not establish a seal, append authority or recovery.
+- `5fa173a`: private slot shutdown joins non-self workers before disposing of
+  worker panic payloads. The exact patch on the clean public parent passed
+  266 library and 33 additional Rust tests, retaining seven existing library
+  ignores; the non-test library and binaries checked separately. No CLI or
+  HTTP shutdown contract changed.
