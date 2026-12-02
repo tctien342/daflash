@@ -24,3 +24,5 @@ Each family declares PLE, recurrent state, shared experts, MTP, vision, LoRA tar
 5. Record fixture results separately from real-model and backend receipts in the [acceptance matrix](acceptance.md). Qualify and expose only the specific model revision, feature set and backend route that passed. The family extension gate remains open until the second-family fixture passes; passing it alone cannot qualify a production model.
 
 The [model contract](../modules/models/README.md) owns MOD-04. Use the [benchmark protocol](benchmark.md) for additional measurements attributable to a new implementation.
+
+**Adapters over a family.** A recurrent-depth adapter such as [Looped-Qwen3.8-Flash-Next](looped.md) is not a new family: it reuses the base family's schema and adds a validated overlay, extra passes over a layer range and its own aliases (PRO-07).

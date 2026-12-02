@@ -37,19 +37,21 @@ Most engines ask you to pick a backend, a layer split and a context size before 
 
 ## Progress
 
-*Updated December 1, 2026.*
+*Updated December 2, 2026.*
 
 | Milestone | Status | Where it stands |
 |---|:---:|---|
-| **0 · Contracts and simulator** | ✅ Done | 13 modules and 70 contracts are specified. The simulator, 173 tool tests and more than 550 engine tests pass. |
-| **1 · CPU inference** | ✅ Correct · 🔄 Fast | **G1 parity is closed:** on a held-out 128-token prompt, DaFlash matches pinned llama.cpp more closely than llama.cpp matches itself across builds (mean KL 0.0128, greedy 114/117), and 34 per-operator checks pass within 7.7e-7. Chat, Messages and Responses answer real requests on the original pack. Speed work is under way: per-node CPU pools give 5.7x over the serial engine, and SIMD kernels for every quantized dtype are being written. |
-| **2 · Pool and cache** | 🟡 Partial | Weights map straight from the original shards (0.27 GiB anonymous memory instead of 87.5 GiB). The listener opens in milliseconds, text is ready in about 26 s, and early requests queue until then. Slots, cancellation, drain, split prefill and checkpoint restore pass on reduced graphs. |
-| **3 · CUDA** | 🔄 Active | Every routed-expert dtype runs on the RTX 5060 Ti, matching the CPU bit for bit. A per-card expert cache spans both GPUs. Hybrid decode with all MoE layers on GPU passes the G1 gate at about 2x the serial CPU. GPU QSA attention is qualified on one layer, and GDN on GPU is in progress. |
-| **4 · Basalt-X features** | 🟡 Partial | Tool core runs on fixtures: exact calculator, IANA datetime, bounded regex, ordered batches and a durable journal. The CPU image encoder for the official projector matches llama.cpp and beats it at equal thread counts. Model-free suffix drafting is specified. MTP and LoRA are open. |
-| **5 · Mixed backends** | 🟡 Early | Device discovery and deduplication pass on mocks. A NUMA bandwidth probe and per-node pools run on the reference host. Vulkan is planned. |
+| **0 · Contracts and simulator** | ✅ Done | 13 modules and 72 contracts are specified. The simulator, 173 tool tests and more than 750 engine tests pass. |
+| **1 · CPU inference** | ✅ Correct · 🔄 Fast | **G1 parity is closed:** on a held-out 128-token prompt DaFlash matches pinned llama.cpp more closely than llama.cpp matches itself across builds (mean KL 0.0128, greedy 114/117), and every operator family passes within 7.7e-7. CPU decode is about **20x faster than the first serial engine** with identical logits: per-node worker pools, AVX2 kernels for all ten quantized dtypes (2.34x) and parallel GDN (another 1.6x). Chat, Messages and Responses answer real requests, and pools are on by default in `serve`. |
+| **2 · Pool and cache** | 🟡 Partial | Weights map straight from the shards (0.27 GiB anonymous memory instead of 87.5 GiB). The listener opens in milliseconds, and text is ready about 2 s after start with a warm page cache. Up to four requests share the CPU pool (0.44 tok/s for one request, 0.98 tok/s aggregate for four). A stall-free step scheduler is written and under review; batched multi-row execution is in progress. |
+| **3 · CUDA** | 🔄 Active | All routed-expert dtypes, GDN in all 36 layers and QSA attention context in all 12 layers run on the RTX 5060 Ti, each matching the CPU reference. A per-card expert cache spans both GPUs, and the hybrid path passes the G1 gate (greedy 116/117). Running the remaining CPU parts on the worker pools and moving QSA projections to the GPU is next, so the hybrid beats the CPU-only route. |
+| **4 · Basalt-X features** | 🟡 Partial | Client tool calling works on Chat Completions with the real model. The tool core (exact calculator, IANA datetime, bounded regex, durable journal) runs on fixtures, and engine-run mini-tools during thinking are in progress. The CPU image encoder for the official projector beats llama.cpp at equal thread counts, and image input to the text graph is in progress. Looped recurrent-depth adapters (`<model>:looped`), model-free suffix drafting and tiered QSA K/V are specified. MTP and LoRA are open. |
+| **5 · Mixed backends** | 🟡 Early | Device discovery and deduplication pass on mocks. A NUMA bandwidth probe, per-node pools and node-bound arenas run on the reference host. Vulkan is planned. |
+
+**Operator surface.** `GET /healthz`, live statistics at `GET /v1/engine/stats`, and an opt-in loopback Panel that shows them and applies the default `max_tokens` atomically. The [served wire matrix](modules/protocols/api-matrix.md) lists exactly which fields each endpoint and provider version accepts.
 
 <details>
-<summary><b>Contract coverage by layer</b>: 42 of 70 contracts have fixture or reduced evidence, 0 are release-qualified</summary>
+<summary><b>Contract coverage by layer</b>: 44 of 72 contracts have fixture or reduced evidence, 0 are release-qualified</summary>
 
 <br/>
 
@@ -57,19 +59,19 @@ Most engines ask you to pick a backend, a layer split and a context size before 
 
 | Layer | Module | Coverage | |
 |---|---|---|---:|
-| L0 | Protocols · API | `▰▰▰▰▰▱▱` | 5/7 |
+| L0 | Protocols · API | `▰▰▰▰▰▰▱` | 6/7 |
 | L0 | Tools and media · AUX | `▰▰▰▰▰` | 5/5 |
 | L1 | Models · MOD | `▰▰▰▱` | 3/4 |
-| L1 | Profiles · PRO | `▰▰▱▱▱▱` | 2/6 |
+| L1 | Profiles · PRO | `▰▰▱▱▱▱▱` | 2/7 |
 | L1 | Loader · LOD | `▰▰▰▰▱` | 4/5 |
 | L2 | Scheduler · SCH | `▰▰▰▣▣▱` | 3/6 |
 | L3 | Slots · SLT | `▰▰▰▰` | 4/4 |
 | L3 | Decode · DEC | `▰▰▰▰▱▱` | 4/6 |
-| L4 | Cache · CAC | `▰▰▰▰▰◇` | 5/6 |
+| L4 | Cache · CAC | `▰▰▰▰▰◇◇` | 5/7 |
 | L4 | Transport · XFR | `▣▱▱▱▱` | 0/5 |
 | L5 | Kernels · KER | `▰▰▰▰▱▱` | 4/6 |
 | L5 | Backends · DEV | `▰▰▰▱▱` | 3/5 |
-| L6 | Recovery and telemetry · OPS | `▱▱▱▱▱` | 0/5 |
+| L6 | Recovery and telemetry · OPS | `▰▱▱▱▱` | 1/5 |
 
 </details>
 
@@ -110,6 +112,7 @@ curl -N http://127.0.0.1:8891/v1/chat/completions -H 'Content-Type: application/
 ```
 
 - **Endpoints.** The same loopback listener serves OpenAI `POST /v1/chat/completions` and `POST /v1/responses`, Anthropic `POST /v1/messages`, the matching token-count routes, and `GET /healthz` with live, count and text readiness. Requests sent before text is ready wait in a bounded startup queue (`--startup-admission-seconds`, default 120).
+- **CPU threads.** `serve` and `eval` use every allowed CPU through per-node pools by default; `--cpu-threads N [--numa-policy local|spread]` sets the pool and `--cpu-threads 1` keeps the serial engine.
 - **Slots.** Omit `--slots` to get a shared pool of four workers, or set a cap from one to four. The cap limits concurrency; it does not reserve memory for every request.
 - **State budget.** `--state-budget-mib` sets one logical CPU sequence-state budget shared by active requests (default 1024 MiB). It covers staged recurrent updates but not weights, logits or scratch, so it is not an RSS ceiling.
 - **Accepted input.** The route accepts a user message and an optional leading system message. `context_limit` covers the rendered prompt plus `max_tokens`, and exceeding a limit is rejected before admission, never silently truncated.
