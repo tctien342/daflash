@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="daflash-panel-api" content="1.0">
+<meta name="daflash-panel-api" content="1.2">
 <title>DaFlash Panel</title>
 <style>
 :root {
@@ -63,6 +63,14 @@ h2 {
   font-size: 1rem;
   font-weight: 600;
 }
+h3 {
+  margin: 1.25rem 0 0.4rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
 .hint {
   margin: 0 0 0.75rem;
   color: var(--muted);
@@ -107,23 +115,53 @@ button {
 button:hover {
   filter: brightness(1.08);
 }
+button.quiet {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--ink);
+}
 .connection {
   margin: 0.75rem 0 0;
   color: var(--muted);
   font-size: 0.9rem;
 }
-pre {
-  min-height: 8rem;
-  margin: 1.5rem 0 0;
-  padding: 1rem;
-  overflow: auto;
+.config {
+  margin: 0.35rem 0 0;
+  color: var(--muted);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.config:empty {
+  display: none;
+}
+.status {
+  margin: 1rem 0 0;
+  padding: 0.75rem 1rem;
   border: 1px solid var(--line);
   border-radius: 0.4rem;
   background: var(--field);
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+.status:empty {
+  display: none;
+}
+dl {
+  display: grid;
+  grid-template-columns: minmax(9rem, 40%) 1fr;
+  gap: 0.3rem 1rem;
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+dt {
+  color: var(--muted);
+}
+dd {
+  margin: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.85rem;
-  line-height: 1.5;
-  white-space: pre-wrap;
   word-break: break-word;
 }
 </style>
@@ -136,7 +174,7 @@ pre {
   </header>
   <section aria-labelledby="access-title">
     <h2 id="access-title">Operator access</h2>
-    <p class="hint" id="token-help">Paste the operator token. It stays in this page's memory for the request and is never stored.</p>
+    <p class="hint" id="token-help">Paste the operator token. It stays in this page's memory until you disconnect, the page is left or the listener rejects it, and it is never stored.</p>
     <form id="connect" autocomplete="off">
       <label for="token">Operator token</label>
       <div class="row">
@@ -144,43 +182,619 @@ pre {
         <button type="submit">Connect</button>
       </div>
     </form>
+    <div class="row">
+      <button class="quiet" id="disconnect" type="button">Disconnect</button>
+    </div>
     <p class="connection" id="connection" role="status">Not connected</p>
+    <p class="config" id="config"></p>
   </section>
-  <pre id="status" aria-live="polite"></pre>
+  <section aria-labelledby="defaults-title">
+    <h2 id="defaults-title">Default output limit</h2>
+    <p class="hint">Applies to new Chat and Responses requests that omit an output limit.</p>
+    <form id="apply-default">
+      <label for="default-max-tokens">Maximum output tokens</label>
+      <div class="row">
+        <input id="default-max-tokens" type="number" min="1" max="4096" step="1" required disabled>
+        <button id="save-default" type="submit" disabled>Apply</button>
+      </div>
+    </form>
+    <p id="apply-result" class="connection" role="status"></p>
+  </section>
+  <section aria-labelledby="stats-title">
+    <h2 id="stats-title">Engine statistics</h2>
+    <p class="hint">Read-only OPS-02 v1 snapshot, polled about once per second while this tab is visible and connected. “unknown” is a value the producer did not measure; it is not zero.</p>
+    <p class="status" id="stats-state" role="status"></p>
+    <div id="metrics"></div>
+  </section>
 </main>
 <script>
 "use strict";
-const form = document.getElementById("connect");
-const token = document.getElementById("token");
-const connection = document.getElementById("connection");
-const status = document.getElementById("status");
-form.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const value = token.value.trim();
-  token.value = "";
-  if (value === "") {
-    connection.textContent = "Not connected";
-    status.textContent = "";
-    return;
+/*
+ * The Panel read model: one mapping from a management-API response to the rows
+ * the page shows, and one connection lifetime that asks for them. It owns no
+ * DOM, no storage and no clock of its own, so the offline fixture drives it
+ * under node with scripted requests and timers.
+ */
+var daflashPanelModel = (function () {
+  var API = "1.2";
+  var POLL_MS = 1000;
+  var STALL_MS = 3000;
+  var MIB = 1048576;
+  var LABELS = {
+    ok: "Connected",
+    stale: "Stale",
+    unavailable: "Unavailable",
+    mismatch: "Incompatible",
+    network: "Unreachable",
+    unauthorized: "Rejected"
+  };
+  var CAUSES = {
+    stale: "the producer reported stale counters or a lost telemetry event; waiting for a fresh snapshot",
+    unavailable: "no statistics producer answered with a measurement",
+    mismatch: "the statistics response is not an OPS-02 v1 snapshot",
+    network: "the Panel listener did not answer",
+    unauthorized: "the listener rejected the operator token"
+  };
+
+  function isObject(value) {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
   }
-  connection.textContent = "Connecting";
-  status.textContent = "";
-  try {
-    const response = await fetch("/panel/api/status", {
-      method: "GET",
-      headers: { "Authorization": "Bearer " + value },
+
+  function field(object, name) {
+    return isObject(object) && isObject(object[name]) ? object[name] : {};
+  }
+
+  function number(value, digits) {
+    return typeof value === "number" && isFinite(value) ? value.toFixed(digits) : "unknown";
+  }
+
+  function integer(value) {
+    return typeof value === "number" && isFinite(value) ? String(value) : "unknown";
+  }
+
+  function truth(value) {
+    if (value === true) return "yes";
+    if (value === false) return "no";
+    return "unknown";
+  }
+
+  function millis(value) {
+    return typeof value === "number" && isFinite(value) ? value + " ms" : "unknown";
+  }
+
+  function bytes(value) {
+    if (typeof value !== "number" || !isFinite(value)) return "unknown";
+    return (value / MIB).toFixed(1) + " MiB";
+  }
+
+  function quantiles(value) {
+    if (!isObject(value)) return "unknown";
+    if (value.samples === 0) return "no samples";
+    return "p50 " + number(value.p50, 1) + " ms · p95 " + number(value.p95, 1) + " ms · " +
+      integer(value.samples) + " samples";
+  }
+
+  function warmup(value) {
+    if (!isObject(value) || typeof value.state !== "string") return "unknown";
+    if (typeof value.advised_bytes !== "number") return value.state;
+    return value.state + " · advised " + bytes(value.advised_bytes);
+  }
+
+  function pools(execution) {
+    if (!isObject(execution) || !Array.isArray(execution.pools)) return "unknown";
+    if (execution.pools.length === 0) return "none";
+    return execution.pools.map(function (pool) {
+      if (!isObject(pool)) return "unknown";
+      var cpus = Array.isArray(pool.cpus) ? pool.cpus.map(String).join(", ") : "unknown";
+      return "node " + integer(pool.node) + ": cpu " + cpus;
+    }).join(" · ");
+  }
+
+  function coverage(window) {
+    var partial = window.truncated === true ? " · partial" : "";
+    return millis(window.elapsed_ms) + " of " + millis(window.window_ms) + partial;
+  }
+
+  /* The rows one v1 image renders. A numeric zero and a measured value stay a
+     number; a null or missing field reads "unknown" and never becomes zero. */
+  function groups(payload, image) {
+    var startup = field(image, "startup");
+    var scheduler = field(image, "scheduler");
+    var requests = field(image, "requests");
+    var totals = field(image, "totals");
+    var cpu = field(field(image, "devices"), "cpu");
+    var execution = isObject(cpu.execution) ? cpu.execution : null;
+    var windows = Array.isArray(image.windows) ? image.windows : [];
+    var groups = [
+      {
+        title: "Snapshot",
+        rows: [
+          ["Sequence", integer(image.sequence)],
+          ["Producer generation", integer(image.generation)],
+          ["Sample age", millis(image.age_ms)],
+          ["Uptime", millis(image.uptime_ms)],
+          ["Dropped events", integer(payload.dropped_events)]
+        ]
+      },
+      {
+        title: "Readiness",
+        rows: [
+          ["Listener", truth(startup.live)],
+          ["Count ready", truth(startup.count_ready)],
+          ["Text ready", truth(startup.text_ready)],
+          ["Startup queue", integer(startup.queue_depth)],
+          ["Warmup", warmup(startup.warmup)]
+        ]
+      },
+      {
+        title: "Scheduler",
+        rows: [
+          ["Active slots", integer(scheduler.active_slots)],
+          ["Queued slots", integer(scheduler.queued_slots)],
+          ["Requests begun", integer(requests.begun)],
+          ["Requests ended", integer(requests.ended)]
+        ]
+      },
+      {
+        title: "CPU",
+        rows: [
+          ["Policy", isObject(execution) && typeof execution.policy === "string" ? execution.policy : "unknown"],
+          ["Threads", execution === null ? "unknown" : integer(execution.threads)],
+          ["Pinned pools", pools(execution)],
+          ["Configured budget", bytes(cpu.state_budget_bytes)],
+          ["Resident memory", cpu.memory_used_bytes === null ? "unknown (not measured)" : bytes(cpu.memory_used_bytes)]
+        ]
+      }
+    ];
+    windows.forEach(function (window) {
+      if (!isObject(window)) return;
+      var name = typeof window.name === "string" ? window.name : "window";
+      groups.push({
+        title: "Throughput · " + name,
+        rows: [
+          ["Output tok/s", number(window.output_tokens_per_s, 2)],
+          ["TTFT", quantiles(window.ttft_ms)],
+          ["ITL", quantiles(window.itl_ms)],
+          ["Coverage", coverage(window)]
+        ]
+      });
+    });
+    groups.push({
+      title: "Totals",
+      rows: [
+        ["Output tokens", integer(totals.output_tokens)],
+        ["Samples dropped", integer(totals.samples_dropped)]
+      ]
+    });
+    return groups;
+  }
+
+  function failed(state, cause) {
+    return { state: state, cause: cause || CAUSES[state], groups: [] };
+  }
+
+  /* One envelope to one view. Any state other than `ok` carries no rows, so a
+     stale, unavailable, mismatched or failed response can never keep showing
+     the previous measurement. */
+  function view(payload) {
+    if (!isObject(payload)) return failed("mismatch");
+    if (payload.version !== 1) return failed("mismatch");
+    if (payload.status === "ok") {
+      if (!isObject(payload.snapshot)) return failed("mismatch");
+      return { state: "ok", cause: "", groups: groups(payload, payload.snapshot) };
+    }
+    if (payload.status === "stale" || payload.status === "unavailable") {
+      return failed(payload.status);
+    }
+    return failed("mismatch");
+  }
+
+  /* The one static error code the listener answers when it cannot interpret the
+     producer's envelope. A malformed body is not that code. */
+  function errorCode(body) {
+    var payload;
+    try {
+      payload = JSON.parse(body);
+    } catch (error) {
+      return "";
+    }
+    if (!isObject(payload) || !isObject(payload.error)) return "";
+    return typeof payload.error.code === "string" ? payload.error.code : "";
+  }
+
+  /* One poll response to one view. The transport failure is the caller's
+     rejection, not a status here. */
+  function interpret(response) {
+    if (!isObject(response)) return failed("network");
+    if (response.status === 401 || response.status === 403) return failed("unauthorized");
+    if (response.status !== 200) {
+      // Only the listener's one static rejection code means this page and the
+      // envelope disagree; every other failure stays "no measurement".
+      return errorCode(response.body) === "unsupported_stats_version"
+        ? failed("mismatch", "the listener rejected the statistics envelope as an unsupported version")
+        : failed("unavailable");
+    }
+    var payload;
+    try {
+      payload = JSON.parse(response.body);
+    } catch (error) {
+      return failed("mismatch");
+    }
+    return view(payload);
+  }
+
+  /* The redacted startup status as one compact line, so the operator can still
+     inspect the effective configuration and the packaged UI hash. */
+  function describe(payload) {
+    if (!isObject(payload)) return "";
+    var effective = isObject(payload.effective) ? payload.effective : {};
+    var parts = [];
+    if (typeof payload.api === "string") parts.push("API " + payload.api);
+    if (typeof payload.source === "string") parts.push(payload.source);
+    if (typeof payload.base_revision === "string") parts.push("revision " + payload.base_revision);
+    else if (typeof payload.revision === "number") parts.push("revision " + integer(payload.revision));
+    if (typeof effective["profiles.context_limit"] === "number") {
+      parts.push("context " + integer(effective["profiles.context_limit"]));
+    }
+    if (typeof effective["slots.limit"] === "number") {
+      parts.push("slots " + integer(effective["slots.limit"]));
+    }
+    if (typeof effective["scheduler.state_budget_mib"] === "number") {
+      parts.push("state budget " + integer(effective["scheduler.state_budget_mib"]) + " MiB");
+    }
+    if (typeof payload.ui_sha256 === "string") parts.push("ui sha256 " + payload.ui_sha256);
+    return parts.join(" · ");
+  }
+
+  /*
+   * One connection lifetime: the status handshake, then the statistics poll.
+   * At most one request is in flight, `run` tags every reply so one that settles
+   * after a stop, a reconnect or a hidden tab is ignored, and a request that
+   * never answers is bounded by STALL_MS so the last good measurement cannot
+   * stay on screen as if it were live.
+   */
+  function connect(options) {
+    var request = options.request;
+    var onView = options.onView;
+    var onDetails = options.onDetails;
+    var schedule = options.schedule;
+    var cancel = options.cancel;
+    var running = true;
+    var visible = options.visible !== false;
+    var phase = "status";
+    var run = 0;
+    var timer = null;
+    var inflight = null;
+    var stall = null;
+
+    function stop() {
+      running = false;
+      run += 1;
+      if (timer !== null) {
+        cancel(timer);
+        timer = null;
+      }
+      release();
+      if (inflight !== null) {
+        inflight.abort();
+        inflight = null;
+      }
+    }
+
+    function release() {
+      if (stall !== null) {
+        cancel(stall);
+        stall = null;
+      }
+    }
+
+    function settled(mine) {
+      return running && mine === run;
+    }
+
+    /* A lifetime that cannot continue ends here, so a caller can clear the
+       credential it was given. */
+    function endWith(view) {
+      stop();
+      onView(view);
+    }
+
+    function handshake(response) {
+      if (response.status === 401 || response.status === 403) return endWith(failed("unauthorized"));
+      if (response.status !== 200) return endWith(failed("unavailable"));
+      var payload;
+      try {
+        payload = JSON.parse(response.body);
+      } catch (error) {
+        payload = null;
+      }
+      onDetails(payload === null ? "" : describe(payload), payload);
+      phase = "stats";
+      if (visible) poll();
+    }
+
+    function poll() {
+      timer = null;
+      if (!running || !visible) return;
+      var mine = ++run;
+      var controller = new AbortController();
+      inflight = controller;
+      stall = schedule(function () {
+        if (!settled(mine)) return;
+        run += 1;
+        inflight = null;
+        controller.abort();
+        // A handshake that never answered leaves the credential unconfirmed, so
+        // the lifetime ends like any other failed handshake instead of retrying
+        // it unseen. A statistics request may simply retry.
+        if (phase === "status") return endWith(failed("network"));
+        onView(failed("network", "the Panel listener stopped answering"));
+        timer = schedule(poll, POLL_MS);
+      }, STALL_MS);
+      request(phase === "status" ? "/panel/api/status" : "/panel/api/stats", controller.signal)
+        .then(function (response) {
+          if (!settled(mine)) return;
+          inflight = null;
+          release();
+          if (phase === "status") return handshake(response);
+          var result = interpret(response);
+          if (result.state === "unauthorized") return endWith(result);
+          onView(result);
+          timer = schedule(poll, POLL_MS);
+        }, function () {
+          if (!settled(mine)) return;
+          inflight = null;
+          release();
+          if (phase === "status") return endWith(failed("network"));
+          onView(failed("network"));
+          timer = schedule(poll, POLL_MS);
+        });
+    }
+
+    function visibility(isVisible) {
+      visible = isVisible;
+      if (visible) {
+        if (running && timer === null && inflight === null) poll();
+        return;
+      }
+      run += 1;
+      if (timer !== null) {
+        cancel(timer);
+        timer = null;
+      }
+      if (inflight !== null) {
+        inflight.abort();
+        inflight = null;
+      }
+      release();
+    }
+
+    poll();
+    return {
+      stop: stop,
+      visible: visibility,
+      stopped: function () {
+        return !running;
+      }
+    };
+  }
+
+  return {
+    API: API,
+    POLL_MS: POLL_MS,
+    STALL_MS: STALL_MS,
+    LABELS: LABELS,
+    describe: describe,
+    view: view,
+    interpret: interpret,
+    connect: connect
+  };
+})();
+</script>
+<script>
+"use strict";
+(function () {
+  var model = daflashPanelModel;
+  var form = document.getElementById("connect");
+  var token = document.getElementById("token");
+  var disconnect = document.getElementById("disconnect");
+  var connection = document.getElementById("connection");
+  var config = document.getElementById("config");
+  var state = document.getElementById("stats-state");
+  var metrics = document.getElementById("metrics");
+  var applyForm = document.getElementById("apply-default");
+  var cap = document.getElementById("default-max-tokens");
+  var save = document.getElementById("save-default");
+  var applyResult = document.getElementById("apply-result");
+  var baseRevision = null;
+  var statusPayload = null;
+  var applying = null;
+  /* The operator credential lives here and nowhere else: it is cleared on
+     disconnect, on page exit and whenever a connection lifetime ends. */
+  var credential = null;
+  var current = null;
+
+  function clearMetrics() {
+    while (metrics.firstChild) metrics.removeChild(metrics.firstChild);
+  }
+
+  function render(view) {
+    view.groups.forEach(function (group) {
+      var section = document.createElement("section");
+      var title = document.createElement("h3");
+      title.textContent = group.title;
+      section.appendChild(title);
+      var list = document.createElement("dl");
+      group.rows.forEach(function (row) {
+        var term = document.createElement("dt");
+        term.textContent = row[0];
+        var value = document.createElement("dd");
+        value.textContent = row[1];
+        list.appendChild(term);
+        list.appendChild(value);
+      });
+      section.appendChild(list);
+      metrics.appendChild(section);
+    });
+  }
+
+  /* One place decides what the page shows for a poll result: a measurement
+     replaces the rows, and every other state clears them and names its cause.
+     A lifetime that ended also takes the credential and details with it. */
+  function show(view) {
+    clearMetrics();
+    if (view.groups.length > 0) {
+      connection.textContent = model.LABELS.ok;
+      state.textContent = "";
+      render(view);
+      return;
+    }
+    if (current !== null && current.stopped()) forget(model.LABELS[view.state] || "Not connected");
+    else connection.textContent = model.LABELS[view.state] || view.state;
+    state.textContent = view.cause;
+  }
+
+  function exchange(path, signal, body) {
+    var headers = { "Authorization": "Bearer " + credential };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    return fetch(path, {
+      method: body === undefined ? "GET" : "POST",
+      headers: headers,
+      body: body,
       cache: "no-store",
       credentials: "omit",
-      redirect: "error"
+      redirect: "error",
+      signal: signal
+    }).then(function (response) {
+      return response.text().then(function (body) {
+        return { status: response.status, body: body };
+      });
     });
-    const text = await response.text();
-    connection.textContent = response.ok ? "Connected" : "Rejected (" + response.status + ")";
-    status.textContent = text;
-  } catch (error) {
-    connection.textContent = "Unreachable";
-    status.textContent = String(error);
   }
-});
+
+  function enableApply(enabled) {
+    cap.disabled = save.disabled = !enabled;
+  }
+
+  function loadDetails(text, payload) {
+    config.textContent = text;
+    if (!payload || payload.apply_enabled !== true || payload.api !== model.API ||
+        typeof payload.base_revision !== "string" || typeof payload.edit_epoch !== "string" ||
+        !payload.effective) return;
+    statusPayload = payload;
+    baseRevision = payload.base_revision;
+    cap.value = payload.effective["wire.default_max_tokens"];
+    enableApply(true);
+  }
+
+  function forget(text) {
+    credential = null;
+    baseRevision = null;
+    statusPayload = null;
+    if (applying !== null) applying.abort();
+    applying = null;
+    cap.value = "";
+    applyResult.textContent = "";
+    enableApply(false);
+    if (current !== null) {
+      current.stop();
+      current = null;
+    }
+    clearMetrics();
+    config.textContent = "";
+    state.textContent = "";
+    connection.textContent = text;
+  }
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    var value = token.value.trim();
+    token.value = "";
+    forget("Not connected");
+    if (value === "") return;
+    credential = value;
+    connection.textContent = "Connecting";
+    current = model.connect({
+      request: exchange,
+      visible: document.visibilityState === "visible",
+      onView: show,
+      onDetails: loadDetails,
+      schedule: function (callback, delay) {
+        return window.setTimeout(callback, delay);
+      },
+      cancel: function (handle) {
+        window.clearTimeout(handle);
+      }
+    });
+  });
+
+  applyForm.addEventListener("submit", async function (event) {
+    event.preventDefault();
+    var value = cap.valueAsNumber;
+    if (baseRevision === null || credential === null || applying !== null ||
+        !Number.isInteger(value) || value < 1 || value > 4096) return;
+    var request = new AbortController();
+    applying = request;
+    enableApply(false);
+    applyResult.textContent = "Saving…";
+    var timeout = window.setTimeout(function () { request.abort(); }, model.STALL_MS);
+    try {
+      var response = await exchange("/panel/api/apply", request.signal, JSON.stringify({
+        api: model.API, edit_epoch: statusPayload.edit_epoch,
+        base_revision: baseRevision, default_max_tokens: value
+      }));
+      if (applying !== request) return;
+      if (response.status === 401 || response.status === 403) {
+        forget("Rejected");
+        applyResult.textContent = "Reconnect with the operator token.";
+      } else if (response.status === 409) {
+        baseRevision = null;
+        var conflict = JSON.parse(response.body);
+        applyResult.textContent = conflict.error && conflict.error.code === "panel_api_mismatch"
+          ? "This Panel version cannot apply changes. Reload the page."
+          : "Conflict. Reconnect and review the configuration. An external edit requires an engine restart.";
+      } else if (response.status === 200) {
+        var result = JSON.parse(response.body);
+        if (typeof result.base_revision !== "string" || result.default_max_tokens !== value ||
+            !["applied", "unchanged"].includes(result.outcome)) throw new Error("invalid apply response");
+        baseRevision = result.base_revision;
+        statusPayload.base_revision = baseRevision;
+        statusPayload.effective["wire.default_max_tokens"] = result.default_max_tokens;
+        config.textContent = model.describe(statusPayload);
+        applyResult.textContent = result.durable === false
+          ? "Applied at revision " + baseRevision + "; disk durability could not be confirmed."
+          : (result.outcome === "applied" ? "Applied" : "Unchanged") + " at revision " + baseRevision + ".";
+      } else {
+        applyResult.textContent = "Not applied (HTTP " + response.status + ").";
+      }
+    } catch (_) {
+      if (applying !== request) return;
+      baseRevision = null;
+      applyResult.textContent = "Save outcome unknown. Reconnect to verify; do not retry blindly.";
+    } finally {
+      window.clearTimeout(timeout);
+      if (applying === request) {
+        applying = null;
+        enableApply(baseRevision !== null);
+      }
+    }
+  });
+
+  disconnect.addEventListener("click", function () {
+    forget("Not connected");
+  });
+
+  window.addEventListener("pagehide", function () {
+    forget("Not connected");
+  });
+
+  document.addEventListener("visibilitychange", function () {
+    // No measurement survives a hidden tab: the next one is rendered only from
+    // a reply that arrived after the tab is visible again.
+    clearMetrics();
+    if (current !== null) current.visible(document.visibilityState === "visible");
+  });
+})();
 </script>
 </body>
 </html>

@@ -254,13 +254,6 @@ struct Projection {
     next_index: usize,
 }
 
-fn kind_of(delta: &Delta) -> Kind {
-    match delta {
-        Delta::Reasoning(_) => Kind::Thinking,
-        Delta::Content(_) => Kind::Text,
-    }
-}
-
 impl Projection {
     /// Publish a provider failure on whichever transport this request uses.
     fn report(&self, conn: &mut Connection<'_>, error: &HttpError) -> io::Result<()> {
@@ -324,9 +317,15 @@ impl Delivery for Projection {
     }
 
     fn delta(&mut self, conn: &mut Connection<'_>, delta: Delta) -> io::Result<()> {
-        let kind = kind_of(&delta);
-        let text = match delta {
-            Delta::Reasoning(text) | Delta::Content(text) => text,
+        let (kind, text) = match delta {
+            Delta::Reasoning(text) => (Kind::Thinking, text),
+            Delta::Content(text) => (Kind::Text, text),
+            // This route advertises no tools, so it never publishes a call.
+            Delta::ToolCall(_) => {
+                return Err(io::Error::other(
+                    "tool call on a route that advertises no tools",
+                ));
+            }
         };
         // An empty delta publishes nothing and must not open a block: it would
         // otherwise multiply framing without consuming the text bound.

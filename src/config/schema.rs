@@ -8,11 +8,19 @@
 use std::fmt;
 
 use super::ConfigError;
+use super::source::Source;
 use super::yaml::{Node, Scalar};
 
 /// Largest context a release profile can serve; the `serve` CLI checks the
 /// same bound.
 pub const MAX_CONTEXT: usize = 4096;
+
+/// Default completion budget the wire applies when a request names none. It is
+/// small because the Panel may hot-apply it and every request reserves it.
+pub const DEFAULT_MAX_TOKENS: usize = 256;
+
+/// Largest completion budget the Panel may persist.
+pub(super) const MAX_DEFAULT_MAX_TOKENS: usize = 4096;
 const MAX_AUTH_NAME: usize = 128;
 const BYTES_PER_MIB: usize = 1 << 20;
 
@@ -21,6 +29,7 @@ const PATH_SLOTS: &str = "slots.limit";
 const PATH_STATE: &str = "scheduler.state_budget_mib";
 const PATH_AUTH: &str = "panel.operator_token_ref";
 const PATH_REVISION: &str = "daflash_meta.revision";
+const PATH_WIRE: &str = "wire.default_max_tokens";
 
 /// Startup settings with their defaults. A `profiles.context_limit` stays
 /// unset until an operator states one, because the release has no default that
@@ -30,8 +39,14 @@ pub struct StartupOptions {
     context_limit: Option<usize>,
     slot_limit: usize,
     state_budget_mib: usize,
+    default_max_tokens: usize,
     auth_ref: Option<AuthRef>,
     revision: u64,
+    /// Present when the options were read from a file. It keeps the resolved
+    /// location, the exact validated bytes and the opened file's identity and
+    /// baseline so the store can rewrite two values without re-encoding the
+    /// operator's document; all of it stays private.
+    source: Option<Source>,
 }
 
 impl Default for StartupOptions {
@@ -40,8 +55,10 @@ impl Default for StartupOptions {
             context_limit: None,
             slot_limit: crate::slots::DEFAULT_SLOT_CAP,
             state_budget_mib: crate::serving::DEFAULT_STATE_BUDGET_MIB,
+            default_max_tokens: DEFAULT_MAX_TOKENS,
             auth_ref: None,
             revision: 0,
+            source: None,
         }
     }
 }
@@ -65,6 +82,12 @@ impl StartupOptions {
         self.state_budget_mib
     }
 
+    /// The persisted completion budget, or [`DEFAULT_MAX_TOKENS`] when the key
+    /// is omitted.
+    pub fn default_max_tokens(&self) -> usize {
+        self.default_max_tokens
+    }
+
     /// Always `Some` after validation; the arithmetic is kept explicit so the
     /// ceiling cannot become an unchecked multiply.
     pub fn state_budget_bytes(&self) -> Option<usize> {
@@ -73,6 +96,16 @@ impl StartupOptions {
 
     pub fn auth_ref(&self) -> Option<&AuthRef> {
         self.auth_ref.as_ref()
+    }
+
+    /// The file these options were read from, if any. Redacted on purpose: a
+    /// caller needs it to persist a change, not to print it.
+    pub(super) fn source(&self) -> Option<&Source> {
+        self.source.as_ref()
+    }
+
+    pub(super) fn attach_source(&mut self, source: Source) {
+        self.source = Some(source);
     }
 }
 
@@ -117,6 +150,7 @@ pub(super) fn read(root: &Node) -> Result<StartupOptions, ConfigError> {
             "slots" => "slots",
             "scheduler" => "scheduler",
             "panel" => "panel",
+            "wire" => "wire",
             "daflash_meta" => "daflash_meta",
             _ => return Err(ConfigError::unexpected(group.clone())),
         };
@@ -147,6 +181,10 @@ pub(super) fn read(root: &Node) -> Result<StartupOptions, ConfigError> {
                     options.auth_ref = Some(AuthRef::parse(&value.text).ok_or_else(|| {
                         ConfigError::field(PATH_AUTH, "expected env:NAME for an environment name")
                     })?);
+                }
+                ("wire", "default_max_tokens") => {
+                    options.default_max_tokens =
+                        count(field, PATH_WIRE, 1, MAX_DEFAULT_MAX_TOKENS)?;
                 }
                 ("daflash_meta", "revision") => {
                     let value = plain(field, PATH_REVISION)?;

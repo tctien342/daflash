@@ -18,6 +18,9 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[path = "api_matrix_tests.rs"]
+mod api_matrix;
+
 const WAIT: Duration = Duration::from_secs(3);
 const FIXTURE_PROMPT_TOKENS: usize = 54;
 type Job = Box<dyn FnOnce(&mut SlotWriter<Delta, ChatEnd>) -> ChatEnd + Send>;
@@ -402,6 +405,10 @@ fn chat_sse_first_committed_deltas_finish_usage_done_match_nonstream() {
     assert!(head.contains(&format!("Content-Length: {}", payload.len())));
     let result: Value = serde_json::from_str(payload).unwrap();
     assert_eq!(result["object"], "chat.completion");
+    assert!(result["id"].as_str().unwrap().starts_with("chatcmpl-df-"));
+    assert!(result["created"].is_u64());
+    assert_eq!(result["model"], "local-test");
+    assert_eq!(result["choices"][0]["index"], 0);
     assert_eq!(result["choices"][0]["finish_reason"], "length");
     assert_eq!(
         result["choices"][0]["message"],
@@ -792,6 +799,11 @@ fn responses_create_streams_and_buffers_the_same_committed_output() {
             let response = &event["response"];
             assert_eq!(response["object"], "response");
             assert_eq!(response["id"], response_id.as_str());
+            assert!(response["created_at"].is_u64());
+            assert_eq!(
+                response["created_at"],
+                events[0].1["response"]["created_at"]
+            );
             assert_eq!(response["status"], "in_progress");
             assert_eq!(response["model"], "local-test");
             assert_eq!(response["max_output_tokens"], 3);
@@ -856,6 +868,10 @@ fn responses_create_streams_and_buffers_the_same_committed_output() {
 
         let completed = &events.last().unwrap().1["response"];
         assert_eq!(completed["id"], response_id.as_str());
+        assert_eq!(
+            completed["created_at"],
+            events[0].1["response"]["created_at"]
+        );
         assert_eq!(completed["status"], "completed");
         assert_eq!(completed["error"], Value::Null);
         assert_eq!(completed["incomplete_details"], Value::Null);
@@ -893,6 +909,11 @@ fn responses_create_streams_and_buffers_the_same_committed_output() {
         assert!(result["id"].as_str().unwrap().starts_with("resp_"));
         assert_ne!(result["id"], response_id.as_str());
         assert_eq!(result["model"], "local-test");
+        assert!(result["created_at"].is_u64());
+        assert_eq!(result["max_output_tokens"], 3);
+        assert_eq!(result["instructions"], Value::Null);
+        assert_eq!(result["error"], Value::Null);
+        assert_eq!(result["incomplete_details"], Value::Null);
         assert_eq!(result["usage"], completed["usage"]);
         let buffered_items = result["output"].as_array().unwrap();
         assert_eq!(buffered_items.len(), output.len());
@@ -1488,6 +1509,7 @@ fn messages_create_streams_and_buffers_the_same_blocks_across_versions() {
         let server = Fixture::new(Arc::clone(&engine));
         let script = || {
             engine.job(|writer| {
+                writer.commit(Delta::Content(String::new())).unwrap();
                 writer.commit(Delta::Reasoning("想".into())).unwrap();
                 writer.commit(Delta::Content("Hi".into())).unwrap();
                 writer.commit(Delta::Content(" 🌱".into())).unwrap();
@@ -1531,6 +1553,7 @@ fn messages_create_streams_and_buffers_the_same_blocks_across_versions() {
         assert_eq!(message["model"], "local-test");
         assert_eq!(message["content"], json!([]));
         assert_eq!(message["stop_reason"], Value::Null);
+        assert_eq!(message["stop_sequence"], Value::Null);
         assert_eq!(
             message["usage"],
             json!({"input_tokens": FIXTURE_PROMPT_TOKENS, "output_tokens": 0})
@@ -1553,11 +1576,14 @@ fn messages_create_streams_and_buffers_the_same_blocks_across_versions() {
             json!({"type": "text", "text": ""})
         );
         assert_eq!(events[4].1["index"], 1);
-        let text: String = events[5..7]
-            .iter()
-            .map(|(_, event)| event["delta"]["text"].as_str().unwrap())
-            .collect();
-        assert_eq!(text, "Hi 🌱");
+        assert_eq!(
+            events[5].1,
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi"}})
+        );
+        assert_eq!(
+            events[6].1,
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" 🌱"}})
+        );
         assert_eq!(events[7].1["index"], 1);
         assert_eq!(
             events[8].1,
@@ -1575,6 +1601,8 @@ fn messages_create_streams_and_buffers_the_same_blocks_across_versions() {
         assert!(head.contains("request-id: req_df_"));
         let result: Value = serde_json::from_str(payload).unwrap();
         assert_eq!(result["type"], "message");
+        assert!(result["id"].as_str().unwrap().starts_with("msg_df_"));
+        assert_eq!(result["model"], "local-test");
         assert_eq!(result["role"], "assistant");
         assert_eq!(
             result["content"],

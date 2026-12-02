@@ -1,7 +1,8 @@
 //! API-07 startup configuration: a bounded, strict YAML subset and the typed
-//! startup fields the release reads. Parsing is side-effect free and there is
-//! no write path; the Panel apply step owns persistence and the store owns the
-//! exact bytes it re-encodes.
+//! startup fields the release reads. Parsing is side-effect free. The file
+//! side keeps the resolved location, the exact validated bytes and the opened
+//! file's identity and baseline so `store` can replace two values atomically,
+//! and reading never writes.
 //!
 //! The accepted subset is one UTF-8 document of two-space block mappings,
 //! scalar values, `- ` block lists and `#` comments. Anchors, aliases, tags,
@@ -16,16 +17,17 @@
 //! `panel.operator_token_ref` reports as secret with no effective value.
 
 use std::fmt;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 mod schema;
+mod source;
+mod store;
 #[cfg(test)]
 mod tests;
 mod yaml;
 
-pub use schema::{AuthRef, MAX_CONTEXT, StartupOptions};
+pub use schema::{AuthRef, DEFAULT_MAX_TOKENS, MAX_CONTEXT, StartupOptions};
+pub(crate) use store::{ApplyError, ApplyOutcome, ApplyStore};
 
 /// Largest configuration file this module reads. A longer file is rejected
 /// instead of being loaded into memory.
@@ -113,19 +115,18 @@ impl StartupOptions {
         if bytes.len() as u64 > MAX_CONFIG_BYTES {
             return Err(ConfigError::general("configuration is larger than 256 KiB"));
         }
-        schema::read(&yaml::parse(bytes)?)
+        schema::read(&yaml::parse(bytes)?.root)
     }
 
-    /// Read one file through a bounded reader, then validate it. The file is
-    /// read only; nothing is created or replaced.
+    /// Read one file through a bounded reader, then validate it. The selected
+    /// path is resolved once, so a symlink is followed; the file is read only
+    /// and nothing is created or replaced. The options keep the resolved
+    /// location and the exact bytes, so [`ApplyStore::from_startup`] can
+    /// persist a change.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let mut limited = File::open(path)
-            .map_err(|_| ConfigError::general("configuration file cannot be read"))?
-            .take(MAX_CONFIG_BYTES + 1);
-        let mut bytes = Vec::new();
-        limited
-            .read_to_end(&mut bytes)
-            .map_err(|_| ConfigError::general("configuration file cannot be read"))?;
-        Self::from_bytes(&bytes)
+        let source = source::Source::read(path)?;
+        let mut options = Self::from_bytes(source.bytes())?;
+        options.attach_source(source);
+        Ok(options)
     }
 }

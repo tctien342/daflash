@@ -4,6 +4,8 @@
 //! Every unsupported construct fails instead of being approximated, and style
 //! is semantic: a quoted scalar is never encoded back as a plain one.
 
+use std::ops::Range;
+
 use super::ConfigError;
 
 /// Largest scalar this subset keeps; a longer value is rejected.
@@ -13,12 +15,25 @@ const MAX_ROWS: usize = 4096;
 /// Deepest nested block the subset parses.
 const MAX_DEPTH: usize = 8;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(super) struct Scalar {
     pub(super) text: String,
     /// `true` for an unquoted scalar; a quoted one stays quoted when encoded.
     pub(super) plain: bool,
+    /// Byte range of the token in the parsed document. A quoted token includes
+    /// its quotes, so replacing a span never has to deal with escapes.
+    pub(super) span: Range<usize>,
 }
+
+/// Two scalars are equal when they carry the same text and style; where they
+/// sit in a document is not part of the value.
+impl PartialEq for Scalar {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text && self.plain == other.plain
+    }
+}
+
+impl Eq for Scalar {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Node {
@@ -27,13 +42,35 @@ pub(super) enum Node {
     Scalar(Scalar),
 }
 
-pub(super) fn parse(bytes: &[u8]) -> Result<Node, ConfigError> {
+/// One parsed document: the tree plus the token span of every scalar value in
+/// a mapping, keyed by its dotted path in document order. A writer replaces a
+/// value at its span and copies every other byte, so comments, quoting style
+/// and unrelated settings survive unchanged.
+pub(super) struct Document {
+    pub(super) root: Node,
+    pub(super) leaves: Vec<Leaf>,
+}
+
+pub(super) struct Leaf {
+    pub(super) path: Vec<String>,
+    pub(super) span: Range<usize>,
+}
+
+pub(super) fn parse(bytes: &[u8]) -> Result<Document, ConfigError> {
     let input = std::str::from_utf8(bytes)
         .map_err(|_| ConfigError::general("configuration is not UTF-8"))?;
-    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let rows = rows(input)?;
+    // A byte-order mark is skipped, so every span is shifted back into `bytes`.
+    let (input, base) = match input.strip_prefix('\u{feff}') {
+        Some(rest) => (rest, input.len() - rest.len()),
+        None => (input, 0),
+    };
+    let rows = rows(input, base)?;
+    let mut leaves = Vec::new();
     let Some(first) = rows.first() else {
-        return Ok(Node::Map(Vec::new()));
+        return Ok(Document {
+            root: Node::Map(Vec::new()),
+            leaves,
+        });
     };
     if first.indent != 0 {
         return Err(ConfigError::at(
@@ -42,26 +79,31 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Node, ConfigError> {
         ));
     }
     let mut next = 0;
-    let node = block(&rows, &mut next, 0, 0)?;
+    let node = block(&rows, &mut next, 0, 0, &mut Vec::new(), &mut leaves)?;
     if next < rows.len() {
         return Err(ConfigError::at(
             rows[next].number,
             "the entry does not continue the enclosing block",
         ));
     }
-    Ok(node)
+    Ok(Document { root: node, leaves })
 }
 
 struct Row {
     indent: usize,
     text: String,
     number: u32,
+    /// Byte offset of the trimmed content in the whole document.
+    start: usize,
 }
 
-fn rows(input: &str) -> Result<Vec<Row>, ConfigError> {
+fn rows(input: &str, base: usize) -> Result<Vec<Row>, ConfigError> {
     let mut rows = Vec::new();
+    let mut line = base;
     for (index, raw) in input.split('\n').enumerate() {
         let number = index as u32 + 1;
+        let line_start = line;
+        line += raw.len() + 1;
         let indent = raw.bytes().take_while(|byte| *byte == b' ').count();
         let content = raw[indent..].trim_end();
         if content.is_empty() || content.starts_with('#') {
@@ -86,6 +128,7 @@ fn rows(input: &str) -> Result<Vec<Row>, ConfigError> {
             indent,
             text: strip_comment(content, number)?,
             number,
+            start: line_start + indent,
         });
     }
     Ok(rows)
@@ -116,14 +159,21 @@ fn is_item(text: &str) -> bool {
     text == "-" || text.starts_with("- ")
 }
 
-fn block(rows: &[Row], next: &mut usize, indent: usize, depth: usize) -> Result<Node, ConfigError> {
+fn block(
+    rows: &[Row],
+    next: &mut usize,
+    indent: usize,
+    depth: usize,
+    path: &mut Vec<String>,
+    leaves: &mut Vec<Leaf>,
+) -> Result<Node, ConfigError> {
     if depth > MAX_DEPTH {
         return Err(ConfigError::at(rows[*next].number, "nesting is too deep"));
     }
     if is_item(&rows[*next].text) {
         sequence(rows, next, indent)
     } else {
-        mapping(rows, next, indent, depth)
+        mapping(rows, next, indent, depth, path, leaves)
     }
 }
 
@@ -141,7 +191,11 @@ fn sequence(rows: &[Row], next: &mut usize, indent: usize) -> Result<Node, Confi
         if text.is_empty() {
             return Err(ConfigError::at(row.number, "a list item is a scalar value"));
         }
-        items.push(scalar(text, row.number)?);
+        items.push(scalar(
+            text,
+            row.number,
+            row.start + 1 + row.text[1..].len() - text.len(),
+        )?);
         *next += 1;
     }
     if *next < rows.len() && rows[*next].indent > indent {
@@ -158,6 +212,8 @@ fn mapping(
     next: &mut usize,
     indent: usize,
     depth: usize,
+    path: &mut Vec<String>,
+    leaves: &mut Vec<Leaf>,
 ) -> Result<Node, ConfigError> {
     let mut entries: Vec<(String, Node)> = Vec::new();
     while *next < rows.len() && rows[*next].indent == indent {
@@ -168,7 +224,7 @@ fn mapping(
                 "a list item and a mapping entry are mixed in one block",
             ));
         }
-        let (key, rest) = split_key(&row.text, row.number)?;
+        let (key, rest, rest_offset) = split_key(&row.text, row.number)?;
         if entries.iter().any(|(seen, _)| *seen == key) {
             return Err(ConfigError::at(
                 row.number,
@@ -176,10 +232,13 @@ fn mapping(
             ));
         }
         *next += 1;
+        // The path names every enclosing key, so the writer can find the one
+        // scalar it rewrites; parsing aborts on error, so it is scratch state.
+        path.push(key.clone());
         let value = if rest.is_empty() {
             match rows.get(*next) {
                 Some(child) if child.indent == indent + 2 => {
-                    block(rows, next, child.indent, depth + 1)?
+                    block(rows, next, child.indent, depth + 1, path, leaves)?
                 }
                 Some(child) if child.indent > indent => {
                     return Err(ConfigError::at(
@@ -190,8 +249,14 @@ fn mapping(
                 _ => return Err(ConfigError::at(row.number, "the key has no value")),
             }
         } else {
-            Node::Scalar(scalar(rest, row.number)?)
+            let value = scalar(rest, row.number, row.start + rest_offset)?;
+            leaves.push(Leaf {
+                path: path.clone(),
+                span: value.span.clone(),
+            });
+            Node::Scalar(value)
         };
+        path.pop();
         entries.push((key, value));
     }
     if *next < rows.len() && rows[*next].indent > indent {
@@ -203,7 +268,7 @@ fn mapping(
     Ok(Node::Map(entries))
 }
 
-fn split_key(text: &str, number: u32) -> Result<(String, &str), ConfigError> {
+fn split_key(text: &str, number: u32) -> Result<(String, &str, usize), ConfigError> {
     let Some(colon) = text.find(':') else {
         return Err(ConfigError::at(
             number,
@@ -229,7 +294,8 @@ fn split_key(text: &str, number: u32) -> Result<(String, &str), ConfigError> {
             "a key is a plain name of ASCII letters, digits, underscore, dot or hyphen",
         ));
     }
-    Ok((key.to_owned(), rest.trim_start()))
+    let value = rest.trim_start();
+    Ok((key.to_owned(), value, colon + 1 + rest.len() - value.len()))
 }
 
 fn has_control(text: &str) -> bool {
@@ -240,15 +306,15 @@ fn control_character(number: u32) -> ConfigError {
     ConfigError::at(number, "a value cannot contain a control character")
 }
 
-fn scalar(text: &str, number: u32) -> Result<Scalar, ConfigError> {
+fn scalar(text: &str, number: u32, start: usize) -> Result<Scalar, ConfigError> {
     if text.len() > MAX_SCALAR_BYTES {
         return Err(ConfigError::at(number, "the scalar is larger than 64 KiB"));
     }
     if text.starts_with('\'') {
-        return quoted_single(text, number);
+        return quoted_single(text, number, start);
     }
     if text.starts_with('"') {
-        return quoted_double(text, number);
+        return quoted_double(text, number, start);
     }
     if matches!(
         text.as_bytes()[0],
@@ -295,10 +361,11 @@ fn scalar(text: &str, number: u32) -> Result<Scalar, ConfigError> {
     Ok(Scalar {
         text: text.to_owned(),
         plain: true,
+        span: start..start + text.len(),
     })
 }
 
-fn quoted_single(text: &str, number: u32) -> Result<Scalar, ConfigError> {
+fn quoted_single(text: &str, number: u32, start: usize) -> Result<Scalar, ConfigError> {
     let mut out = String::new();
     let mut chars = text.char_indices().skip(1);
     while let Some((_, c)) = chars.next() {
@@ -321,6 +388,7 @@ fn quoted_single(text: &str, number: u32) -> Result<Scalar, ConfigError> {
                 return Ok(Scalar {
                     text: out,
                     plain: false,
+                    span: start..start + text.len(),
                 });
             }
         }
@@ -328,7 +396,7 @@ fn quoted_single(text: &str, number: u32) -> Result<Scalar, ConfigError> {
     Err(ConfigError::at(number, "the quoted scalar is not closed"))
 }
 
-fn quoted_double(text: &str, number: u32) -> Result<Scalar, ConfigError> {
+fn quoted_double(text: &str, number: u32, start: usize) -> Result<Scalar, ConfigError> {
     let mut out = String::new();
     let mut chars = text[1..].chars();
     while let Some(c) = chars.next() {
@@ -343,6 +411,7 @@ fn quoted_double(text: &str, number: u32) -> Result<Scalar, ConfigError> {
                 return Ok(Scalar {
                     text: out,
                     plain: false,
+                    span: start..start + text.len(),
                 });
             }
             '\\' => match chars.next() {

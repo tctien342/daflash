@@ -68,7 +68,7 @@ impl Server {
     /// `ChatEngine::start` must return promptly; inference runs behind its receiver.
     pub fn serve(self, shutdown: &AtomicBool) -> io::Result<()> {
         let Self { listener, engine } = self;
-        listener.serve(engine.as_ref(), shutdown)
+        listener.serve(engine.as_ref(), &boot::WireDefaults::default(), shutdown)
     }
 }
 
@@ -109,10 +109,15 @@ impl BoundChat {
         self.listener.local_addr()
     }
 
-    pub(crate) fn serve(self, engine: &dyn ChatEngine, shutdown: &AtomicBool) -> io::Result<()> {
+    fn serve(
+        self,
+        engine: &dyn ChatEngine,
+        defaults: &boot::WireDefaults,
+        shutdown: &AtomicBool,
+    ) -> io::Result<()> {
         let Self { listener } = self;
         accept_loop(listener, shutdown, None, "daflash-http", |socket, stop| {
-            serve_connection(socket, engine, stop)
+            serve_connection(socket, engine, defaults, stop)
         })
     }
 }
@@ -185,6 +190,7 @@ where
 fn serve_connection(
     socket: TcpStream,
     engine: &dyn ChatEngine,
+    defaults: &boot::WireDefaults,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut conn = Connection::new(socket, stop)?;
@@ -207,7 +213,7 @@ fn serve_connection(
             conn.json(200, &engine.engine_stats())
         }
         Route::Chat => {
-            let chat = match chat::decode(&body) {
+            let chat = match chat::decode(&body, defaults.max_tokens()) {
                 Ok(chat) => chat,
                 Err(error) => return conn.error(&error),
             };
@@ -243,7 +249,7 @@ fn serve_connection(
             messages::count(&mut conn, engine, count)
         }
         Route::Responses => {
-            let create = match responses::decode_create(&body) {
+            let create = match responses::decode_create(&body, defaults.max_tokens()) {
                 Ok(create) => create,
                 Err(error) => return conn.error(&error),
             };

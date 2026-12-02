@@ -250,7 +250,11 @@ impl<'a> Connection<'a> {
         let mut buf = Vec::with_capacity(4096);
         let head_end = self.read_head_into(&mut buf, deadline)?;
         let (route, length) = parse_head(&buf[..head_end], select, &mut self.recognized)?;
-        let mut body = buf.split_off(head_end);
+        let body = self.read_body_tail(buf.split_off(head_end), length)?;
+        Ok((route, body))
+    }
+
+    fn read_body_tail(&mut self, mut body: Vec<u8>, length: usize) -> Result<Vec<u8>, ReadFailure> {
         if body.len() > length {
             return Err(HttpError::invalid("unexpected bytes after the request body").into());
         }
@@ -258,10 +262,10 @@ impl<'a> Connection<'a> {
         body.resize(length, 0);
         let mut rest = &mut body[already..];
         while !rest.is_empty() {
-            let n = self.read(rest, deadline)?;
+            let n = self.read(rest, self.deadline)?;
             rest = &mut rest[n..];
         }
-        Ok((route, body))
+        Ok(body)
     }
 
     /// Read one bounded request head into `buf`, keeping any bytes that follow
@@ -286,16 +290,17 @@ impl<'a> Connection<'a> {
         }
     }
 
-    /// Read one bounded request head for a route that carries no body. Bytes
-    /// read past the terminator are a framing error, not a body to discard.
-    pub(super) fn read_head(&mut self) -> Result<Vec<u8>, ReadFailure> {
-        let deadline = self.deadline;
+    /// The Panel selects the route and authenticates from the head before
+    /// reading its bounded body. Body-free routes select a length of zero.
+    pub(super) fn read_panel<T>(
+        &mut self,
+        parse: impl FnOnce(&[u8]) -> Result<(T, usize), HttpError>,
+    ) -> Result<(T, Vec<u8>), ReadFailure> {
         let mut buf = Vec::with_capacity(4096);
-        let end = self.read_head_into(&mut buf, deadline)?;
-        if buf.len() != end {
-            return Err(HttpError::invalid("unexpected bytes after the request head").into());
-        }
-        Ok(buf)
+        let end = self.read_head_into(&mut buf, self.deadline)?;
+        let (route, length) = parse(&buf[..end])?;
+        let body = self.read_body_tail(buf.split_off(end), length)?;
+        Ok((route, body))
     }
 
     fn read(&mut self, dst: &mut [u8], deadline: Instant) -> Result<usize, ReadFailure> {
@@ -458,6 +463,7 @@ impl<'a> Connection<'a> {
             404 => "Not Found",
             405 => "Method Not Allowed",
             408 => "Request Timeout",
+            409 => "Conflict",
             411 => "Length Required",
             413 => "Payload Too Large",
             415 => "Unsupported Media Type",
@@ -650,8 +656,18 @@ fn parse_head(
             ));
         }
     };
-    if one_header(req.headers, "content-encoding")?.is_some()
-        || !one_header(req.headers, "content-type")?.is_some_and(json_media)
+    let length = json_body_length(req.headers, MAX_BODY, "request body exceeds 1 MiB")?;
+    Ok((route, length))
+}
+
+/// Validate the common JSON framing before allocating the selected body size.
+pub(super) fn json_body_length(
+    headers: &[httparse::Header<'_>],
+    limit: usize,
+    too_large: &'static str,
+) -> Result<usize, HttpError> {
+    if one_header(headers, "content-encoding")?.is_some()
+        || !one_header(headers, "content-type")?.is_some_and(json_media)
     {
         return Err(HttpError::new(
             415,
@@ -659,7 +675,7 @@ fn parse_head(
             "unsupported_media_type",
         ));
     }
-    let raw = one_header(req.headers, "content-length")?
+    let raw = one_header(headers, "content-length")?
         .ok_or_else(|| HttpError::new(411, "Content-Length is required", "length_required"))?;
     if raw.is_empty() || !raw.iter().all(u8::is_ascii_digit) {
         return Err(HttpError::invalid("invalid Content-Length"));
@@ -667,15 +683,11 @@ fn parse_head(
     let mut length = 0;
     for &b in raw {
         length = length * 10 + usize::from(b - b'0');
-        if length > MAX_BODY {
-            return Err(HttpError::new(
-                413,
-                "request body exceeds 1 MiB",
-                "body_too_large",
-            ));
+        if length > limit {
+            return Err(HttpError::new(413, too_large, "body_too_large"));
         }
     }
-    Ok((route, length))
+    Ok(length)
 }
 
 pub(super) fn one_header<'a>(

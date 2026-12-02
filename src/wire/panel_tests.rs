@@ -8,10 +8,12 @@ use crate::request::{
     ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Generation, StartError,
 };
 use crate::slots::{SlotPool, SlotWriter, SubmitError};
-use serde_json::Value;
+use crate::telemetry::stats;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -41,11 +43,16 @@ fn config(context: usize, slots: usize, state: usize, revision: u64, env: &str) 
 type Job = Box<dyn FnOnce(&mut SlotWriter<Delta, ChatEnd>) -> ChatEnd + Send>;
 
 /// The boot-entry engine: it enforces the context it was built with, so a
-/// fixture can observe which merged setting reached the factory.
+/// fixture can observe which merged setting reached the factory, and publishes
+/// the one statistics envelope its fixture scripted.
 struct BootEngine {
     context_limit: usize,
     pool: SlotPool<Delta, ChatEnd>,
     job: Mutex<Option<Job>>,
+    stats: Mutex<Value>,
+    /// Every `engine_stats` call the Panel path made.
+    stats_reads: AtomicUsize,
+    last_output_cap: AtomicUsize,
 }
 
 impl BootEngine {
@@ -54,7 +61,20 @@ impl BootEngine {
             context_limit,
             pool: SlotPool::new(2, 4),
             job: Mutex::new(None),
+            // The real producer's envelope for an engine with no collector.
+            stats: Mutex::new(stats::unavailable()),
+            stats_reads: AtomicUsize::new(0),
+            last_output_cap: AtomicUsize::new(0),
         }
+    }
+
+    /// Script the next snapshots this engine publishes.
+    fn publish_stats(&self, value: Value) {
+        *self.stats.lock().unwrap() = value;
+    }
+
+    fn stats_reads(&self) -> usize {
+        self.stats_reads.load(Ordering::Relaxed)
     }
 
     fn job(&self, job: impl FnOnce(&mut SlotWriter<Delta, ChatEnd>) -> ChatEnd + Send + 'static) {
@@ -76,6 +96,8 @@ impl ChatEngine for BootEngine {
                 "prompt plus output exceeds the context limit".into(),
             ));
         }
+        self.last_output_cap
+            .store(request.max_tokens, Ordering::Relaxed);
         let job = self.job.lock().unwrap().take().unwrap_or_else(|| {
             Box::new(|writer| {
                 if writer.commit(Delta::Content("ok".into())).is_err() {
@@ -95,6 +117,11 @@ impl ChatEngine for BootEngine {
             prompt_tokens,
             events,
         })
+    }
+
+    fn engine_stats(&self) -> Value {
+        self.stats_reads.fetch_add(1, Ordering::Relaxed);
+        self.stats.lock().unwrap().clone()
     }
 }
 
@@ -127,6 +154,14 @@ impl Harness {
             value.clone()
         })
         .unwrap();
+        Self::start(settings, panel, lookups)
+    }
+
+    fn start(
+        settings: EffectiveSettings,
+        panel: Option<PanelConfig>,
+        lookups: Arc<AtomicUsize>,
+    ) -> Self {
         let (engine_tx, engine_rx) = mpsc::channel();
         let boot = Boot::prepare(settings, loopback(), panel, move |settings| {
             let engine = Arc::new(BootEngine::new(settings.context_limit()));
@@ -215,6 +250,287 @@ fn status(panel: SocketAddr, token: Option<&str>) -> Response {
     panel_get(panel, "/panel/api/status", &headers)
 }
 
+fn stats(panel: SocketAddr, token: Option<&str>) -> Response {
+    let headers = token
+        .map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    panel_get(panel, "/panel/api/stats", &headers)
+}
+
+struct ApplyFixture {
+    path: PathBuf,
+}
+
+impl ApplyFixture {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(super::next_id("daflash-panel-apply-") + ".yaml");
+        std::fs::write(&path, format!("# operator config\nprofiles:\n  context_limit: 64\npanel:\n  operator_token_ref: env:{TOKEN_ENV}\nwire:\n  default_max_tokens: 2\ndaflash_meta:\n  revision: 9007199254740993\n")).unwrap();
+        Self { path }
+    }
+
+    fn boot(&self, panel: bool) -> Harness {
+        let config = StartupOptions::load(&self.path).unwrap();
+        Harness::prepare(
+            &config,
+            CliSettings::default(),
+            panel.then(loopback),
+            panel.then_some(TOKEN),
+        )
+    }
+}
+
+impl Drop for ApplyFixture {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.path).unwrap();
+    }
+}
+
+fn post(addr: SocketAddr, path: &str, headers: &str, body: &str) -> Response {
+    exchange(
+        addr,
+        &format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+}
+
+fn apply_body(api: &str, epoch: &str, base: &str, value: usize) -> String {
+    json!({"api": api, "edit_epoch": epoch, "base_revision": base, "default_max_tokens": value})
+        .to_string()
+}
+
+fn apply_default(panel: SocketAddr, api: &str, epoch: &str, base: &str, value: usize) -> Response {
+    post(
+        panel,
+        "/panel/api/apply",
+        &format!("Authorization: Bearer {TOKEN}\r\n"),
+        &apply_body(api, epoch, base, value),
+    )
+}
+
+#[test]
+fn apply_persists_the_default_for_next_requests_and_restart_only() {
+    use super::panel::API;
+    let fixture = ApplyFixture::new();
+    let mut harness = fixture.boot(true);
+    let panel = harness.panel();
+    let status_before = status(panel, Some(TOKEN)).json();
+    assert_eq!(status_before["apply_enabled"], true);
+    let base = status_before["base_revision"].as_str().unwrap();
+    let epoch = status_before["edit_epoch"].as_str().unwrap();
+    assert_eq!(base, "9007199254740993");
+    assert_eq!(status_before["effective"]["wire.default_max_tokens"], 2);
+
+    // Hold a real streamed request open after it has captured the two-token cap.
+    let (release, hold) = mpsc::channel();
+    harness.engine.job(move |slot| {
+        slot.commit(Delta::Content("a".into())).unwrap();
+        hold.recv_timeout(WAIT).expect("release after apply");
+        slot.commit(Delta::Content("b".into())).unwrap();
+        ChatEnd::Finished {
+            reason: FinishReason::Length,
+            completion_tokens: 2,
+        }
+    });
+    let body =
+        r#"{"model":"local-test","messages":[{"role":"user","content":"Hello?"}],"stream":true}"#;
+    let mut old = TcpStream::connect_timeout(&harness.inference, WAIT).unwrap();
+    old.set_read_timeout(Some(WAIT)).unwrap();
+    write!(old, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    assert!(read_sse_head(&mut old).starts_with("HTTP/1.1 200 "));
+    assert_eq!(harness.engine.last_output_cap.load(Ordering::Relaxed), 2);
+
+    let reply = apply_default(panel, API, epoch, base, 3);
+    assert!(
+        reply.head.starts_with("HTTP/1.1 200 "),
+        "{} {}",
+        reply.head,
+        reply.body
+    );
+    assert_eq!(
+        reply.json(),
+        json!({"outcome":"applied","base_revision":"9007199254740994","default_max_tokens":3,"durable":true})
+    );
+    let status_after = status(panel, Some(TOKEN)).json();
+    assert_eq!(status_after["base_revision"], "9007199254740994");
+    assert_eq!(status_after["effective"]["wire.default_max_tokens"], 3);
+    let saved_revision = status_after["base_revision"].as_str().unwrap();
+    let saved_bytes = std::fs::read(&fixture.path).unwrap();
+    assert_eq!(
+        apply_default(panel, API, epoch, saved_revision, 3).json(),
+        json!({"outcome":"unchanged","base_revision":saved_revision,"default_max_tokens":3,"durable":null})
+    );
+    assert_eq!(std::fs::read(&fixture.path).unwrap(), saved_bytes);
+
+    let next = post(
+        harness.inference,
+        "/v1/responses",
+        "",
+        r#"{"model":"local-test","input":"x"}"#,
+    );
+    assert_eq!(next.json()["max_output_tokens"], 3);
+    assert_eq!(harness.engine.last_output_cap.load(Ordering::Relaxed), 3);
+    let next_chat = post(harness.inference, "/v1/chat/completions", "", body);
+    assert!(next_chat.head.starts_with("HTTP/1.1 200 "));
+    assert_eq!(harness.engine.last_output_cap.load(Ordering::Relaxed), 3);
+    let explicit = post(
+        harness.inference,
+        "/v1/responses",
+        "",
+        r#"{"model":"local-test","input":"x","max_output_tokens":8}"#,
+    );
+    assert_eq!(explicit.json()["max_output_tokens"], 8);
+    let explicit_chat = exchange(harness.inference, &chat_request(7, false));
+    assert!(explicit_chat.head.starts_with("HTTP/1.1 200 "));
+    assert_eq!(harness.engine.last_output_cap.load(Ordering::Relaxed), 7);
+    let messages = post(
+        harness.inference,
+        "/v1/messages",
+        "anthropic-version: 2023-06-01\r\n",
+        r#"{"model":"local-test","messages":[{"role":"user","content":"x"}]}"#,
+    );
+    assert!(messages.head.starts_with("HTTP/1.1 400 "));
+
+    release.send(()).unwrap();
+    let mut tail = String::new();
+    old.read_to_string(&mut tail).unwrap();
+    assert!(
+        tail.contains(r#""finish_reason":"length""#) && tail.contains("[DONE]"),
+        "{tail}"
+    );
+    assert!(harness.stop().is_ok());
+
+    let mut restarted = fixture.boot(false);
+    let next = post(
+        restarted.inference,
+        "/v1/responses",
+        "",
+        r#"{"model":"local-test","input":"x"}"#,
+    );
+    assert_eq!(next.json()["max_output_tokens"], 3);
+    assert!(restarted.panel.is_none());
+    restarted.stop().unwrap();
+
+    let mut restarted = fixture.boot(true);
+    let status = status(restarted.panel(), Some(TOKEN)).json();
+    assert_eq!(status["base_revision"], status_after["base_revision"]);
+    assert_ne!(status["edit_epoch"], epoch);
+    assert_eq!(
+        apply_default(restarted.panel(), API, epoch, "9007199254740994", 5).json()["error"]["code"],
+        "config_conflict",
+    );
+    restarted.stop().unwrap();
+}
+
+#[test]
+fn failed_apply_preserves_both_active_limit_and_exact_yaml() {
+    let fixture = ApplyFixture::new();
+    let config = StartupOptions::load(&fixture.path).unwrap();
+    let settings = EffectiveSettings::merge(CliSettings::default(), Some(&config)).unwrap();
+    let panel = PanelConfig::resolve_with(Some(loopback()), Some(&config), |_| Some(TOKEN.into()))
+        .unwrap()
+        .unwrap();
+    panel.fail_next_apply_at_rename();
+    let before = std::fs::read(&fixture.path).unwrap();
+    let mut harness = Harness::start(settings, Some(panel), Arc::new(AtomicUsize::new(0)));
+    let current = status(harness.panel(), Some(TOKEN)).json();
+    let base = current["base_revision"].as_str().unwrap();
+    let epoch = current["edit_epoch"].as_str().unwrap();
+    let failed = apply_default(harness.panel(), super::panel::API, epoch, base, 3);
+    assert!(failed.head.starts_with("HTTP/1.1 500 "), "{}", failed.head);
+    assert_eq!(failed.json()["error"]["code"], "config_write_failed");
+    assert_eq!(status(harness.panel(), Some(TOKEN)).json(), current);
+    assert_eq!(std::fs::read(&fixture.path).unwrap(), before);
+    let next = post(
+        harness.inference,
+        "/v1/responses",
+        "",
+        r#"{"model":"local-test","input":"x"}"#,
+    );
+    assert_eq!(next.json()["max_output_tokens"], 2);
+    harness.stop().unwrap();
+}
+
+#[test]
+fn apply_rejections_do_not_change_file_or_live_value() {
+    use super::panel::API;
+    let fixture = ApplyFixture::new();
+    let mut harness = fixture.boot(true);
+    let panel = harness.panel();
+    let before = std::fs::read(&fixture.path).unwrap();
+    let current = status(panel, Some(TOKEN)).json();
+    let base = current["base_revision"].as_str().unwrap();
+    let epoch = current["edit_epoch"].as_str().unwrap();
+    let body = apply_body(API, epoch, base, 3);
+    let authenticated = format!("Authorization: Bearer {TOKEN}\r\n");
+    let foreign = format!("{authenticated}Origin: https://example.invalid\r\n");
+    let duplicate = format!("{authenticated}{authenticated}");
+    for (headers, code) in [
+        ("", 401),
+        (foreign.as_str(), 403),
+        (duplicate.as_str(), 401),
+    ] {
+        let response = post(panel, "/panel/api/apply", headers, &body);
+        assert!(
+            response.head.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{}",
+            response.head
+        );
+    }
+    assert_eq!(
+        panel_get(panel, "/panel/api/apply", &authenticated).header("allow"),
+        Some("POST")
+    );
+    let oversized = post(panel, "/panel/api/apply", &authenticated, &" ".repeat(1025));
+    assert!(oversized.head.starts_with("HTTP/1.1 413 "));
+    let inference = post(harness.inference, "/panel/api/apply", &authenticated, &body);
+    assert!(inference.head.starts_with("HTTP/1.1 404 "));
+    for malformed in [
+        body.replacen('{', r#"{"default_max_tokens":3,"#, 1),
+        body.replacen('{', r#"{"default_max_\u0074okens":3,"#, 1),
+        body.replacen('{', r#"{"unexpected":true,"#, 1),
+        format!("{},}}", body.trim_end_matches('}')),
+        format!("{body} null"),
+        format!("\x0c{body}"),
+    ] {
+        let rejected = post(panel, "/panel/api/apply", &authenticated, &malformed);
+        assert!(
+            rejected.head.starts_with("HTTP/1.1 400 "),
+            "{}",
+            rejected.head
+        );
+    }
+    for (api, base, value, code) in [
+        ("1.1", base, 3, "panel_api_mismatch"),
+        (API, "0", 3, "config_conflict"),
+        (API, base, 4097, "invalid_request"),
+    ] {
+        let response = apply_default(panel, api, epoch, base, value);
+        assert_eq!(response.json()["error"]["code"], code);
+    }
+    assert_eq!(std::fs::read(&fixture.path).unwrap(), before);
+    let committed = apply_default(panel, API, epoch, base, 3).json();
+    let revision = committed["base_revision"].as_str().unwrap();
+    assert_eq!(
+        apply_default(panel, API, epoch, base, 4).json()["error"]["code"],
+        "config_conflict"
+    );
+    let mut external = std::fs::read(&fixture.path).unwrap();
+    external.extend_from_slice(b"\n# external edit\n");
+    std::fs::write(&fixture.path, &external).unwrap();
+    assert_eq!(
+        apply_default(panel, API, epoch, revision, 4).json()["error"]["code"],
+        "config_conflict"
+    );
+    assert_eq!(std::fs::read(&fixture.path).unwrap(), external);
+    assert_eq!(
+        status(panel, Some(TOKEN)).json()["effective"]["wire.default_max_tokens"],
+        3
+    );
+    assert!(harness.stop().is_ok());
+}
+
 fn chat_request(max_tokens: usize, stream: bool) -> String {
     let body = format!(
         "{{\"model\":\"local-test\",\"messages\":[{{\"role\":\"user\",\"content\":\"Hello?\"}}],\"max_tokens\":{max_tokens},\"stream\":{stream}}}"
@@ -235,21 +551,35 @@ fn read_sse_head(client: &mut TcpStream) -> String {
     String::from_utf8(head).unwrap()
 }
 
-/// Goldens computed from the packaged document: its inline style and script
-/// blocks, which the served CSP must authorize by hash.
-const STYLE_HASH: &str = "'sha256-wvXTtrX7PW5ZgnrGwvBOuN8lFc3IFdvpVK/eeeJTKvU='";
-const SCRIPT_HASH: &str = "'sha256-6oydl8LLr/PAJ9RBbrS8pfLEOceFiGtp1UUM1TTYi1M='";
+/// Goldens computed from the packaged document: its inline style and both
+/// script blocks, which the served CSP must authorize by hash.
+const STYLE_HASH: &str = "'sha256-p1W8FXvJBWBHP1kbQNx6YAk5KXlxmrmbOI0N4cC6qPM='";
+/// The read model and the page wiring, in document order.
+const SCRIPT_HASHES: [&str; 2] = [
+    "'sha256-1XE8b2SepwqWp8uPFiYv/nIG5X9VgC+1qmbW9Wv7sIE='",
+    "'sha256-qy20X0etitYANIMAtfGQFnpcwbrtjr9jrp0TR4l7DL0='",
+];
 
 #[test]
-fn packaged_document_declares_api_1_0_and_keeps_credentials_in_memory() {
-    assert!(DOCUMENT.contains(r#"<meta name="daflash-panel-api" content="1.0">"#));
+fn packaged_document_declares_api_and_keeps_credentials_in_memory() {
+    // The document's declaration and the served API version are one constant.
+    assert!(DOCUMENT.contains(&format!(
+        r#"<meta name="daflash-panel-api" content="{}">"#,
+        super::panel::API
+    )));
     assert!(DOCUMENT.contains(r#"type="password""#));
     assert!(DOCUMENT.contains("textContent"));
+    // Both read-only routes the document talks to, and the poll interval the
+    // fixture checks in `web/panel/model.test.mjs`.
+    assert!(DOCUMENT.contains("/panel/api/status"));
+    assert!(DOCUMENT.contains("/panel/api/stats"));
+    assert!(DOCUMENT.contains("/panel/api/apply"));
     for forbidden in [
         "localStorage",
         "sessionStorage",
         "document.cookie",
         "indexedDB",
+        "innerHTML",
     ] {
         assert!(!DOCUMENT.contains(forbidden), "{forbidden} is not used");
     }
@@ -284,7 +614,9 @@ fn boot_serves_the_document_and_an_authenticated_redacted_status() {
     let csp = document.header("content-security-policy").unwrap();
     assert!(csp.contains("default-src 'none'"), "{csp}");
     assert!(csp.contains(STYLE_HASH), "{csp}");
-    assert!(csp.contains(SCRIPT_HASH), "{csp}");
+    for hash in SCRIPT_HASHES {
+        assert!(csp.contains(hash), "{csp}");
+    }
     assert!(!csp.contains("unsafe-inline"), "{csp}");
     assert!(
         !document
@@ -317,7 +649,8 @@ fn boot_serves_the_document_and_an_authenticated_redacted_status() {
         "the reference is never echoed"
     );
     let body = accepted.json();
-    assert_eq!(body["api"], "1.0");
+    assert_eq!(body["api"], super::panel::API);
+    assert_eq!(body["apply_enabled"], false);
     assert_eq!(body["source"], "builtin");
     assert_eq!(body["revision"], 3);
     assert_eq!(
@@ -356,7 +689,13 @@ fn boot_serves_the_document_and_an_authenticated_redacted_status() {
 
     // Every other target is unavailable; a known target with another
     // method names GET.
-    for path in ["/", "/panel", "/panel/api/stats", "/v1/chat/completions"] {
+    for path in [
+        "/",
+        "/panel",
+        "/panel/api/stats/1",
+        "/panel/api/statistics",
+        "/v1/chat/completions",
+    ] {
         let missing = panel_get(panel, path, "");
         assert!(
             missing.head.starts_with("HTTP/1.1 404 "),
@@ -364,16 +703,269 @@ fn boot_serves_the_document_and_an_authenticated_redacted_status() {
             missing.head
         );
     }
-    let method = exchange(
-        panel,
-        &format!("POST /panel/api/status HTTP/1.1\r\nHost: {panel}\r\nContent-Length: 0\r\n\r\n"),
+    for path in ["/panel/api/status", "/panel/api/stats"] {
+        let method = exchange(
+            panel,
+            &format!("POST {path} HTTP/1.1\r\nHost: {panel}\r\nContent-Length: 0\r\n\r\n"),
+        );
+        assert!(
+            method.head.starts_with("HTTP/1.1 405 "),
+            "{path}: {}",
+            method.head
+        );
+        assert_eq!(method.header("allow"), Some("GET"));
+    }
+
+    // The statistics route reports the real producer envelope for an engine
+    // with no collector, and is read exactly once for one authorized request.
+    let unauthenticated = stats(panel, None);
+    assert!(
+        unauthenticated.head.starts_with("HTTP/1.1 401 "),
+        "{}",
+        unauthenticated.head
     );
-    assert!(method.head.starts_with("HTTP/1.1 405 "), "{}", method.head);
-    assert_eq!(method.header("allow"), Some("GET"));
+    assert_eq!(
+        harness.engine.stats_reads(),
+        0,
+        "no producer call before auth"
+    );
+    let unavailable = stats(panel, Some(TOKEN));
+    assert!(
+        unavailable.head.starts_with("HTTP/1.1 200 OK"),
+        "{}",
+        unavailable.head
+    );
+    assert_eq!(unavailable.header("cache-control"), Some("no-store"));
+    assert_eq!(unavailable.json(), stats::unavailable());
+    assert_eq!(harness.engine.stats_reads(), 1);
 
     // The Panel listener is separate from inference, which keeps serving.
     let chat = exchange(harness.inference, &chat_request(3, false));
     assert!(chat.head.starts_with("HTTP/1.1 200 OK"), "{}", chat.head);
+    assert!(harness.stop().is_ok());
+}
+
+/// The exact response the Panel answers for a producer envelope it cannot
+/// interpret: one static, sorted body with no part of the rejected payload.
+const UNSUPPORTED_STATS_ERROR: &str = r#"{"error":{"code":"unsupported_stats_version","message":"the engine statistics envelope is not a supported v1 snapshot","type":"server_error"}}"#;
+
+/// One v1 `ok` envelope carrying the shapes the route must preserve: a numeric
+/// zero, an explicit unknown, nested reports and a trailing unknown window.
+fn fresh_envelope() -> Value {
+    json!({
+        "version": 1,
+        "status": "ok",
+        "snapshot": {
+            "sequence": 7,
+            "generation": 2,
+            "age_ms": 0,
+            "startup": {
+                "live": true,
+                "count_ready": true,
+                "text_ready": false,
+                "queue_depth": 0,
+                "warmup": {"state": "skipped", "advised_bytes": 0},
+            },
+            "scheduler": {"active_slots": 0, "queued_slots": 0},
+            "devices": {
+                "cpu": {
+                    "state_budget_bytes": 268_435_456,
+                    "memory_used_bytes": null,
+                    "execution": {"policy": "serial", "threads": 1, "pools": []},
+                },
+            },
+            "windows": [{
+                "name": "10s",
+                "elapsed_ms": 0,
+                "truncated": true,
+                "output_tokens_per_s": 0,
+                "ttft_ms": {"p50": null, "p95": null, "samples": 0},
+            }],
+        },
+        "dropped_events": 0,
+    })
+}
+
+#[test]
+fn panel_stats_refuses_everything_before_it_reads_the_producer() {
+    let config = config(9, 2, 512, 3, TOKEN_ENV);
+    let mut harness = Harness::prepare(
+        &config,
+        CliSettings::default(),
+        Some(loopback()),
+        Some(TOKEN),
+    );
+    let panel = harness.panel();
+    let envelope = fresh_envelope();
+    harness.engine.publish_stats(envelope.clone());
+    let reads = || harness.engine.stats_reads();
+
+    // No credential, an empty one, a wrong one and a duplicated one are all
+    // unauthorized, and none of them reaches the engine.
+    let uppercase = "A".repeat(64);
+    for token in [None, Some(""), Some(uppercase.as_str())] {
+        let rejected = stats(panel, token);
+        assert!(
+            rejected.head.starts_with("HTTP/1.1 401 "),
+            "{token:?}: {}",
+            rejected.head
+        );
+        assert_eq!(rejected.json()["error"]["type"], "authentication_error");
+    }
+    let duplicate = panel_get(
+        panel,
+        "/panel/api/stats",
+        &format!("Authorization: Bearer {TOKEN}\r\nAuthorization: Bearer {TOKEN}\r\n"),
+    );
+    assert!(
+        duplicate.head.starts_with("HTTP/1.1 401 "),
+        "{}",
+        duplicate.head
+    );
+    assert_eq!(
+        reads(),
+        0,
+        "an unauthenticated request never reads a producer"
+    );
+
+    // Every framing and origin rejection happens before the producer too.
+    let authorized = |headers: &str| format!("Authorization: Bearer {TOKEN}\r\n{headers}");
+    let foreign = panel_get(
+        panel,
+        "/panel/api/stats",
+        &authorized("Origin: http://evil.invalid\r\n"),
+    );
+    assert!(
+        foreign.head.starts_with("HTTP/1.1 403 "),
+        "{}",
+        foreign.head
+    );
+    assert_eq!(foreign.json()["error"]["code"], "unsupported_origin");
+    let wrong_host = exchange(
+        panel,
+        &format!(
+            "GET /panel/api/stats HTTP/1.1\r\nHost: localhost:1\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+        ),
+    );
+    assert!(wrong_host.head.starts_with("HTTP/1.1 403 "));
+    assert_eq!(wrong_host.json()["error"]["code"], "invalid_host");
+    let body = panel_get(
+        panel,
+        "/panel/api/stats",
+        &authorized("Content-Length: 1\r\n"),
+    );
+    assert!(body.head.starts_with("HTTP/1.1 400 "), "{}", body.head);
+    let chunked = panel_get(
+        panel,
+        "/panel/api/stats",
+        &authorized("Transfer-Encoding: chunked\r\n"),
+    );
+    assert!(
+        chunked.head.starts_with("HTTP/1.1 400 "),
+        "{}",
+        chunked.head
+    );
+    let method = panel_get(panel, "/panel/api/stats", &authorized(""));
+    assert!(method.head.starts_with("HTTP/1.1 200 OK"));
+    assert_eq!(
+        method.json(),
+        envelope,
+        "the envelope is forwarded unchanged"
+    );
+    assert_eq!(reads(), 1, "one authorized request reads the producer once");
+    let missing = panel_get(panel, "/panel/api/unknown", &authorized(""));
+    assert!(
+        missing.head.starts_with("HTTP/1.1 404 "),
+        "{}",
+        missing.head
+    );
+    assert_eq!(reads(), 1, "an unknown target never reads a producer");
+    assert!(harness.stop().is_ok());
+}
+
+#[test]
+fn panel_stats_forwards_each_v1_state_unchanged() {
+    let config = config(9, 2, 512, 3, TOKEN_ENV);
+    let mut harness = Harness::prepare(
+        &config,
+        CliSettings::default(),
+        Some(loopback()),
+        Some(TOKEN),
+    );
+    let panel = harness.panel();
+    let mut stale = fresh_envelope();
+    stale["status"] = json!("stale");
+    for envelope in [fresh_envelope(), stale, stats::unavailable()] {
+        harness.engine.publish_stats(envelope.clone());
+        let accepted = stats(panel, Some(TOKEN));
+        assert!(
+            accepted.head.starts_with("HTTP/1.1 200 OK"),
+            "{}",
+            accepted.head
+        );
+        assert_eq!(
+            accepted.header("cache-control"),
+            Some("no-store"),
+            "a snapshot is never stored"
+        );
+        assert_eq!(
+            accepted.json(),
+            envelope,
+            "the producer's state and values are preserved"
+        );
+    }
+    // Each request reads one fresh publication rather than a cached body.
+    assert_eq!(harness.engine.stats_reads(), 3);
+    assert!(harness.stop().is_ok());
+}
+
+#[test]
+fn panel_stats_answers_one_static_error_for_an_unsupported_envelope() {
+    let config = config(9, 2, 512, 3, TOKEN_ENV);
+    let mut harness = Harness::prepare(
+        &config,
+        CliSettings::default(),
+        Some(loopback()),
+        Some(TOKEN),
+    );
+    let panel = harness.panel();
+    let marker = "PRODUCER-PAYLOAD";
+    let unsupported = [
+        json!(null),
+        json!({"version": 2, "status": "ok", "snapshot": {"marker": marker}, "dropped_events": 0}),
+        json!({"version": 1, "status": "running", "snapshot": {"marker": marker}, "dropped_events": 0}),
+        json!({"version": 1, "status": "ok", "snapshot": null, "dropped_events": 0}),
+        json!({"version": 1, "status": "ok", "snapshot": {"marker": marker}, "dropped_events": -1}),
+        json!({"version": 1, "status": "ok", "snapshot": {"marker": marker}}),
+    ];
+    for envelope in &unsupported {
+        harness.engine.publish_stats(envelope.clone());
+        let rejected = stats(panel, Some(TOKEN));
+        assert!(
+            rejected.head.starts_with("HTTP/1.1 500 "),
+            "{envelope}: {}",
+            rejected.head
+        );
+        let body = rejected.json();
+        assert_eq!(body["error"]["type"], "server_error");
+        assert_eq!(body["error"]["code"], "unsupported_stats_version");
+        assert_eq!(
+            rejected.body, UNSUPPORTED_STATS_ERROR,
+            "the rejection is static and echoes no payload"
+        );
+    }
+    assert_eq!(
+        harness.engine.stats_reads(),
+        unsupported.len(),
+        "every authorized request is still checked against the producer"
+    );
+    // A refused envelope leaves the listener serving.
+    harness.engine.publish_stats(fresh_envelope());
+    assert!(
+        stats(panel, Some(TOKEN))
+            .head
+            .starts_with("HTTP/1.1 200 OK")
+    );
     assert!(harness.stop().is_ok());
 }
 
@@ -621,10 +1213,10 @@ fn a_get_head_with_trailing_bytes_is_a_framing_error() {
     let (socket, _) = listener.accept().unwrap();
     let stop = AtomicBool::new(false);
     let mut conn = super::http::Connection::new(socket, &stop).unwrap();
-    match conn.read_head() {
+    match conn.read_panel(|_| Ok(((), 0))) {
         Err(super::http::ReadFailure::Http(error)) => {
             assert_eq!(error.status(), 400);
-            assert_eq!(error.message(), "unexpected bytes after the request head");
+            assert_eq!(error.message(), "unexpected bytes after the request body");
         }
         _ => panic!("trailing bytes must be a framing rejection"),
     }

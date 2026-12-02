@@ -74,7 +74,7 @@ pub(super) fn pump(
         }
         match event {
             SlotEvent::Delta(delta) => {
-                bytes = bytes.saturating_add(delta_text(&delta).len());
+                bytes = bytes.saturating_add(delta_bytes(&delta));
                 if bytes > MAX_OUTPUT_BYTES {
                     drop(events);
                     return delivery.fail(
@@ -116,9 +116,12 @@ pub(super) fn pump(
     }
 }
 
-fn delta_text(delta: &Delta) -> &str {
+fn delta_bytes(delta: &Delta) -> usize {
     match delta {
-        Delta::Content(text) | Delta::Reasoning(text) => text,
+        Delta::Content(text) | Delta::Reasoning(text) => text.len(),
+        // A call is bounded by its frame; its name and argument text count toward
+        // the same aggregate output bound as committed text.
+        Delta::ToolCall(call) => call.name.len() + call.arguments_json().len(),
     }
 }
 

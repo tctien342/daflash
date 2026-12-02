@@ -17,7 +17,6 @@ use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The Chat route's default and integer range.
-const DEFAULT_MAX_TOKENS: usize = 256;
 const MAX_TOKENS: u64 = 4096;
 const MAX_MODEL_BYTES: usize = 256;
 
@@ -127,7 +126,7 @@ fn one_user_item(mut items: Vec<Value>) -> Result<Message, HttpError> {
     })
 }
 
-pub(super) fn decode_create(body: &[u8]) -> Result<Create, HttpError> {
+pub(super) fn decode_create(body: &[u8], default_max_tokens: usize) -> Result<Create, HttpError> {
     let Envelope {
         model,
         messages,
@@ -143,7 +142,7 @@ pub(super) fn decode_create(body: &[u8]) -> Result<Create, HttpError> {
             .ok_or_else(|| {
                 HttpError::invalid("max_output_tokens must be an integer from 1 to 4096")
             })? as usize,
-        None => DEFAULT_MAX_TOKENS,
+        None => default_max_tokens,
     };
     let stream = take_bool(&mut rest, "stream")?;
     reject_extra(&rest, "Responses")?;
@@ -479,6 +478,12 @@ impl Delivery for Projection {
         let (kind, text) = match delta {
             Delta::Reasoning(text) => (Kind::Reasoning, text),
             Delta::Content(text) => (Kind::Message, text),
+            // This route advertises no tools, so it never publishes a call.
+            Delta::ToolCall(_) => {
+                return Err(io::Error::other(
+                    "tool call on a route that advertises no tools",
+                ));
+            }
         };
         // An empty delta publishes nothing and must not open an item: it would
         // otherwise multiply framing without consuming the text bound.
@@ -656,7 +661,10 @@ mod tests {
             br#"{"model":"m","input":"a","background":true}"#,
         ] {
             assert_eq!(
-                decode_create(body).err().unwrap().code(),
+                decode_create(body, crate::config::DEFAULT_MAX_TOKENS)
+                    .err()
+                    .unwrap()
+                    .code(),
                 "invalid_request",
                 "{}",
                 String::from_utf8_lossy(body)

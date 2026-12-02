@@ -2,13 +2,13 @@
 //! and one boot owner that binds both loopback listeners before serving either.
 //!
 //! The merged [`EffectiveSettings`] feed the engine factory and the redacted
-//! Panel status, so the listener an operator reads and the engine that serves
-//! cannot disagree. The boot owner binds the inference and Panel sockets first,
-//! builds the engine, then serves both and joins both on shutdown.
+//! Panel status. Boot binds both sockets around the same engine (a startup shell
+//! in `serve`) and joins both on shutdown. The Panel and request decoder share
+//! one committed default output allowance.
 
 use super::BoundChat;
 use super::panel::{PanelConfig, PanelServer, PanelStatus};
-use crate::config::{MAX_CONTEXT, StartupOptions};
+use crate::config::{ApplyStore, DEFAULT_MAX_TOKENS, MAX_CONTEXT, StartupOptions};
 use crate::request::ChatEngine;
 use crate::serving::DEFAULT_STATE_BUDGET_MIB;
 use crate::slots::DEFAULT_SLOT_CAP;
@@ -36,6 +36,7 @@ pub struct EffectiveSettings {
     slot_limit: usize,
     state_budget_mib: usize,
     revision: u64,
+    default_max_tokens: usize,
 }
 
 impl EffectiveSettings {
@@ -69,6 +70,8 @@ impl EffectiveSettings {
             slot_limit,
             state_budget_mib,
             revision: config.map_or(0, StartupOptions::revision),
+            default_max_tokens: config
+                .map_or(DEFAULT_MAX_TOKENS, StartupOptions::default_max_tokens),
         })
     }
 
@@ -94,11 +97,36 @@ impl EffectiveSettings {
     }
 }
 
+/// The startup cap for an unconfigured or read-only listener, or the same
+/// committed snapshot the Panel can edit. Read once per decoded generation.
+pub(super) struct WireDefaults {
+    startup_cap: usize,
+    store: Option<ApplyStore>,
+}
+
+impl Default for WireDefaults {
+    fn default() -> Self {
+        Self {
+            startup_cap: DEFAULT_MAX_TOKENS,
+            store: None,
+        }
+    }
+}
+
+impl WireDefaults {
+    pub(super) fn max_tokens(&self) -> usize {
+        self.store
+            .as_ref()
+            .map_or(self.startup_cap, |store| store.default_max_tokens())
+    }
+}
+
 /// The engine and both listeners owned by one boot. `serve` stops both
 /// listeners together.
 pub struct Boot {
     inference: BoundChat,
     panel: Option<PanelServer>,
+    defaults: WireDefaults,
     engine: Arc<dyn ChatEngine>,
 }
 
@@ -115,9 +143,14 @@ impl Boot {
     ) -> Result<Self, String> {
         let engine = engine(&settings)?;
         let inference = BoundChat::bind(inference).map_err(|error| error.to_string())?;
+        let mut defaults = WireDefaults {
+            startup_cap: settings.default_max_tokens,
+            store: None,
+        };
         let panel = match panel {
             Some(panel) => {
-                let (addr, token) = panel.into_parts();
+                let (addr, token, store) = panel.into_parts();
+                defaults.store = store;
                 Some(
                     PanelServer::bind(
                         addr,
@@ -127,7 +160,10 @@ impl Boot {
                             context_limit: settings.context_limit(),
                             slot_limit: settings.slot_limit(),
                             state_budget_mib: settings.state_budget_mib(),
+                            default_max_tokens: settings.default_max_tokens,
                         },
+                        defaults.store.clone(),
+                        Arc::clone(&engine),
                     )
                     .map_err(|error| error.to_string())?,
                 )
@@ -137,6 +173,7 @@ impl Boot {
         Ok(Self {
             inference,
             panel,
+            defaults,
             engine,
         })
     }
@@ -156,6 +193,7 @@ impl Boot {
         let Self {
             inference,
             panel,
+            defaults,
             engine,
         } = self;
         let panel_stop = AtomicBool::new(false);
@@ -170,7 +208,7 @@ impl Boot {
                     result.map_err(|error| error.to_string())
                 })
             });
-            let inference = inference.serve(engine.as_ref(), shutdown);
+            let inference = inference.serve(engine.as_ref(), &defaults, shutdown);
             panel_stop.store(true, Ordering::Release);
             let panel = panel_worker.map(|worker| {
                 worker

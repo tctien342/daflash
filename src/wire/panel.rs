@@ -1,5 +1,5 @@
 //! API-07: the operator Panel listener. One packaged, self-contained document
-//! and one authenticated status route on their own loopback socket.
+//! and authenticated status, statistics and one-field apply on its own socket.
 //!
 //! The listener never shares the inference binding: it accepts only the exact
 //! host and port it bound, an optional exactly matching Origin, and no CORS
@@ -7,23 +7,31 @@
 //! token, its environment reference and its value never appear in a response,
 //! status body, error or `Debug` output.
 
-use super::http::{Connection, HttpError, MAX_HEADERS, ReadFailure, one_header};
-use crate::config::StartupOptions;
-use serde_json::json;
+use super::http::{Connection, HttpError, MAX_HEADERS, ReadFailure, json_body_length, one_header};
+use crate::config::{ApplyError, ApplyOutcome, ApplyStore, StartupOptions};
+use crate::request::ChatEngine;
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 /// The packaged document compiled into the binary. It declares the same API
 /// version this listener implements.
 const HTML: &str = include_str!("../../web/panel/panel.html");
-/// The management API version this release serves.
-pub(super) const API: &str = "1.0";
+/// The management API version this release serves; apply requires this exact
+/// version. OPS-02 versions its statistics envelope independently.
+pub(super) const API: &str = "1.2";
+/// The one OPS-02 envelope version this listener forwards unchanged.
+const STATS_VERSION: u64 = 1;
 const HTML_MEDIA: &str = "text/html; charset=utf-8";
 const DOCUMENT_PATH: &str = "/panel/";
 const STATUS_PATH: &str = "/panel/api/status";
+const STATS_PATH: &str = "/panel/api/stats";
+const APPLY_PATH: &str = "/panel/api/apply";
+const MAX_APPLY_BODY: usize = 1024;
 
 /// A validated operator credential. Only the environment reference is read at
 /// startup; the value stays in this array and is compared without an early exit.
@@ -70,6 +78,7 @@ fn lower_hex(byte: &u8) -> bool {
 pub struct PanelConfig {
     addr: SocketAddr,
     token: PanelToken,
+    store: Option<ApplyStore>,
 }
 
 impl PanelConfig {
@@ -104,11 +113,20 @@ impl PanelConfig {
             .ok_or("the operator token is not set in the environment")?;
         let token = PanelToken::parse(&value)
             .ok_or("the operator token must be 64 lowercase hex characters")?;
-        Ok(Some(Self { addr, token }))
+        Ok(Some(Self {
+            addr,
+            token,
+            store: ApplyStore::from_startup(config),
+        }))
     }
 
-    pub(super) fn into_parts(self) -> (SocketAddr, PanelToken) {
-        (self.addr, self.token)
+    #[cfg(test)]
+    pub(super) fn fail_next_apply_at_rename(&self) {
+        self.store.as_ref().unwrap().fail_before_rename();
+    }
+
+    pub(super) fn into_parts(self) -> (SocketAddr, PanelToken, Option<ApplyStore>) {
+        (self.addr, self.token, self.store)
     }
 }
 
@@ -128,15 +146,20 @@ pub(super) struct PanelStatus {
     pub context_limit: usize,
     pub slot_limit: usize,
     pub state_budget_mib: usize,
+    pub default_max_tokens: usize,
 }
 
 /// A bound Panel socket. The boot owner binds it beside the inference listener
-/// and serves both under the same shutdown.
+/// and serves both under the same shutdown. The statistics route reads the same
+/// engine the inference listener serves from, through `ChatEngine::engine_stats`,
+/// so one publication feeds both routes without a second collector.
 pub(super) struct PanelServer {
     listener: TcpListener,
     authority: String,
     token: PanelToken,
-    status: String,
+    status: PanelStatus,
+    store: Option<ApplyStore>,
+    engine: Arc<dyn ChatEngine>,
     csp: String,
 }
 
@@ -145,6 +168,8 @@ impl PanelServer {
         addr: SocketAddr,
         token: PanelToken,
         status: PanelStatus,
+        store: Option<ApplyStore>,
+        engine: Arc<dyn ChatEngine>,
     ) -> io::Result<Self> {
         if !addr.ip().is_loopback() {
             return Err(io::Error::new(
@@ -158,7 +183,9 @@ impl PanelServer {
             authority: authority(listener.local_addr()?),
             listener,
             token,
-            status: status_body(&status),
+            status,
+            store,
+            engine,
             csp: content_policy(),
         })
     }
@@ -173,14 +200,29 @@ impl PanelServer {
             authority,
             token,
             status,
+            store,
+            engine,
             csp,
         } = self;
+        let ui_hash = hex(&Sha256::digest(HTML.as_bytes()));
+        // An old tab may outlive a restart that loaded an external edit with
+        // the same YAML revision. Tie its apply request to this boot as well.
+        let edit_epoch = super::next_id("panel_");
+        let panel = PanelView {
+            token: &token,
+            authority: &authority,
+            status: &status,
+            store: store.as_ref(),
+            csp: &csp,
+            ui_hash: &ui_hash,
+            edit_epoch: &edit_epoch,
+        };
         super::accept_loop(
             listener,
             shutdown,
             Some(local_stop),
             "daflash-panel-http",
-            move |socket, stop| serve_connection(socket, &token, &authority, &status, &csp, stop),
+            |socket, stop| serve_connection(socket, &panel, engine.as_ref(), stop),
         )
     }
 }
@@ -194,19 +236,27 @@ fn authority(addr: SocketAddr) -> String {
 
 /// One redacted status snapshot. It reports the effective startup values and the
 /// packaged document identity; it never includes the token or its reference.
-fn status_body(status: &PanelStatus) -> String {
+fn status_body(panel: &PanelView<'_>) -> Value {
+    let status = panel.status;
+    let (revision, cap) = panel.store.map_or(
+        (status.revision, status.default_max_tokens),
+        ApplyStore::snapshot,
+    );
     json!({
         "api": API,
         "source": "builtin",
-        "ui_sha256": hex(&Sha256::digest(HTML.as_bytes())),
-        "revision": status.revision,
+        "ui_sha256": panel.ui_hash,
+        "revision": revision,
+        "base_revision": revision.to_string(),
+        "edit_epoch": panel.edit_epoch,
+        "apply_enabled": panel.store.is_some(),
         "effective": {
             "profiles.context_limit": status.context_limit,
             "slots.limit": status.slot_limit,
             "scheduler.state_budget_mib": status.state_budget_mib,
+            "wire.default_max_tokens": cap,
         },
     })
-    .to_string()
 }
 
 /// A policy that authorizes exactly the packaged document's inline style and
@@ -296,61 +346,211 @@ fn hex(bytes: &[u8]) -> String {
 enum Route {
     Document,
     Status,
+    Stats,
+    Apply,
 }
 
-struct Request<'a> {
-    route: Route,
-    bearer: Option<&'a [u8]>,
+struct PanelView<'a> {
+    token: &'a PanelToken,
+    authority: &'a str,
+    status: &'a PanelStatus,
+    store: Option<&'a ApplyStore>,
+    csp: &'a str,
+    ui_hash: &'a str,
+    edit_epoch: &'a str,
 }
 
 fn serve_connection(
     socket: TcpStream,
-    token: &PanelToken,
-    authority: &str,
-    status: &str,
-    csp: &str,
+    panel: &PanelView<'_>,
+    engine: &dyn ChatEngine,
     stop: &AtomicBool,
 ) -> io::Result<()> {
     let mut conn = Connection::new(socket, stop)?;
-    let head = match conn.read_head() {
-        Ok(head) => head,
+    let (route, body) = match conn.read_panel(|head| parse(head, panel.authority, panel.token)) {
+        Ok(request) => request,
         Err(ReadFailure::Closed) => return Ok(()),
         Err(ReadFailure::Http(error)) => return conn.reject(&error),
     };
-    let request = match parse(&head, authority) {
-        Ok(request) => request,
-        Err(error) if error.status() == 405 => {
-            return conn.reject_with(&error, &[("Allow", "GET")]);
-        }
-        Err(error) => return conn.reject(&error),
-    };
-    match request.route {
+    match route {
         Route::Document => conn.respond(
             200,
             HTML_MEDIA,
             HTML.as_bytes(),
             &[
-                ("Content-Security-Policy", csp),
+                ("Content-Security-Policy", panel.csp),
                 ("Referrer-Policy", "no-referrer"),
                 ("X-Frame-Options", "DENY"),
             ],
         ),
-        Route::Status
-            if request
-                .bearer
-                .is_some_and(|presented| token.matches(presented)) =>
-        {
-            conn.respond(200, "application/json", status.as_bytes(), &[])
-        }
-        Route::Status => conn.reject(&HttpError::new(
-            401,
-            "a valid Bearer token is required",
-            "unauthorized",
-        )),
+        Route::Status => conn.json(200, &status_body(panel)),
+        Route::Stats => match stats_body(engine.engine_stats()) {
+            Ok(body) => conn.respond(200, "application/json", body.as_bytes(), &[]),
+            Err(error) => conn.reject(&error),
+        },
+        Route::Apply => match apply(panel, &body) {
+            Ok(result) => conn.json(200, &result),
+            Err(error) => conn.reject(&error),
+        },
     }
 }
 
-fn parse<'a>(head: &'a [u8], authority: &str) -> Result<Request<'a>, HttpError> {
+/// Decode each member with the existing JSON codec. Parsing the entire object
+/// as a Map first would silently discard duplicate keys on this write route.
+fn apply_fields(body: &[u8]) -> Result<Map<String, Value>, HttpError> {
+    fn trim(bytes: &[u8]) -> &[u8] {
+        let spaces = bytes
+            .iter()
+            .take_while(|&&byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            .count();
+        &bytes[spaces..]
+    }
+
+    fn token(bytes: &mut &[u8]) -> Option<Value> {
+        let mut tokens = serde_json::Deserializer::from_slice(bytes).into_iter::<Value>();
+        let value = tokens.next()?.ok()?;
+        *bytes = trim(&bytes[tokens.byte_offset()..]);
+        Some(value)
+    }
+
+    fn parse(body: &[u8]) -> Option<Map<String, Value>> {
+        let mut bytes = trim(trim(body).strip_prefix(b"{")?);
+        let mut fields = Map::new();
+        loop {
+            let Value::String(key) = token(&mut bytes)? else {
+                return None;
+            };
+            if !matches!(
+                key.as_str(),
+                "api" | "edit_epoch" | "base_revision" | "default_max_tokens"
+            ) {
+                return None;
+            }
+            bytes = trim(bytes.strip_prefix(b":")?);
+            let value = token(&mut bytes)?;
+            if fields.insert(key, value).is_some() {
+                return None;
+            }
+            if let Some(tail) = bytes.strip_prefix(b"}") {
+                return (trim(tail).is_empty() && fields.len() == 4).then_some(fields);
+            }
+            bytes = trim(bytes.strip_prefix(b",")?);
+        }
+    }
+
+    parse(body).ok_or_else(|| {
+        HttpError::invalid(
+            "expected api, edit_epoch, base_revision and default_max_tokens once each",
+        )
+    })
+}
+
+fn config_conflict() -> HttpError {
+    HttpError::new(
+        409,
+        "the Panel boot, YAML revision or file changed; review before applying again",
+        "config_conflict",
+    )
+}
+
+fn apply(panel: &PanelView<'_>, body: &[u8]) -> Result<Value, HttpError> {
+    let input = apply_fields(body)?;
+    let api = input["api"]
+        .as_str()
+        .ok_or_else(|| HttpError::invalid("api must be a string"))?;
+    if api != API {
+        return Err(HttpError::new(
+            409,
+            "reload the Panel before applying",
+            "panel_api_mismatch",
+        ));
+    }
+    // Decimal string: browsers must not round a YAML u64 revision.
+    let base = input["base_revision"]
+        .as_str()
+        .and_then(|text| {
+            text.parse::<u64>()
+                .ok()
+                .filter(|base| base.to_string() == text)
+        })
+        .ok_or_else(|| HttpError::invalid("base_revision must be a canonical decimal string"))?;
+    let epoch = input["edit_epoch"]
+        .as_str()
+        .ok_or_else(|| HttpError::invalid("edit_epoch must be a string"))?;
+    if epoch != panel.edit_epoch {
+        return Err(config_conflict());
+    }
+    let store = panel.store.ok_or_else(|| {
+        HttpError::new(
+            503,
+            "no writable startup file is attached",
+            "apply_unavailable",
+        )
+    })?;
+    let cap = input["default_max_tokens"]
+        .as_u64()
+        .and_then(|cap| usize::try_from(cap).ok())
+        .ok_or_else(|| {
+            HttpError::invalid("default_max_tokens must be an integer from 1 to 4096")
+        })?;
+    let result = store.apply(base, cap).map_err(|error| match error {
+        ApplyError::Invalid => {
+            HttpError::invalid("invalid default_max_tokens or revision exhausted")
+        }
+        ApplyError::Conflict => config_conflict(),
+        ApplyError::Write => HttpError::new(
+            500,
+            "the configuration could not be saved",
+            "config_write_failed",
+        ),
+    })?;
+    let (outcome, revision, cap, durable) = match result {
+        ApplyOutcome::Applied {
+            revision,
+            default_max_tokens,
+            durable,
+        } => ("applied", revision, default_max_tokens, Some(durable)),
+        ApplyOutcome::Unchanged {
+            revision,
+            default_max_tokens,
+            // No sync was attempted, so this is not a new durability assertion.
+        } => ("unchanged", revision, default_max_tokens, None),
+    };
+    Ok(
+        json!({"outcome": outcome, "base_revision": revision.to_string(), "default_max_tokens": cap, "durable": durable}),
+    )
+}
+
+/// The OPS-02 v1 envelope this route forwards, unchanged: the producer's states
+/// and values are preserved, including a numeric zero and an explicitly unknown
+/// `null`. A producer that reports another version, an unknown state or a shape
+/// v1 does not describe answers one static error, so the Panel never relays a
+/// payload it cannot interpret and never discloses it in the rejection.
+fn stats_body(value: Value) -> Result<String, HttpError> {
+    let supported = matches!(
+        value.get("version").and_then(Value::as_u64),
+        Some(STATS_VERSION)
+    ) && value.get("dropped_events").is_some_and(Value::is_u64)
+        && match value.get("status").and_then(Value::as_str) {
+            // `ok` names a measurement, so it carries an image; the other two
+            // states may legitimately have none.
+            Some("ok") => value.get("snapshot").is_some_and(Value::is_object),
+            Some("stale" | "unavailable") => value
+                .get("snapshot")
+                .is_some_and(|snapshot| snapshot.is_object() || snapshot.is_null()),
+            _ => false,
+        };
+    if !supported {
+        return Err(HttpError::new(
+            500,
+            "the engine statistics envelope is not a supported v1 snapshot",
+            "unsupported_stats_version",
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn parse(head: &[u8], authority: &str, token: &PanelToken) -> Result<(Route, usize), HttpError> {
     if head.starts_with(b"\r\n")
         || head
             .iter()
@@ -398,26 +598,47 @@ fn parse<'a>(head: &'a [u8], authority: &str) -> Result<Request<'a>, HttpError> 
     if one_header(req.headers, "transfer-encoding")?.is_some() {
         return Err(HttpError::invalid("Transfer-Encoding is not supported"));
     }
-    if one_header(req.headers, "content-length")?.is_some_and(|value| value != b"0") {
-        return Err(HttpError::invalid("this route takes no request body"));
+    if one_header(req.headers, "expect")?.is_some() {
+        return Err(HttpError::new(
+            417,
+            "Expect is not supported",
+            "unsupported_expectation",
+        ));
     }
     let route = match req.path.unwrap_or_default() {
         DOCUMENT_PATH => Route::Document,
         STATUS_PATH => Route::Status,
+        STATS_PATH => Route::Stats,
+        APPLY_PATH => Route::Apply,
         _ => return Err(HttpError::new(404, "route not found", "not_found")),
     };
-    if req.method != Some("GET") {
+    let method = if route == Route::Apply { "POST" } else { "GET" };
+    if req.method != Some(method) {
         return Err(HttpError::new(
             405,
-            "this route requires GET",
+            "method not allowed on this route",
             "method_not_allowed",
+        )
+        .allowing(method));
+    }
+    let length = if route == Route::Apply {
+        json_body_length(req.headers, MAX_APPLY_BODY, "apply body exceeds 1 KiB")?
+    } else {
+        if one_header(req.headers, "content-length")?.is_some_and(|value| value != b"0") {
+            return Err(HttpError::invalid("this route takes no request body"));
+        }
+        0
+    };
+    if route != Route::Document
+        && !bearer(req.headers).is_some_and(|presented| token.matches(presented))
+    {
+        return Err(HttpError::new(
+            401,
+            "a valid Bearer token is required",
+            "unauthorized",
         ));
     }
-    let bearer = match route {
-        Route::Status => bearer(req.headers),
-        Route::Document => None,
-    };
-    Ok(Request { route, bearer })
+    Ok((route, length))
 }
 
 /// Exactly one `Authorization: Bearer <token>` header, or nothing. A duplicate,
