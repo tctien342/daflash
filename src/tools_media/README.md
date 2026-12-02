@@ -1,6 +1,10 @@
-# Private call assembly and execution
+# Tool-call frames and execution fixtures
 
-This fixture-only module covers private frame assembly, mini-tool execution and journal replay ([AUX-01–04](../../modules/tools-media/README.md)). It is linked only by the library test target and does not register a serving capability.
+`ToolCallFrame` assembles one QFN client tool call for Chat Completions ([API-01](../../modules/protocols/README.md)). Serving opens and closes the frame only on the pinned tool marker IDs after the CPU step succeeds. The parser holds at most 8 KiB, validates UTF-8 and checks the completed frame against the advertised definitions. It never executes the call, and ordinary tokens that spell a frame marker do not open a frame.
+
+## Private mini-tool fixtures
+
+Private frame assembly, mini-tool execution and journal replay ([AUX-01–04](../../modules/tools-media/README.md)) remain test-only. They share the bounded UTF-8 collector with the client frame parser but do not register a serving capability.
 
 A single request owner holds `Journal`. `apply` accepts already classified `PrivateFrame`s addressed by `CallKey` (epoch and call ID). The upstream slot and grammar must establish provenance and classify private markers separately from public text and client tool calls. The journal does not scan text for markers or verify slot commitment itself. Rejected and speculative frames, and frames from any noncurrent epoch, cannot change its state. `advance_epoch` retires the old scope; it is not recovery or replay across generations.
 
@@ -24,4 +28,4 @@ The order is the contract. A reservation is synced before the effect may run, an
 
 Settings and scratchpad contents stay in memory; only the outcomes that refer to them are recorded. The retained file is the whole record: entries are neither compacted nor deleted, so a session's history grows with its replays.
 
-Run `CARGO_BUILD_JOBS=1 cargo test --offline --locked --lib tools_media::`. Slot/grammar and template wiring, provider serialization, media encoding and compaction are outside this fixture slice.
+Run `cargo test --offline --locked --lib tools_media::` for frame and journal tests and `cargo test --offline --locked --lib wire::chat` for the client tool binding. Automatic mini-tool wiring, media encoding and journal compaction are outside this slice.

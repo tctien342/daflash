@@ -1,29 +1,31 @@
+//! The fixture's strict JSON-object argument grammar.
 use super::Rejection;
+use super::text::{Bounds, Collector};
 use sha2::{Digest, Sha256};
 
 pub(super) const MAX_ARGUMENT_BYTES: usize = 4096;
 
-#[derive(Default)]
 pub(super) struct Arguments {
-    bytes: Vec<u8>,
-    valid_utf8_len: usize,
+    text: Collector,
     seen_object_start: bool,
+}
+
+impl Default for Arguments {
+    fn default() -> Self {
+        Self {
+            text: Collector::new(MAX_ARGUMENT_BYTES),
+            seen_object_start: false,
+        }
+    }
 }
 
 impl Arguments {
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<(), Rejection> {
-        if chunk.len() > MAX_ARGUMENT_BYTES - self.bytes.len() {
-            return Err(Rejection::ArgumentLimit);
-        }
-        self.bytes.extend_from_slice(chunk);
-        // Only recheck the incomplete UTF-8 tail (at most 3 bytes) and new bytes.
-        match std::str::from_utf8(&self.bytes[self.valid_utf8_len..]) {
-            Ok(_) => self.valid_utf8_len = self.bytes.len(),
-            Err(error) if error.error_len().is_none() => {
-                self.valid_utf8_len += error.valid_up_to();
-            }
-            Err(_) => return Err(Rejection::InvalidUtf8),
-        }
+        self.text.push(chunk).map_err(|bounds| match bounds {
+            Bounds::TooLarge => Rejection::ArgumentLimit,
+            Bounds::InvalidUtf8 => Rejection::InvalidUtf8,
+        })?;
+        // JSON-object validation stays here: frame syntax never shares this shape.
         if !self.seen_object_start
             && let Some(first) = chunk
                 .iter()
@@ -38,13 +40,11 @@ impl Arguments {
     }
 
     pub(super) fn finish(self) -> Result<[u8; 32], Rejection> {
-        if self.valid_utf8_len != self.bytes.len() {
-            return Err(Rejection::InvalidUtf8);
-        }
+        let bytes = self.text.finish().map_err(|_| Rejection::InvalidUtf8)?;
         // Parse once, after the explicit end marker. The byte cap and serde_json's
         // default recursion limit bound this work. No parsed values escape.
-        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&self.bytes)
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes)
             .map_err(|_| Rejection::InvalidJson)?;
-        Ok(Sha256::digest(&self.bytes).into())
+        Ok(Sha256::digest(&bytes).into())
     }
 }

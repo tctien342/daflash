@@ -1,26 +1,45 @@
-//! Internal consumer of private frames already classified by the slot and grammar.
+//! Private tool frames: the client call frame grammar (AUX-01) and the
+//! fixture-only mini-tool pipeline (AUX-01–04).
+mod frames;
+mod text;
+
+/// The XML frame grammar over one generation's bytes, for the serving caller.
+pub(crate) use frames::{BOUNDARY_TAGS, ToolCallFrame};
+
+#[cfg(test)]
 mod arguments;
+#[cfg(test)]
 mod calculator;
+#[cfg(test)]
 mod datetime;
+#[cfg(test)]
 mod execution;
 #[cfg(test)]
 mod execution_tests;
+#[cfg(test)]
 mod helpers;
+#[cfg(test)]
 mod journal;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
 use self::arguments::Arguments;
+#[cfg(test)]
 use std::collections::{BTreeMap, btree_map::Entry as MapEntry};
 
+#[cfg(test)]
 const MAX_CALLS: usize = 8;
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Epoch(pub(super) u64);
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct CallId(pub(super) u64);
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CallKey {
     pub(super) epoch: Epoch,
@@ -28,6 +47,7 @@ pub(super) struct CallKey {
 }
 
 /// The owner supplies provenance from the checked commit path, never from text.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Provenance {
     Speculative,
@@ -36,6 +56,7 @@ pub(super) enum Provenance {
 }
 
 /// These markers come from a private grammar, not from scanning public text.
+#[cfg(test)]
 pub(super) enum PrivateFrame<'a> {
     Begin,
     Arguments(&'a [u8]),
@@ -44,11 +65,13 @@ pub(super) enum PrivateFrame<'a> {
     Cancel,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FixtureResult {
     Accepted,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Rejection {
     Uncommitted,
@@ -62,11 +85,13 @@ pub(super) enum Rejection {
     InvalidJson,
 }
 
+#[cfg(test)]
 struct Completion {
     argument_digest: [u8; 32],
     result: FixtureResult,
 }
 
+#[cfg(test)]
 enum Entry {
     Pending(Arguments),
     Completed(Completion),
@@ -75,11 +100,13 @@ enum Entry {
 }
 
 /// A single writer owns this journal for one request. No I/O or dispatch.
+#[cfg(test)]
 pub(super) struct Journal {
     epoch: Epoch,
     calls: BTreeMap<CallId, Entry>,
 }
 
+#[cfg(test)]
 impl Journal {
     pub(super) fn new(epoch: Epoch) -> Self {
         Self {
