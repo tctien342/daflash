@@ -3,8 +3,13 @@
 mod activation;
 mod ggml_tables;
 pub(crate) mod q5_linked;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod simd;
 
 pub use activation::{ActivationError, PreparedInput, prepare_projection_input};
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use simd::avx2_available;
 
 use crate::manifest::DType;
 use ggml_tables::{IQ2S_GRID, IQ3XXS_GRID};

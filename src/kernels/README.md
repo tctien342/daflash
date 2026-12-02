@@ -55,7 +55,9 @@ sum. Q6_K applies the -32 code offset to paired 16-lane activation sums.
 F32 follows the pinned four eight-lane fused accumulators, horizontal reduction,
 and scalar tail. Other prepared dots accumulate in row order in f32. The CPU
 graph chooses prepared operands for supported packed projections; the raw
-`decode_row` and `dot_row` entry points are unchanged.
+`decode_row` and `dot_row` entry points are unchanged. The [SIMD registry](simd/README.md)
+can select ISA-specific prepared dots; the same activation representation is
+used for all leaves and the portable fallback.
 
 | Stored weight types | Prepared type | Conversion |
 |---|---|---|

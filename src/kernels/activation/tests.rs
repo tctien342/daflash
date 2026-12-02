@@ -2,6 +2,55 @@ use super::*;
 
 mod replay;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn prepared_dispatch_checks_extent_and_respects_isa_masks() {
+    use crate::kernels::simd;
+
+    for dtype in [
+        DType::IQ2S,
+        DType::IQ3XXS,
+        DType::IQ4NL,
+        DType::IQ4XS,
+        DType::Q2_0,
+        DType::Q5_0,
+        DType::Q6K,
+        DType::Q8_0,
+        DType::BF16,
+        DType::F32,
+    ] {
+        let mut input = vec![1.0; 256];
+        input[3] = -0.125;
+        let row = vec![0; dtype.row_bytes(256).unwrap()];
+        let mut prepared = prepare_projection_input(dtype, &input)
+            .unwrap()
+            .into_owned();
+        let scalar = prepared.dot_row_scalar(&row).unwrap().to_bits();
+        let entries = simd_entries;
+        let before = entries();
+        assert!(matches!(
+            prepared.dot_row(&row[1..]),
+            Err(KernelError::PackedLength { .. })
+        ));
+        assert_eq!(entries(), before);
+        let enabled = simd::select(dtype).is_some();
+        assert_eq!(prepared.dot_row(&row).unwrap().to_bits(), scalar);
+        assert_eq!(entries(), before + usize::from(enabled), "{dtype:?}");
+        for (avx2, fma) in [(false, true), (true, false)] {
+            prepared.leaf = simd::select_masked(dtype, avx2, fma);
+            let expect_leaf =
+                avx2 && enabled && !matches!(dtype, DType::Q6K | DType::Q8_0 | DType::F32);
+            let before = entries();
+            assert_eq!(
+                prepared.dot_row(&row).unwrap().to_bits(),
+                scalar,
+                "{dtype:?}"
+            );
+            assert_eq!(entries(), before + usize::from(expect_leaf), "{dtype:?}");
+        }
+    }
+}
+
 fn encoded<'a>(prepared: &'a PreparedInput<'_>) -> &'a [u8] {
     match &prepared.values {
         Values::Bf16(bytes) | Values::Q8_0(bytes) | Values::Q8K(bytes) => bytes,

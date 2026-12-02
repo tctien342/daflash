@@ -60,6 +60,8 @@ pub struct PreparedInput<'a> {
     dtype: DType,
     width: usize,
     values: Values<'a>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    leaf: Option<super::simd::Leaf>,
 }
 
 #[derive(Debug)]
@@ -110,10 +112,21 @@ pub fn prepare_projection_input(
         dtype,
         width,
         values,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        leaf: super::simd::select(dtype),
     })
 }
 
 impl PreparedInput<'_> {
+    /// Borrow the bytes the production encoder supplied to a packed leaf.
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn prepared_bytes(&self) -> Option<&[u8]> {
+        match &self.values {
+            Values::Bf16(bytes) | Values::Q8_0(bytes) | Values::Q8K(bytes) => Some(bytes),
+            Values::F32(_) => None,
+        }
+    }
+
     /// Let an owned row job retain this input. Quantized blocks move without a copy.
     pub(crate) fn into_owned(self) -> PreparedInput<'static> {
         let values = match self.values {
@@ -126,6 +139,8 @@ impl PreparedInput<'_> {
             dtype: self.dtype,
             width: self.width,
             values,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            leaf: self.leaf,
         }
     }
 
@@ -134,6 +149,31 @@ impl PreparedInput<'_> {
     /// Expands prepared values during the dot, with no allocation or
     /// requantization. F32, Q8_0 and Q6_K use pinned Broadwell lane ordering.
     pub fn dot_row(&self, packed: &[u8]) -> Result<f32, KernelError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(leaf) = self.leaf {
+            check_row(self.dtype, packed, self.width)?;
+            #[cfg(test)]
+            SIMD_ENTRIES.with(|entries| entries.set(entries.get() + 1));
+            use super::simd::Leaf;
+            // Safety: the registry checked the leaf's ISA, select() binds it to
+            // the dtype, check_row proves the complete weight extent, and the
+            // private encoder provided the matching input blocks for that width.
+            return Ok(unsafe {
+                match (leaf, &self.values) {
+                    (Leaf::Float(dot), Values::F32(input)) => dot(packed, input),
+                    (
+                        Leaf::Packed(dot),
+                        Values::Bf16(bytes) | Values::Q8_0(bytes) | Values::Q8K(bytes),
+                    ) => dot(packed, bytes),
+                    _ => unreachable!("prepared projection leaf and input kind differ"),
+                }
+            });
+        }
+        self.dot_row_scalar(packed)
+    }
+
+    // Keep the portable implementation available as an independent test oracle.
+    pub(super) fn dot_row_scalar(&self, packed: &[u8]) -> Result<f32, KernelError> {
         match &self.values {
             Values::F32(input) => f32_lane_dot(input, packed, self.width),
             Values::Bf16(bytes) => self.dot(
@@ -171,6 +211,16 @@ impl PreparedInput<'_> {
         })?;
         Ok(sum)
     }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+std::thread_local! {
+    static SIMD_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(super) fn simd_entries() -> usize {
+    SIMD_ENTRIES.with(std::cell::Cell::get)
 }
 
 fn dequant_quants(scale: f32, quants: &[u8]) -> impl Iterator<Item = f32> + '_ {
