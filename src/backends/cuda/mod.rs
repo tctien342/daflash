@@ -16,7 +16,49 @@ use self::{
 use crate::{loader::TensorView, manifest::DType, pack::QfnPack};
 use std::path::Path;
 
-pub(crate) use q5_plane::{QsaDevice, QsaKernel};
+pub(crate) use q5_plane::{GdnDevice, QsaDevice, QsaKernel};
+
+/// The eval owner's explicit placement. No CPU or serving caller probes here.
+pub(crate) fn mixer_cards(with_experts: bool) -> Result<Vec<[u8; 16]>, String> {
+    let cards = q5_plane::discover()?;
+    let expected = if with_experts { 2 } else { 1 };
+    if cards.len() != expected {
+        return Err(format!(
+            "CUDA mixer eval needs {expected} visible SM120 device(s); set CUDA_VISIBLE_DEVICES"
+        ));
+    }
+    Ok(cards)
+}
+
+pub(crate) fn open_gdn(
+    pack: &QfnPack,
+    cubin: &Path,
+    all: bool,
+    uuid: [u8; 16],
+) -> Result<GdnDevice, String> {
+    let gdn = GdnDevice::open(cubin, uuid, pack, all)?;
+    let uuid: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
+    println!("gpu_gdn layers={} uuid={uuid}", gdn.stats().layers);
+    Ok(gdn)
+}
+
+pub(crate) fn finish_gdn(device: GdnDevice) -> Result<(), String> {
+    let s = device.stats();
+    println!(
+        "gpu_gdn layers={} committed={} prepared_layers={} launches={} weights_bytes={} state_bytes={} scratch_bytes={} free_bytes={} h2d_bytes={} d2h_bytes={}",
+        s.layers,
+        device.committed(),
+        s.prepared_layers,
+        s.launches,
+        s.weights_bytes,
+        s.state_bytes,
+        s.scratch_bytes,
+        s.free_bytes,
+        s.h2d_bytes,
+        s.d2h_bytes,
+    );
+    device.close()
+}
 
 pub(crate) const QSA_LAYER: usize = 3;
 
@@ -25,14 +67,26 @@ pub(crate) fn open_qsa(
     cubin: &Path,
     tokens: usize,
     kernel: QsaKernel,
+    all: bool,
+    uuid: [u8; 16],
 ) -> Result<QsaDevice, String> {
     use crate::model::Attention;
     let config = &pack.schema().config;
     let q = &config.qsa;
-    if config.layers.get(QSA_LAYER)
-        != Some(&Attention::Qsa {
-            compression_ratio: 4,
+    let layers: Vec<_> = config
+        .layers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, kind)| {
+            (*kind
+                == Attention::Qsa {
+                    compression_ratio: 4,
+                }
+                && (all || i == QSA_LAYER))
+                .then_some(i)
         })
+        .collect();
+    if layers.len() != if all { 12 } else { 1 }
         || (
             q.head_count,
             q.kv_head_count,
@@ -43,25 +97,28 @@ pub(crate) fn open_qsa(
         || tokens == 0
         || tokens as u64 > config.context_length
     {
-        return Err("unsupported layer-3 GPU QSA geometry or token capacity".into());
+        return Err("unsupported GPU QSA layers, geometry or token capacity".into());
     }
-    let uuids = q5_plane::discover()?;
-    let [uuid] = uuids.as_slice() else {
-        return Err(
-            "GPU QSA eval requires exactly one visible SM120 device; set CUDA_VISIBLE_DEVICES"
-                .into(),
-        );
-    };
-    let qsa = QsaDevice::open(cubin, *uuid, tokens, kernel)?;
+    let qsa = QsaDevice::open_layers(cubin, uuid, tokens, kernel, &layers)?;
     let uuid: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
-    println!("gpu_qsa layer={QSA_LAYER} uuid={uuid} preset={kernel:?}");
+    let scope = qsa_scope(&qsa);
+    println!("gpu_qsa {scope} uuid={uuid} preset={kernel:?}");
+
     Ok(qsa)
+}
+
+fn qsa_scope(device: &QsaDevice) -> String {
+    match device.layer_count() {
+        1 => format!("layer={QSA_LAYER}"),
+        n => format!("layers={n}"),
+    }
 }
 
 pub(crate) fn finish_qsa(device: QsaDevice) -> Result<(), String> {
     let s = device.stats();
+    let scope = qsa_scope(&device);
     println!(
-        "gpu_qsa layer={QSA_LAYER} committed={} launches={} kv_h2d_bytes={} h2d_bytes={} d2h_bytes={} kv_capacity_bytes={} scratch_bytes={}",
+        "gpu_qsa {scope} committed={} launches={} kv_h2d_bytes={} h2d_bytes={} d2h_bytes={} kv_capacity_bytes={} scratch_bytes={}",
         device.committed(),
         s.launches,
         s.kv_h2d_bytes,
@@ -162,6 +219,16 @@ impl<'pack> GpuExperts<'pack> {
     /// Load CUDA only on explicit opt-in. One failed device does not disable
     /// another; absence of every supported device is an explicit setup error.
     pub fn open(pack: &'pack QfnPack, cubin: &Path) -> Result<Self, String> {
+        let uuids = FfnDevice::discover()?;
+        Self::open_cards(pack, cubin, &uuids, false)
+    }
+
+    pub(crate) fn open_cards(
+        pack: &'pack QfnPack,
+        cubin: &Path,
+        uuids: &[[u8; 16]],
+        require_pair: bool,
+    ) -> Result<Self, String> {
         let layers = (0..pack.schema().config.layers.len())
             .map(|layer| {
                 Ok((
@@ -170,7 +237,6 @@ impl<'pack> GpuExperts<'pack> {
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let uuids = FfnDevice::discover()?;
         let cards = std::array::from_fn(|i| {
             let uuid = *uuids.get(i)?;
             match FfnDevice::open(cubin, uuid) {
@@ -188,6 +254,9 @@ impl<'pack> GpuExperts<'pack> {
                 }
             }
         });
+        if require_pair && cards.iter().any(Option::is_none) {
+            return Err("combined CUDA eval requires both expert caches to open".into());
+        }
         if cards.iter().all(Option::is_none) {
             return Err(
                 "--gpu-experts requires a usable CUDA SM120 device and expert cubin".into(),

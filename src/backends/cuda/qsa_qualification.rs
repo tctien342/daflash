@@ -276,6 +276,99 @@ fn run_poison(cubin: &Path, uuid: [u8; 16], dir: &Path, kernel: QsaKernel) {
     println!("qsa_rejection preset={kernel:?} reason=future_cell before_staging=true");
 }
 
+/// Exercise one shared workspace with a different K/V history per layer.
+#[test]
+#[ignore = "requires one leased SM120 and verified twelve-layer QSA fixtures"]
+fn qfn_all_qsa_sm120() {
+    let env = |key| PathBuf::from(std::env::var_os(key).unwrap());
+    let cubin = env("DAFLASH_QSA_CUBIN");
+    let root = env("DAFLASH_QSA_ALL_FIXTURES");
+    let uuids = discover().unwrap();
+    let &[uuid] = uuids.as_slice() else {
+        panic!("select one leased SM120");
+    };
+    let layers: Vec<_> = (3..48).step_by(4).collect();
+    let cases: Vec<_> = layers
+        .iter()
+        .map(|layer| {
+            [8, 9].map(|pos| {
+                let folder = root.join(format!("gcc-l{layer}-p{pos}"));
+                let oracle: Vec<_> = words(&folder.join("trace-pregate.f32le"))
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect();
+                (Case::load(&folder), oracle)
+            })
+        })
+        .collect();
+    for [(p8, _), (p9, _)] in &cases {
+        assert_eq!(p8.tokens(), 9);
+        assert_eq!(p9.tokens(), 10);
+        assert_eq!(p8.keys, p9.keys[..9 * KV_WORDS]);
+        assert_eq!(p8.values, p9.values[..9 * KV_WORDS]);
+        assert_eq!(p8.selected, (0..9).collect::<Vec<_>>());
+        assert_eq!(p9.selected, (0..10).collect::<Vec<_>>());
+    }
+    for kernel in [QsaKernel::Ordinary, QsaKernel::Online] {
+        // Reserve two pages, so the first ten logical cells are not at the
+        // start of the physical arena. Exercise cross-layer interference.
+        let mut device = QsaDevice::open_layers(&cubin, uuid, 2 * PAGE, kernel, &layers).unwrap();
+        let mut retry_count = 0;
+        for pos in 0..10 {
+            for (i, (&layer, witness)) in layers.iter().zip(&cases).enumerate() {
+                let reference = if pos == 9 { &witness[1] } else { &witness[0] };
+                let (case, oracle) = reference;
+                let (k, v) = case.kv(pos);
+                let ids = dense_prefix(pos + 1);
+                assert!(!device.ready(pos));
+                if pos == 8 && i == 0 {
+                    let junk = [4.0; KV_WORDS];
+                    device
+                        .prepare_layer(layer, pos, &case.query, k, &junk, &ids)
+                        .unwrap();
+                    assert!(!device.ready(pos));
+                    let before = device.stats();
+                    assert!(
+                        device
+                            .prepare_layer(layer, pos + 1, &case.query, k, v, &ids)
+                            .is_err()
+                    );
+                    assert_eq!(before, device.stats());
+                    retry_count += 1;
+                }
+                let y = device
+                    .prepare_layer(layer, pos, &case.query, k, v, &ids)
+                    .unwrap();
+                if pos >= 8 {
+                    assert_eq!(ids, case.selected);
+                    let (f64_rel, _) = compare(&y, &case.reference);
+                    let (gcc_rel, _) = compare(&y, oracle);
+                    println!(
+                        "qsa_all layer={layer} pos={pos} preset={kernel:?} f64_rel_l2={f64_rel:.10e} gcc_rel_l2={gcc_rel:.10e}"
+                    );
+                }
+                assert_eq!(device.committed(), pos);
+            }
+            assert!(device.ready(pos));
+            device.commit(pos);
+            assert_eq!(device.committed(), pos + 1);
+            assert!(!device.ready(pos));
+        }
+        let counts = device.stats();
+        let launches = layers.len() * 10 + retry_count;
+        assert_eq!(counts.launches, launches as u64);
+        assert_eq!(counts.kv_h2d_bytes, (launches * KV_BYTES) as u64);
+        assert_eq!(
+            counts.kv_capacity_bytes,
+            (layers.len() * 2 * PAGE * KV_BYTES) as u64
+        );
+        device.close().unwrap();
+        println!(
+            "qsa_all complete preset={kernel:?} layers=12 frontier=10 launches={launches} retry=true"
+        );
+    }
+}
+
 fn prepare_suffix(device: &mut QsaDevice, case: &Case, first: usize) -> Vec<Vec<f32>> {
     (first..case.tokens())
         .map(|pos| {

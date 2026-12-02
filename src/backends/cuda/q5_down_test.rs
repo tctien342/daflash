@@ -20,13 +20,15 @@ use daflash::{
     kernels::{self, dot_row},
     loader::VerifiedShard,
     manifest::{self, DType},
+    model, pack,
 };
 
 #[path = "q5_plane.rs"]
 mod q5_plane;
 
 // The test target compiles the real inventory path module instead of a fork of
-// it; `crate::{kernels,manifest}` above are the imports it resolves through.
+// it. Its CUDA siblings also see the library's pack and schema through the
+// imports above.
 #[allow(dead_code)]
 #[path = "../mod.rs"]
 mod backends;

@@ -129,6 +129,39 @@ verification, hot preload, and output comparisons are not timed. The
 restaged case measures weight copies, not cold CUDA startup. No CPU
 graph integration, batching, peer transfers, or overlap is exercised.
 
+## GDN eval on one SM120 (KER-03 / KER-04)
+
+`DAFLASH_GDN_CUBIN` selects the trusted SM120 image for explicit-token eval.
+`DAFLASH_GDN_LAYERS=layer0` (default) selects the first GDN layer; `all`
+selects the pinned graph's 36 GDN layers. These are temporary development
+switches. Runtime must replace them with explicit configuration before
+serving. GDN may run with QSA and `--gpu-experts` in a partial-offload eval;
+CPU-only remains the default.
+
+One context uploads each enabled layer's original Q6_K or Q8_0 QKV/gate
+weights, F32 alpha/beta weights, Q8_0 output weights and F32 constants. The
+CUDA projections use the pinned CPU activation formats and lane order.
+The GDN matrix and three oldest-first conv taps remain on the card: two
+banks per layer, with only the private bank writable during prepare. The
+CPU supplies one mixed 2,560-element row and receives one projected row
+plus numeric status; neither bank transfers during decode. The graph
+publishes QSA, GDN and CPU frontiers after the whole token succeeds. A failed
+submission retires the device context, not a CPU retry using stale state.
+
+```sh
+nvcc --cubin --gpu-architecture=sm_120 --std=c++17 --fmad=false --ftz=false \
+  --prec-div=true --prec-sqrt=true --Werror all-warnings \
+  src/backends/cuda/gdn.cu -o "$SCRATCH/gdn.cubin"
+```
+
+Under the approved GPU lease, expose exactly one SM120 by UUID. For the
+ignored `qfn_gdn_sm120` test set `DAFLASH_GDN_PACK` to the original pack and
+`DAFLASH_GDN_ORACLE` to the GCC/F32 `index.tsv`/`acts.f32le` trace directory.
+It authenticates the pack and checks p8 projections, recurrence and p9
+publication, including an abandoned token and bitwise retry. Set `all`
+to run the all-layer check after the layer-0 check passes. State reads and
+seeding used by this fixture are not available to eval or serving.
+
 ## Whole-model eval with GPU experts
 
 On Linux x86-64, build the SM120 cubin as above and pass its path in
@@ -157,12 +190,12 @@ The optional eval session reports per-card request, hit, miss, eviction,
 transfer and memory counters. The VRAM budget is free memory after setup
 less 1 GiB. The CPU-only eval and serving paths do not initialize CUDA.
 
-## Layer-3 selected F32 QSA eval
+## Selected F32 QSA eval
 
 `DAFLASH_QSA_CUBIN` is a temporary, eval-only development seam. Before
 GPU QSA reaches serving, Runtime must replace it with explicit configuration.
-Unset leaves eval unchanged. It is separate from `--gpu-experts` and requires
-exactly one visible SM120 GPU. On Linux x86-64, under that card's lease:
+Unset leaves eval unchanged. Standalone mixer eval requires exactly one
+visible SM120 GPU. On Linux x86-64, under that card's lease:
 
 ```sh
 nvcc --cubin --gpu-architecture=sm_120 --fmad=false --ftz=false \
@@ -176,14 +209,17 @@ CUDA_VISIBLE_DEVICES="$LEASED_UUID" DAFLASH_QSA_CUBIN="$SCRATCH/qsa_selected_f32
 `DAFLASH_QSA_KERNEL` accepts `ordinary` (default) and `online`. Use a
 trusted, matching cubin. CPU still projects, applies Q/K norm and RoPE,
 selects complete pools and the causal tail, and applies the context gate and
-output projection. Only the selected layer-3 pre-gate context uses CUDA.
+output projection. Only the selected pre-gate context uses CUDA. Set
+`DAFLASH_QSA_LAYERS=all` to enable all twelve pinned QSA layers; the default
+`layer3` retains the single-layer fixture. Layers have separate K/V spans
+and cursors but use one context and one synchronous workspace.
 
-One eval owns the device K/V arena and the CPU's selector state. Each
+One eval owns the device K/V arenas and the CPU's selector state. Each
 step stages one new K/V cell and synchronously reads the context; it never
 reuploads the committed prefix. The append is private until the entire
 token, including logits, succeeds. A retry on a healthy context overwrites
 only that private cell. Errors terminate the opted-in eval without CPU K/V
-fallback; no CPU copy of committed layer-3 K/V is kept. The temporary route
+fallback; no CPU copy of committed device K/V is kept. The temporary route
 does not expose checkpoints or GPU QSA state to serving. Exit counters
 report committed length, launches, transfer payloads and device allocation
 sizes; scratch excludes the K/V arena and the Driver's own allocations.
@@ -194,6 +230,23 @@ private-append rollback and long noncontiguous selection. It needs
 `DAFLASH_QSA_FIXTURES`, the cubin and one leased card. The reported prepare
 medians include staging, launch, synchronization and readback; they are
 neither kernel-only nor model throughput measurements.
+
+`qfn_all_qsa_sm120` uses `DAFLASH_QSA_ALL_FIXTURES` with p8/p9 operands for
+all twelve layers. It interleaves their appends and verifies that the
+collective frontier does not advance until all layers are ready.
+
+## Partial offload with the two-card expert cache
+
+Set the three cubin paths, `DAFLASH_QSA_LAYERS=all`,
+`DAFLASH_GDN_LAYERS=all`, and pass `--gpu-experts`. Expose two leased
+SM120 UUIDs in explicit order. The first card owns all QSA K/V and GDN
+state; both cards serve the existing per-card expert cache. The caches
+open after the mixers, so their initial free-memory budgets reflect
+fixed state and weights. Token commit checks both mixer frontiers first.
+Neither CPU-only eval nor serving changes. CPU retains its expert miss
+path and its QSA projections, indexer and gate, along with the embedding,
+HC, PLE, normalization, head and routing. This does not enable full
+GPU decode or rebalance state between cards.
 
 ## Q8_0 packed row compile-only candidate
 

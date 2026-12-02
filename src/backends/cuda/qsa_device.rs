@@ -1,12 +1,15 @@
-//! M8: one pinned QSA layer on one approved card.
+//! M8/M10: the selected QSA layers of one evaluation on one approved card.
 //!
-//! This is the device half of the pinned QSA layer: the owner keeps the
+//! This is the device half of QSA selected attention: the owner keeps the
 //! selector, the gate, the output projection and the logical token numbering;
-//! this module owns the card, the arena, the physical map and the launch, and
-//! returns the pre-gate context as f32. It opens one UUID the driver reports as
-//! SM120, loads the caller's cubin, resolves both entries and allocates every
-//! span the layer needs once, so `prepare` is staging, one launch and two
-//! copies.
+//! this module owns the card, the arena pair of every served layer, the
+//! physical map and the launch, and returns the pre-gate context as f32. It
+//! opens one UUID the driver reports as SM120, loads the caller's cubin,
+//! resolves both entries and allocates every span this session needs once: one
+//! shared scratch set and one K/V arena pair per managed layer, so
+//! `prepare_layer` is staging, one launch and two copies with no allocation on
+//! the token path. `open` and `prepare` are the single-layer M8 entry points;
+//! that session serves layer 3 alone.
 //!
 //! **Arena and map.** The caller's requested eval length sizes a compact arena
 //! of whole pages (16 cells), rounded up and capped at the native context
@@ -18,14 +21,25 @@
 //! K/V mirror: once a cell is committed only the device holds it, and the only
 //! bytes that leave the card are the status words and the context.
 //!
-//! **Staging and publication.** `prepare(pos, ..)` writes exactly one new cell
-//! of K and V (2 + 2 heads) and the query row, uploads the row and cell
-//! descriptors and launches; the written cell is uncommitted until `commit`.
-//! A retry at the same position overwrites that same append, so no failure path
-//! needs an abort, and a committed position is never written again: the map,
-//! the peak amplitudes and the cursor move only forward. `commit(pos)` is a
-//! cursor assignment — it issues no device call — so publication cannot fail
-//! after a successful `prepare`. No step uploads the prefix again.
+//! **Staging and publication.** `prepare_layer(layer, pos, ..)` writes exactly
+//! one new cell of K and V (2 + 2 heads) into that layer's own arenas and the
+//! query row into the shared scratch, uploads the row and cell descriptors and
+//! launches; the written cell is uncommitted until `commit`. A retry at the same
+//! position overwrites that same append, so no failure path needs an abort, and
+//! a committed position is never written again: the map, the peak amplitudes
+//! and the cursor move only forward. Publication is collective — `ready(pos)`
+//! holds only when every managed layer staged `pos`, and `commit(pos)` moves
+//! every cursor in one step that issues no device call — so a token is either
+//! public for the whole schedule or for none of it, and publication cannot fail
+//! after a successful prepare. No step uploads the prefix again.
+//!
+//! **One scratch, disjoint banks.** The query row, context row, score span,
+//! status span and descriptor span are allocated once and shared by every
+//! layer, so the fixed scratch does not grow with the schedule; each layer owns
+//! its own K and V arenas and its own amplitude peaks, so no layer can reach
+//! another's cells and a guard covers only the cells that layer reads. Stats
+//! aggregate the session: the KV capacity counts every layer's two arenas, and
+//! byte counts and launches add up across layers.
 //!
 //! **Checked spans.** Extents are the real ones (arena cells, row count, cell
 //! count) and both the Rust side and the entry check them; amplitudes are this
@@ -43,8 +57,8 @@
 use super::{
     CAPABILITY_MAJOR, CAPABILITY_MINOR, CU_LAUNCH_PARAM_BUFFER_POINTER,
     CU_LAUNCH_PARAM_BUFFER_SIZE, CUDA_SUCCESS, CUcontext, CUdevice, CUdeviceptr, CUfunction,
-    CUmodule, Driver, MAX_DEVICES, REQUIRED_SM, allocate, check, device_handle, load,
-    no_foreign_context, scoped,
+    CUmodule, Driver, HEADROOM, MAX_DEVICES, REQUIRED_SM, allocate, check, device_handle,
+    free_bytes, load, no_foreign_context, scoped,
 };
 use libc::{c_int, c_uint, c_void, size_t};
 use std::{
@@ -70,6 +84,8 @@ const MAX_SELECTED: usize = POOL * MAX_POOLS + POOL - 1;
 const PAGE: usize = 16;
 /// The native context length in cells, the arena's structural bound.
 const MAX_ARENA_CELLS: usize = 262144;
+/// The layer the single-layer `open`/`prepare` entry points serve.
+const LEGACY_LAYER: usize = 3;
 /// The largest magnitude this f32 pipeline may read without an overflow the
 /// guards could not report, and the smallest per-call limit (an all-zero
 /// operand still needs a positive guard).
@@ -246,6 +262,96 @@ impl Cursor {
     }
 }
 
+/// The publication frontier of every layer this session serves.
+///
+/// Each layer keeps its own cursor, so a layer that staged a token and a layer
+/// that has not are one comparison apart; a token becomes public only when the
+/// whole schedule staged it, and then every cursor moves together.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Frontier {
+    /// One cursor per managed layer, in the session's layer order.
+    cursors: Vec<Cursor>,
+}
+
+impl Frontier {
+    /// A frontier where no layer has staged anything.
+    fn new(layers: usize) -> Self {
+        Self {
+            cursors: vec![Cursor::default(); layers],
+        }
+    }
+
+    /// Whether the layer at `slot` may stage `pos` now.
+    fn admits(&self, slot: usize, pos: usize) -> bool {
+        self.cursors
+            .get(slot)
+            .is_some_and(|cursor| cursor.admits(pos))
+    }
+
+    /// The position the layer at `slot` must name next.
+    fn open(&self, slot: usize) -> usize {
+        self.cursors.get(slot).map_or(0, Cursor::open)
+    }
+
+    /// Records a successful prepare of `pos` by the layer at `slot`.
+    fn stage(&mut self, slot: usize, pos: usize) {
+        self.cursors[slot].stage(pos);
+    }
+
+    /// Whether every layer has staged exactly `pos` and published nothing past
+    /// it: the one state in which the token may become public.
+    fn ready(&self, pos: usize) -> bool {
+        !self.cursors.is_empty()
+            && self
+                .cursors
+                .iter()
+                .all(|cursor| cursor.committed == pos && cursor.pending == Some(pos))
+    }
+
+    /// Publishes `pos` on every layer after checking all of them first, so no
+    /// cursor moves unless all of them would.
+    fn commit(&mut self, pos: usize) {
+        assert!(
+            self.ready(pos),
+            "commit of token {pos} without a successful prepare on every layer"
+        );
+        for cursor in &mut self.cursors {
+            cursor.publish(pos);
+        }
+    }
+
+    /// The published length: every layer advances together, so the first
+    /// cursor is the session's reader bound.
+    fn committed(&self) -> usize {
+        let Some(first) = self.cursors.first() else {
+            return 0;
+        };
+        debug_assert!(
+            self.cursors
+                .iter()
+                .all(|cursor| cursor.committed == first.committed),
+            "the layers publish one token together"
+        );
+        first.committed
+    }
+}
+
+/// One layer's device state: its own disjoint pair of KV arenas and the peaks
+/// only its own cells raise.
+#[derive(Clone, Copy, Debug)]
+struct Layer {
+    /// The model layer this slot serves.
+    index: usize,
+    /// The K arena, `arena.cells` cells of `KV_CELL_WORDS` f32.
+    key: CUdeviceptr,
+    /// The V arena, sized like the K arena.
+    value: CUdeviceptr,
+    /// The largest |K| and |V| anywhere in this layer's arena, so a later
+    /// tile's guard still covers the cells an earlier call wrote.
+    key_peak: f32,
+    value_peak: f32,
+}
+
 /// The bounded physical arena and its fixed page map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Arena {
@@ -314,7 +420,7 @@ impl Arena {
     }
 }
 
-/// One pinned layer's device session over one approved card.
+/// Every selected QSA layer of one evaluation over one approved card.
 pub(crate) struct QsaDevice {
     driver: Driver,
     /// The loaded `libcuda.so.1` handle; null once unloaded or abandoned.
@@ -326,11 +432,13 @@ pub(crate) struct QsaDevice {
     ordinary: CUfunction,
     online: CUfunction,
     kernel: QsaKernel,
+    /// One capacity, page count and map for every layer.
     arena: Arena,
-    /// The K arena, `arena.cells` cells of `KV_CELL_WORDS` f32.
-    key: CUdeviceptr,
-    /// The V arena, sized like the K arena.
-    value: CUdeviceptr,
+    /// The layers this session serves, ordered by index and owning disjoint
+    /// pairs of K and V arenas.
+    layers: Vec<Layer>,
+    /// One cursor per layer, published together.
+    frontier: Frontier,
     /// One query row, `ROW_WORDS` f32.
     query: CUdeviceptr,
     /// One pre-gate context row, `ROW_WORDS` f32.
@@ -344,34 +452,48 @@ pub(crate) struct QsaDevice {
     descriptors: CUdeviceptr,
     /// The descriptor bytes of the call being staged, reused every call.
     staged: Vec<u8>,
-    /// What this layer has staged and published.
-    cursor: Cursor,
-    /// The largest |K| and |V| anywhere in the arena, so a later tile's guard
-    /// still covers the cells an earlier call wrote.
-    key_peak: f32,
-    value_peak: f32,
     stats: QsaStats,
     /// A driver step failed; this session issues no further work.
     poisoned: bool,
 }
 
 impl QsaDevice {
-    /// Opens one approved card and every span this layer needs.
+    /// Opens one approved card for the pinned layer alone.
     ///
-    /// `uuid` must be a UUID the driver reports as an SM120 device, and
-    /// `capacity_tokens` is the eval length this session will publish, not the
-    /// native maximum: the KV arena holds whole pages of it. `cubin` must be
-    /// the caller's checked SM120 image exposing both entries; the caller
-    /// verifies its digest and leaves `CUDA_FORCE_JIT` unset.
+    /// This is the single-layer M8 entry point; it is `open_layers` with the
+    /// schedule `[3]`, so every legacy caller sees one arena pair, one cursor
+    /// and the same stats.
     pub(crate) fn open(
         cubin: &Path,
         uuid: [u8; 16],
         capacity_tokens: usize,
         kernel: QsaKernel,
     ) -> Result<Self, String> {
+        Self::open_layers(cubin, uuid, capacity_tokens, kernel, &[LEGACY_LAYER])
+    }
+
+    /// Opens one approved card and every span this session needs.
+    ///
+    /// `layers` is the strictly increasing set of model layers this session
+    /// serves, and nothing outside it can be prepared here. `uuid` must be a
+    /// UUID the driver reports as an SM120 device, and `capacity_tokens` is the
+    /// eval length this session will publish, not the native maximum: every
+    /// layer's KV arenas hold whole pages of it. `cubin` must be the caller's
+    /// checked SM120 image exposing both entries; the caller verifies its
+    /// digest and leaves `CUDA_FORCE_JIT` unset. Ancillary contexts that
+    /// outlive this session are the caller's to reserve: admission only
+    /// requires that the card keeps the fixed 1 GiB headroom free afterwards.
+    pub(crate) fn open_layers(
+        cubin: &Path,
+        uuid: [u8; 16],
+        capacity_tokens: usize,
+        kernel: QsaKernel,
+        layers: &[usize],
+    ) -> Result<Self, String> {
         if uuid == [0; 16] {
             return Err("no device uuid".to_owned());
         }
+        let layers = schedule(layers)?;
         let arena = Arena::new(capacity_tokens)?;
         let image = CString::new(cubin.as_os_str().as_encoded_bytes())
             .map_err(|_| "cubin path contains a NUL byte".to_owned())?;
@@ -423,17 +545,14 @@ impl QsaDevice {
             online: ptr::null_mut(),
             kernel,
             arena,
-            key: 0,
-            value: 0,
+            layers: Vec::with_capacity(layers.len()),
+            frontier: Frontier::new(layers.len()),
             query: 0,
             context_row: 0,
             scores: 0,
             status: 0,
             descriptors: 0,
             staged: Vec::new(),
-            cursor: Cursor::default(),
-            key_peak: 0.0,
-            value_peak: 0.0,
             stats: QsaStats::default(),
             poisoned: false,
         };
@@ -446,7 +565,7 @@ impl QsaDevice {
         .and_then(|()| {
             // Safety: the context is this session's own; the module, entries and
             // allocations it creates are owned through one retirement.
-            unsafe { scoped(&driver, device.context, || device.acquire(&image)) }
+            unsafe { scoped(&driver, device.context, || device.acquire(&image, layers)) }
         });
         match opened {
             Ok(()) => Ok(device),
@@ -454,18 +573,10 @@ impl QsaDevice {
         }
     }
 
-    /// Stages one token's cell and scores it against the caller's selection.
+    /// Stages the pinned layer's token cell; `prepare_layer(3, ..)`.
     ///
-    /// `pos` is the token this call appends: it must be the next uncommitted
-    /// position, which is either `committed()` or the one an earlier successful
-    /// call already staged. `query` is the whole 24-head row, `key` and `value`
-    /// are both 2-head cells post-RoPE, and `selected` is strictly increasing
-    /// and inside `0..=pos`. The caller's selection is proven here, so a
-    /// selector bug is refused before any device state changes.
-    ///
-    /// The write is to the uncommitted cell only and is synchronous when this
-    /// returns: a retry at the same position replaces it, and no committed cell
-    /// is ever written again.
+    /// The single-layer M8 entry point: it names layer 3 for a caller that
+    /// opened this device with `open`.
     pub(crate) fn prepare(
         &mut self,
         pos: usize,
@@ -474,38 +585,82 @@ impl QsaDevice {
         value: &[f32],
         selected: &[usize],
     ) -> Result<Vec<f32>, String> {
+        self.prepare_layer(LEGACY_LAYER, pos, query, key, value, selected)
+    }
+
+    /// Whether this session serves the model layer `layer`.
+    pub(crate) fn manages(&self, layer: usize) -> bool {
+        self.slot(layer).is_some()
+    }
+
+    /// How many layers this session serves.
+    pub(crate) fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Stages one token's cell into `layer` and scores it against the caller's
+    /// selection.
+    ///
+    /// `pos` is the token this call appends: it must be the next uncommitted
+    /// position for this layer, which is either `committed()` or the one an
+    /// earlier successful call already staged. `query` is the whole 24-head
+    /// row, `key` and `value` are both 2-head cells post-RoPE, and `selected`
+    /// is strictly increasing and inside `0..=pos`. The caller's selection is
+    /// proven here, so a selector bug is refused before any device state
+    /// changes.
+    ///
+    /// The write is to this layer's uncommitted cell only and is synchronous
+    /// when this returns: a retry at the same position replaces it, and no
+    /// committed cell is ever written again.
+    pub(crate) fn prepare_layer(
+        &mut self,
+        layer: usize,
+        pos: usize,
+        query: &[f32],
+        key: &[f32],
+        value: &[f32],
+        selected: &[usize],
+    ) -> Result<Vec<f32>, String> {
         self.usable()?;
-        let call = self.plan(pos, query, key, value, selected)?;
+        let slot = self
+            .slot(layer)
+            .ok_or_else(|| format!("QSA layer {layer} is not on this session"))?;
+        let call = self.plan(slot, pos, query, key, value, selected)?;
         let driver = self.driver;
-        // One context entry per token: the append, the launch and the readback
-        // that settles it, with the null boundary restored afterwards.
+        // One context entry per layer and token: the append, the launch and the
+        // readback that settles it, with the null boundary restored afterwards.
         let settled = unsafe {
             scoped(&driver, self.context, || {
-                self.stage(&call, query, key, value)?;
+                self.stage(slot, &call, query, key, value)?;
                 self.settle()
             })
         };
         match settled {
             Ok(context) => {
-                self.cursor.stage(pos);
+                self.frontier.stage(slot, pos);
                 Ok(context)
             }
             Err(error) => Err(self.fail(error)),
         }
     }
 
-    /// Committed tokens: the exclusive reader bound this layer publishes.
+    /// Committed tokens: the exclusive reader bound every layer publishes.
     pub(crate) fn committed(&self) -> usize {
-        self.cursor.committed
+        self.frontier.committed()
     }
 
-    /// Publishes the position `prepare` staged, moving the cursor only.
+    /// True only when every managed layer has settled the append for this
+    /// position: publication is one token across the whole schedule.
+    pub(crate) fn ready(&self, pos: usize) -> bool {
+        !self.poisoned && self.frontier.ready(pos)
+    }
+
+    /// Publishes the position every managed layer staged, moving cursors only.
     ///
-    /// No device work happens here, so this cannot fail; a position that no
-    /// successful `prepare` staged panics instead of publishing an unwritten
-    /// cell.
+    /// No device work happens here, so this cannot fail; a position that any
+    /// layer did not stage panics instead of publishing an unwritten cell.
     pub(crate) fn commit(&mut self, pos: usize) {
-        self.cursor.publish(pos);
+        self.frontier.commit(pos);
     }
 
     /// What this session has moved and holds.
@@ -519,11 +674,12 @@ impl QsaDevice {
         self.retire()
     }
 
-    /// Loads the module, resolves both entries and allocates every span.
+    /// Loads the module, resolves both entries and allocates every span: one
+    /// shared scratch set, then one K and one V arena per scheduled layer.
     ///
     /// Safety: `image` is the caller's checked cubin and this session's context
     /// is current on this thread.
-    unsafe fn acquire(&mut self, image: &CStr) -> Result<(), String> {
+    unsafe fn acquire(&mut self, image: &CStr, layers: &[usize]) -> Result<(), String> {
         let driver = self.driver;
         // Safety: the context is current and the path is NUL terminated.
         check(
@@ -555,8 +711,6 @@ impl QsaDevice {
         // Safety: every span below is owned by this current context.
         unsafe {
             let kv = self.arena.kv_bytes()?;
-            self.key = allocate(&driver, kv)?;
-            self.value = allocate(&driver, kv)?;
             self.query = allocate(&driver, span_bytes(ROW_WORDS)?)?;
             self.context_row = allocate(&driver, span_bytes(ROW_WORDS)?)?;
             self.scores = if self.kernel.scores() {
@@ -566,9 +720,21 @@ impl QsaDevice {
             };
             self.status = allocate(&driver, span_bytes(self.grid())?)?;
             self.descriptors = allocate(&driver, descriptor_bytes()?)?;
+            // Each layer takes its own pair, so no two layers can address the
+            // same cell whatever physical slot a descriptor carries.
+            for &index in layers {
+                self.layers.push(Layer {
+                    index,
+                    key: allocate(&driver, kv)?,
+                    value: allocate(&driver, kv)?,
+                    key_peak: 0.0,
+                    value_peak: 0.0,
+                });
+            }
         }
         self.staged = Vec::with_capacity(descriptor_bytes()?);
-        self.stats.kv_capacity_bytes = (self.arena.kv_bytes()? * 2) as u64;
+        self.stats.kv_capacity_bytes =
+            (self.arena.kv_bytes()? as u64) * 2 * self.layers.len() as u64;
         self.stats.scratch_bytes = (span_bytes(ROW_WORDS)? * 2
             + descriptor_bytes()?
             + span_bytes(self.grid())?
@@ -577,6 +743,15 @@ impl QsaDevice {
             } else {
                 0
             }) as u64;
+        // Admission reserves nothing for later device work, so the session is
+        // only sound while the card can still host its callers.
+        let free = unsafe { free_bytes(&driver) }?;
+        if free < HEADROOM {
+            return Err(format!(
+                "QSA admission of {} layers would leave {free} bytes free, under {HEADROOM}",
+                self.layers.len()
+            ));
+        }
         Ok(())
     }
 
@@ -584,16 +759,18 @@ impl QsaDevice {
     /// selection's rule, without touching the card.
     fn plan(
         &self,
+        slot: usize,
         pos: usize,
         query: &[f32],
         key: &[f32],
         value: &[f32],
         selected: &[usize],
     ) -> Result<Call, String> {
-        if !self.cursor.admits(pos) {
+        if !self.frontier.admits(slot, pos) {
             return Err(format!(
-                "token {pos} while {} is the uncommitted position",
-                self.cursor.open()
+                "token {pos} for layer {} while {} is its uncommitted position",
+                self.layers[slot].index,
+                self.frontier.open(slot)
             ));
         }
         if query.len() != ROW_WORDS {
@@ -611,10 +788,13 @@ impl QsaDevice {
             }
         }
         selection(selected, pos)?;
+        // The peaks are this layer's, so a guard admits its own cells' maxima
+        // and nothing another layer wrote.
+        let layer = &self.layers[slot];
         let q_limit = peak(query, "query")?.max(LIMIT_FLOOR);
-        let k_limit = peak(key, "key")?.max(self.key_peak).max(LIMIT_FLOOR);
-        let v_limit = peak(value, "value")?.max(self.value_peak).max(LIMIT_FLOOR);
-        let slot = self.arena.slot(pos)?;
+        let k_limit = peak(key, "key")?.max(layer.key_peak).max(LIMIT_FLOOR);
+        let v_limit = peak(value, "value")?.max(layer.value_peak).max(LIMIT_FLOOR);
+        let cell = self.arena.slot(pos)?;
         // Every selected logical position is mapped here, so the entry receives
         // physical pairs this side chose, never a number it has to interpret.
         let cells = selected
@@ -630,7 +810,7 @@ impl QsaDevice {
             .collect::<Result<Vec<Cell>, String>>()?;
         Ok(Call {
             pos,
-            slot,
+            slot: cell,
             cells,
             q_limit,
             k_limit,
@@ -638,11 +818,13 @@ impl QsaDevice {
         })
     }
 
-    /// Copies one cell, the query row and the descriptors, then launches.
+    /// Copies one cell into `slot`'s arenas, the query row and the descriptors,
+    /// then launches.
     ///
     /// Safety: this session's context is current on this thread.
     unsafe fn stage(
         &mut self,
+        slot: usize,
         call: &Call,
         query: &[f32],
         key: &[f32],
@@ -652,6 +834,11 @@ impl QsaDevice {
         let offset = self.cell_offset(call.slot)?;
         let kv = span_bytes(KV_CELL_WORDS)?;
         let row = span_bytes(ROW_WORDS)?;
+        let Layer {
+            key: key_arena,
+            value: value_arena,
+            ..
+        } = self.layers[slot];
         // The descriptors are this thread's own buffer; the copies below are the
         // first thing that touches the card.
         self.encode(call)?;
@@ -659,11 +846,11 @@ impl QsaDevice {
         // cell and every source is the caller's exactly-sized slice.
         unsafe {
             check(
-                (driver.memcpy_h_to_d)(self.key + offset as u64, key.as_ptr().cast(), kv),
+                (driver.memcpy_h_to_d)(key_arena + offset as u64, key.as_ptr().cast(), kv),
                 "stage key cell",
             )?;
             check(
-                (driver.memcpy_h_to_d)(self.value + offset as u64, value.as_ptr().cast(), kv),
+                (driver.memcpy_h_to_d)(value_arena + offset as u64, value.as_ptr().cast(), kv),
                 "stage value cell",
             )?;
             check(
@@ -687,10 +874,11 @@ impl QsaDevice {
         }
         self.stats.h2d_bytes += (kv * 2 + row + self.staged.len()) as u64;
         self.stats.kv_h2d_bytes += (kv * 2) as u64;
-        // The cell is in the arena now, so a later tile's guard must cover it.
-        self.key_peak = call.k_limit;
-        self.value_peak = call.v_limit;
-        self.launch(call)?;
+        // The cell is in this layer's arena now, so a later tile's guard must
+        // cover it.
+        self.layers[slot].key_peak = call.k_limit;
+        self.layers[slot].value_peak = call.v_limit;
+        self.launch(slot, call)?;
         Ok(())
     }
 
@@ -721,8 +909,9 @@ impl QsaDevice {
     }
 
     /// Launches the selected entry with the descriptors just staged.
-    fn launch(&mut self, call: &Call) -> Result<(), String> {
+    fn launch(&mut self, slot: usize, call: &Call) -> Result<(), String> {
         let driver = self.driver;
+        let layer = &self.layers[slot];
         let (grid, block) = (self.grid(), self.block());
         let extents = Extents {
             rows: 1,
@@ -751,8 +940,8 @@ impl QsaDevice {
             self.descriptors,
             cells,
             self.query,
-            self.key,
-            self.value,
+            layer.key,
+            layer.value,
             self.context_row,
         ]);
         let mut count = 6;
@@ -828,6 +1017,13 @@ impl QsaDevice {
             return Err(format!("cell {slot} is outside the KV arena"));
         }
         Ok(slot * KV_CELL_BYTES)
+    }
+
+    /// The slot of the layer `layer`, or `None` when this session does not
+    /// serve it; the allocation is ordered by index, so the lookup is a
+    /// search.
+    fn slot(&self, layer: usize) -> Option<usize> {
+        slot(&self.layers, layer)
     }
 
     fn grid(&self) -> usize {
@@ -906,6 +1102,35 @@ fn status_name(code: u32) -> &'static str {
         4 => "numeric error",
         _ => "unknown",
     }
+}
+
+/// The slot of `layers` that serves `layer`, or `None` when this session does
+/// not serve it. The allocation follows the caller's schedule, which is
+/// strictly increasing, so this is a search and not a scan.
+fn slot(layers: &[Layer], layer: usize) -> Option<usize> {
+    layers
+        .binary_search_by_key(&layer, |candidate| candidate.index)
+        .ok()
+}
+
+/// The layers one session serves, checked before any device state exists.
+///
+/// The schedule is the caller's: this side only requires that it names at least
+/// one layer and is strictly increasing, which is what makes the layer lookup a
+/// search and the allocation one pair of arenas per named layer.
+fn schedule(layers: &[usize]) -> Result<&[usize], String> {
+    if layers.is_empty() {
+        return Err("a QSA session with no layer".to_owned());
+    }
+    for pair in layers.windows(2) {
+        if pair[1] <= pair[0] {
+            return Err(format!(
+                "QSA layers {} and {} are not strictly increasing",
+                pair[0], pair[1]
+            ));
+        }
+    }
+    Ok(layers)
 }
 
 /// The selection rule the entries require, mirrored so a selector bug is
@@ -1011,7 +1236,7 @@ unsafe fn plain<T>(value: &T) -> &[u8] {
 /// Reads the driver's device list for `uuid` and refuses a non-SM120 match.
 ///
 /// Safety: `driver` belongs to a live library.
-unsafe fn find(driver: &Driver, uuid: [u8; 16]) -> Result<CUdevice, String> {
+pub(super) unsafe fn find(driver: &Driver, uuid: [u8; 16]) -> Result<CUdevice, String> {
     let mut raw: c_int = 0;
     // Safety: the out parameter points at one live integer.
     check(
@@ -1124,6 +1349,18 @@ unsafe fn launch(
 mod tests {
     use super::*;
 
+    /// One layer with no device addresses: only the schedule and the lookup are
+    /// under test here.
+    fn layer(index: usize) -> Layer {
+        Layer {
+            index,
+            key: 0,
+            value: 0,
+            key_peak: 0.0,
+            value_peak: 0.0,
+        }
+    }
+
     #[test]
     fn extents_match_the_entry_layout() {
         assert_eq!(size_of::<Row>(), 16);
@@ -1174,6 +1411,117 @@ mod tests {
         let tiny = Arena::new(1).expect("one token");
         assert_eq!(tiny.kv_bytes(), Ok(32 * 1024));
         assert!(span_bytes(usize::MAX).is_err());
+    }
+
+    #[test]
+    fn schedule_is_the_callers_and_refuses_a_repeated_or_unordered_layer() {
+        assert_eq!(schedule(&[3]), Ok(&[3][..]));
+        let all = [3usize, 7, 11, 47];
+        assert_eq!(schedule(&all), Ok(&all[..]));
+        // The single-layer entry point serves the pinned layer alone.
+        assert_eq!(schedule(&[LEGACY_LAYER]), Ok(&[LEGACY_LAYER][..]));
+        assert_eq!(LEGACY_LAYER, 3);
+        // An empty schedule would allocate nothing and publish every token.
+        assert!(schedule(&[]).is_err());
+        // A repeated layer would need two cursor sets and one arena pair.
+        assert!(schedule(&[3, 3]).is_err());
+        assert!(schedule(&[7, 3]).is_err());
+    }
+
+    #[test]
+    fn a_layer_resolves_to_its_own_slot_on_a_sparse_schedule() {
+        // The schedule keeps the caller's order even when the layers are not
+        // contiguous, and the allocation follows it one pair per layer.
+        let layers = [layer(3), layer(7), layer(47)];
+        for (slot, index) in [3usize, 7, 47].into_iter().enumerate() {
+            assert_eq!(super::slot(&layers, index), Some(slot));
+        }
+        assert_eq!(super::slot(&layers, 0), None);
+        assert_eq!(super::slot(&layers, 4), None);
+        assert_eq!(super::slot(&layers, 48), None);
+    }
+
+    #[test]
+    fn frontier_publishes_a_token_only_when_every_layer_staged_it() {
+        let mut frontier = Frontier::new(3);
+        assert_eq!(frontier.committed(), 0);
+        assert!(!frontier.ready(0));
+        // Two of the three layers staged token zero: still unpublished.
+        frontier.stage(0, 0);
+        frontier.stage(2, 0);
+        assert!(!frontier.ready(0));
+        assert_eq!(frontier.committed(), 0);
+        frontier.stage(1, 0);
+        assert!(frontier.ready(0));
+        frontier.commit(0);
+        assert_eq!(frontier.committed(), 1);
+        assert!(!frontier.ready(0));
+        // After publication every layer admits the next token and nothing else.
+        for slot in 0..3 {
+            assert!(frontier.admits(slot, 1) && !frontier.admits(slot, 0));
+            assert_eq!(frontier.open(slot), 1);
+        }
+    }
+
+    #[test]
+    fn frontier_keeps_every_cursor_on_the_published_token() {
+        let mut frontier = Frontier::new(2);
+        frontier.stage(0, 0);
+        frontier.stage(1, 0);
+        frontier.commit(0);
+        assert_eq!(
+            frontier.cursors[0],
+            Cursor {
+                committed: 1,
+                pending: None
+            }
+        );
+        // A layer that already staged the next token does not shorten the
+        // bound the other layer still owes.
+        frontier.stage(0, 1);
+        assert!(!frontier.ready(1));
+        assert_eq!(frontier.committed(), 1);
+    }
+
+    #[test]
+    fn frontier_refuses_a_slot_it_does_not_serve() {
+        let frontier = Frontier::new(2);
+        assert!(!frontier.admits(2, 0));
+        assert_eq!(frontier.open(2), 0);
+        // An empty frontier is never ready: a session serves some layer.
+        assert!(!Frontier::default().ready(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "without a successful prepare on every layer")]
+    fn frontier_refuses_a_token_one_layer_never_staged() {
+        let mut frontier = Frontier::new(2);
+        frontier.stage(0, 0);
+        frontier.commit(0);
+    }
+
+    #[test]
+    fn frontier_moves_no_cursor_when_one_layer_never_staged() {
+        let mut frontier = Frontier::new(2);
+        frontier.stage(0, 0);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| frontier.commit(0)));
+        assert!(refused.is_err(), "a partial token must not publish");
+        // The check runs before any cursor moves, so the staged layer keeps its
+        // append and the reader bound is still zero.
+        assert_eq!(frontier.committed(), 0);
+        assert_eq!(frontier.cursors[0].pending, Some(0));
+        assert_eq!(frontier.cursors[1].pending, None);
+        // Nothing was consumed by the refusal: completing the token still works.
+        frontier.stage(1, 0);
+        frontier.commit(0);
+        assert_eq!(frontier.committed(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "without a successful prepare on every layer")]
+    fn frontier_refuses_an_unstaged_token() {
+        let mut frontier = Frontier::new(1);
+        frontier.commit(0);
     }
 
     #[test]

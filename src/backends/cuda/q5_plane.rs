@@ -79,6 +79,10 @@ use std::{
 
 #[path = "ffn_device.rs"]
 mod ffn_device;
+#[path = "gdn_device.rs"]
+mod gdn_device;
+#[allow(unused_imports)]
+pub(crate) use gdn_device::GdnDevice;
 #[path = "moe_ffn.rs"]
 mod moe_ffn;
 // M8's pinned QSA layer: one approved card, a page-mapped arena published by a
