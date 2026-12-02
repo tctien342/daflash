@@ -24,6 +24,98 @@ pub struct ChatRequest {
     pub context_limit: Option<usize>,
 }
 
+/// One client function a tool-enabled Chat request advertises. It is the
+/// definition the pinned template renders, not a provider extension.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolDefinition {
+    pub name: String,
+    /// The client's description, if it sent one. The rendered tool object omits
+    /// the key when it is absent, as the pinned template does.
+    pub description: Option<String>,
+    /// The declared parameter schema. A parameter type it names decides how a
+    /// generated value is decoded; see [`ToolCall::arguments`].
+    pub parameters: serde_json::Value,
+}
+
+/// What the client allows this response to call. `None` advertises no
+/// definition at all, `Named` only its own, and `Required` advertises every
+/// definition and may not answer without a call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolChoice {
+    None,
+    Auto,
+    Required,
+    Named(String),
+}
+
+/// One function call the model emitted as a whole, validated frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    /// The identifier the answering result binds to.
+    pub id: String,
+    pub name: String,
+    /// Advertised parameter values. A declared string stays the exact text the
+    /// model wrote; every other declared type is the JSON value of that type.
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ToolCall {
+    /// The JSON object text an OpenAI client reads as `function.arguments`.
+    pub fn arguments_json(&self) -> String {
+        serde_json::Value::Object(self.arguments.clone()).to_string()
+    }
+}
+
+/// One turn of a tool-enabled Chat request. `ChatRequest` keeps its text-only
+/// fields, so a request that carries tools uses this shape instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolTurn {
+    System(String),
+    User(String),
+    /// The assistant turn whose calls the following results answer. `reasoning`
+    /// is the thinking block the pinned template replays for history.
+    Assistant {
+        content: String,
+        reasoning: String,
+        calls: Vec<ToolCall>,
+    },
+    /// One call result, bound to an earlier call by its identifier.
+    Result {
+        call_id: String,
+        content: String,
+    },
+}
+
+/// A tool-enabled Chat request: the text Chat fields plus the advertised
+/// definitions, their choice policy and whether parallel calls are allowed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolChat {
+    pub model: String,
+    pub messages: Vec<ToolTurn>,
+    pub max_tokens: usize,
+    pub context_limit: Option<usize>,
+    pub tools: Vec<ToolDefinition>,
+    pub choice: ToolChoice,
+    pub parallel_tool_calls: bool,
+}
+
+impl ToolChat {
+    /// The definitions this request advertises: `Named` narrows to that one
+    /// definition and `None` advertises nothing. The renderer and the
+    /// generation policy both read this, so they cannot disagree.
+    pub fn advertised(&self) -> Vec<&ToolDefinition> {
+        match &self.choice {
+            ToolChoice::None => Vec::new(),
+            ToolChoice::Named(name) => self
+                .tools
+                .iter()
+                .filter(|tool| &tool.name == name)
+                .collect(),
+            ToolChoice::Auto | ToolChoice::Required => self.tools.iter().collect(),
+        }
+    }
+}
+
 /// Prompt-only preflight input for token counting: no output allowance, no
 /// sampling and no slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +170,9 @@ impl Preflight {
 pub enum Delta {
     Content(String),
     Reasoning(String),
+    /// One whole validated call. A frame's bytes never reach `Content`, and a
+    /// call is published only after its frame closed under the advertised schema.
+    ToolCall(ToolCall),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +259,22 @@ pub trait ChatEngine: Send + Sync {
             return Err(StartError::Deadline);
         }
         self.start(request)
+    }
+
+    /// `start` for a request that carries client tools. An engine that renders
+    /// the pinned tool template and parses its frames overrides this; the default
+    /// refuses rather than dropping the tools and answering as plain text.
+    fn start_tool_chat_with(
+        &self,
+        _request: ToolChat,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        if preflight.expired() {
+            return Err(StartError::Deadline);
+        }
+        Err(StartError::Unavailable(
+            "tool calling is not available for this engine".into(),
+        ))
     }
 
     /// The counting counterpart of `start_with`: same resolution, renderer and

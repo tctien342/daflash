@@ -12,7 +12,7 @@ mod checkpoint;
 use std::{fmt, sync::Arc};
 
 use crate::{
-    cpu::{CpuError, CpuStateBudgetError, QfnCpu, next_step_state_bytes},
+    cpu::{CpuError, CpuStateBudgetError, QfnCpu, next_step_state_bytes, numa::CpuExecution},
     model::QfnConfig,
     pack::QfnPack,
     scheduler::{CpuByteAdmissionError, CpuByteBudget, CpuByteReservation},
@@ -51,21 +51,43 @@ impl GraphSource for Arc<QfnPack> {
     }
 }
 
+/// The validated pack and, when the operator configured pools, the shared
+/// execution every session on that route binds through. One binder, so a serial
+/// route and a pooled one differ only in this value and nothing else chooses.
+struct PackSource {
+    pack: Arc<QfnPack>,
+    execution: Option<Arc<CpuExecution>>,
+}
+
+impl GraphSource for PackSource {
+    fn config(&self) -> &QfnConfig {
+        &self.pack.schema().config
+    }
+
+    fn bind(&self) -> Result<QfnCpu<'_>, CpuError> {
+        match &self.execution {
+            Some(execution) => QfnCpu::with_execution(&self.pack, Arc::clone(execution)),
+            None => QfnCpu::new(&self.pack),
+        }
+    }
+}
+
 /// Position-zero precharge for the exact validated pack, consumed on bind.
 #[must_use = "dropping an unbound admission returns its charge"]
-pub(super) struct CpuAdmission(Admission<Arc<QfnPack>>);
+pub(super) struct CpuAdmission(Admission<PackSource>);
 
 impl CpuAdmission {
     /// Reserve before submitting a job or constructing its graph.
     pub(super) fn reserve(
         pack: Arc<QfnPack>,
+        execution: Option<Arc<CpuExecution>>,
         budget: &CpuByteBudget,
     ) -> Result<Self, SessionError> {
-        Admission::reserve(pack, budget).map(Self)
+        Admission::reserve(PackSource { pack, execution }, budget).map(Self)
     }
 
     /// Bind inside the worker's synchronous slot gate (the startup canary needs no slot).
-    /// Pack schema validation happened on open; `QfnCpu::new` checks tensor binding here.
+    /// Pack schema validation happened on open; the binder checks tensor binding here.
     pub(super) fn bind(self) -> Result<OwnedCpuSession, BindError> {
         self.0.bind()
     }

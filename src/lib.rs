@@ -27,8 +27,7 @@ mod decode;
 pub mod scheduler;
 pub mod serving;
 
-// Internal M5 fixture target; no serving or provider registration.
-#[cfg(test)]
+// Private tool-frame grammar and the fixture-only mini-tool pipeline.
 mod tools_media;
 
 mod vision;

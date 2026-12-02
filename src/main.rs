@@ -1,12 +1,17 @@
-use daflash::{assets, config::StartupOptions, pack::QfnPack};
+use daflash::{
+    assets,
+    config::StartupOptions,
+    pack::QfnPack,
+    serving::{CpuPoolConfig, NumaPolicy, cpu_pools::CpuSelection},
+};
 use sha2::{Digest, Sha256};
 use std::{env, ffi::OsString, path::Path, path::PathBuf, process::ExitCode};
 
 mod eval;
 
 const USAGE: &str = "Usage: daflash inspect <UD-IQ4_XS-directory> --weight-budget-gib <GiB>\n\
-       daflash eval <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] [--gpu-experts] --tokens <id[,id...]> [--logits <final-row-file> | --all-logits <all-rows-file>]\n\
-       daflash serve <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] --listen <loopback-IP:port> [--context <1..4096>] [--slots <1..4>] [--state-budget-mib <MiB>] [--startup-admission-seconds <1..600>] [--config <path> [--panel-listen <loopback-IP:port>]]\n\
+       daflash eval <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] [--gpu-experts | --cpu-threads <1..1024> [--numa-policy local|spread]] --tokens <id[,id...]> [--logits <final-row-file> | --all-logits <all-rows-file>]\n\
+       daflash serve <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] --listen <loopback-IP:port> [--context <1..4096>] [--slots <1..4>] [--state-budget-mib <MiB>] [--startup-admission-seconds <1..600>] [--cpu-threads <1..1024> [--numa-policy local|spread]] [--config <path> [--panel-listen <loopback-IP:port>]]\n\
 The ceiling caps logical weight bytes in both modes; it is not a reservation of RAM.\n\
 serve reads a context limit from --context or profiles.context_limit in --config; one is\n\
 required. A CLI number wins over the same setting in --config. --panel-listen starts the\n\
@@ -27,7 +32,20 @@ and schema checks plus the same immutability promise, and prints for every shard
 did not check and the inode identity it recorded. Without a weight-mode flag, eval and serve\n\
 map every shard only when the kernel reports an fs-verity seal on each opened descriptor, and\n\
 otherwise copy the whole pack. inspect always copies.\n\
---gpu-experts (eval only) uses the SM120 cubin at DAFLASH_EXPERT_CUBIN for resident experts.";
+--gpu-experts (eval only) uses the SM120 cubin at DAFLASH_EXPERT_CUBIN for resident experts.\n\
+--cpu-threads N runs the CPU graph over N affinity-pinned pool threads, chosen once\n\
+from this process's allowed CPUs: --numa-policy local (the default) keeps every\n\
+thread on the lowest node that can hold them, and spread deals them round robin over\n\
+the allowed nodes. Without --cpu-threads the CPU route takes every CPU this process\n\
+may run on, from the affinity-intersected topology, local for one executable NUMA\n\
+node and spread otherwise; a host with one runnable CPU, or a platform with no\n\
+topology to read, stays serial. --cpu-threads 1 is the serial route itself, reads no\n\
+topology, and leaves a policy beside it inert. The flags are one choice: a policy\n\
+without a thread count, a repeated flag, a count the allowed mask cannot cover and an\n\
+explicit GPU/CPU mix are refused, never quietly replaced by another node or by the\n\
+serial route. A GPU eval selects no implicit pool. serve publishes the pools it\n\
+actually pinned under devices.cpu.execution of /v1/engine/stats, and an automatic\n\
+selection this host cannot pin fails startup instead of serving serial.";
 
 /// The bounded startup wait one generation request may spend before `serve`
 /// answers overload, so a client is never held for a load with no ceiling.
@@ -111,6 +129,44 @@ fn serve_options(
     Ok((mode, ServeOptions::parse(next.into_iter().chain(args))?))
 }
 
+fn cpu_threads(value: Option<String>) -> Result<usize, String> {
+    value
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or_else(|| "invalid --cpu-threads".into())
+}
+
+fn numa_policy(value: Option<String>) -> Result<NumaPolicy, String> {
+    match value.as_deref() {
+        Some("local") => Ok(NumaPolicy::Local),
+        Some("spread") => Ok(NumaPolicy::Spread),
+        _ => Err("invalid --numa-policy".into()),
+    }
+}
+
+/// The next argument as text, for the values this parser reads as strings.
+fn next_text(args: &mut impl Iterator<Item = OsString>) -> Option<String> {
+    args.next().and_then(|value| value.into_string().ok())
+}
+
+/// The CPU pool choice, or the serial route. A policy without a thread count
+/// describes no pool, so it is refused instead of being ignored.
+fn cpu_selection(
+    threads: Option<usize>,
+    policy: Option<NumaPolicy>,
+) -> Result<CpuSelection, String> {
+    match (threads, policy) {
+        // Nothing named: the CPU route takes every runnable CPU. The choice is
+        // resolved once, at build, because it needs the live topology.
+        (None, None) => Ok(CpuSelection::Auto),
+        // One thread is the serial route exactly: no topology is read, and a
+        // well-formed policy beside it describes a pool that does not exist.
+        (Some(1), _) => Ok(CpuSelection::Serial),
+        (Some(threads), policy) => CpuPoolConfig::new(threads, policy.unwrap_or(NumaPolicy::Local))
+            .map(CpuSelection::Fixed),
+        (None, Some(_)) => Err(USAGE.into()),
+    }
+}
+
 fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
     let cmd = args
         .next()
@@ -145,7 +201,23 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
         "eval" => {
             let (mode, next) = weight_mode(&mut args)?;
             let gpu_experts = next.as_deref() == Some("--gpu-experts".as_ref());
-            let next = if gpu_experts { args.next() } else { next };
+            let mut next = if gpu_experts { args.next() } else { next };
+            // `--cpu-threads N [--numa-policy local|spread]` is the CPU opt-in
+            // in this same position, and the two execution paths are separate
+            // fixtures: an explicit mix is refused rather than resolved.
+            let (mut threads, mut policy) = (None, None);
+            if next.as_deref() == Some("--cpu-threads".as_ref()) {
+                threads = Some(cpu_threads(next_text(&mut args))?);
+                next = args.next();
+                if next.as_deref() == Some("--numa-policy".as_ref()) {
+                    policy = Some(numa_policy(next_text(&mut args))?);
+                    next = args.next();
+                }
+            }
+            if gpu_experts && threads.is_some() {
+                return Err(USAGE.into());
+            }
+            let pools = cpu_selection(threads, policy)?;
             if next.as_deref() != Some("--tokens".as_ref()) {
                 return Err(USAGE.into());
             }
@@ -173,10 +245,29 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
                 return Err(USAGE.into());
             }
             let pack = mode.open(&dir, budget)?;
-            if gpu_experts {
-                eval::evaluate_with_gpu_experts(&pack, &ids, selection, out.as_deref())
-            } else {
-                eval::evaluate(&pack, &ids, selection, out.as_deref())
+            // The GPU-mixer route (a QSA or GDN cubin in the environment) runs
+            // no CPU graph, so flags the operator omitted select no pool there.
+            // An explicit count keeps its M5 behaviour.
+            let gpu_mixer = std::env::var_os("DAFLASH_QSA_CUBIN").is_some()
+                || std::env::var_os("DAFLASH_GDN_CUBIN").is_some();
+            match (gpu_experts, pools) {
+                (true, _) => {
+                    eval::evaluate_with_gpu_experts(&pack, &ids, selection, out.as_deref())
+                }
+                (false, CpuSelection::Auto) if gpu_mixer => {
+                    eval::evaluate(&pack, &ids, selection, out.as_deref())
+                }
+                (false, pools) => match pools.build()? {
+                    // One pool set for the whole run, built before the first step.
+                    Some(set) => eval::evaluate_with_execution(
+                        &pack,
+                        &ids,
+                        selection,
+                        out.as_deref(),
+                        set.execution(),
+                    ),
+                    None => eval::evaluate(&pack, &ids, selection, out.as_deref()),
+                },
             }
         }
         "serve" => {
@@ -192,6 +283,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
             // numbers the build needs are copied out now: `settings` does not move.
             let (slots, context) = (settings.slot_limit(), settings.context_limit());
             let state_budget = settings.state_budget_bytes();
+            let pools = options.cpu_pools;
             let startup = daflash::serving::startup::Startup::new(
                 slots,
                 std::time::Duration::from_secs(options.startup_admission_seconds),
@@ -224,9 +316,17 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
             let build = std::thread::Builder::new()
                 .name("daflash-startup".into())
                 .spawn(move || {
-                    let ready = mode
-                        .open(&dir, budget)
-                        .and_then(|pack| startup.start_cpu(pack, slots, context, state_budget));
+                    let ready = mode.open(&dir, budget).and_then(|pack| match pools {
+                        CpuSelection::Serial => {
+                            startup.start_cpu(pack, slots, context, state_budget)
+                        }
+                        CpuSelection::Auto => {
+                            startup.start_cpu_auto(pack, slots, context, state_budget)
+                        }
+                        CpuSelection::Fixed(pools) => {
+                            startup.start_cpu_pooled(pack, slots, context, state_budget, pools)
+                        }
+                    });
                     match ready {
                         Ok(()) => {
                             eprintln!("text_ready=true");
@@ -256,12 +356,16 @@ struct ServeOptions {
     config: Option<PathBuf>,
     panel_listen: Option<std::net::SocketAddr>,
     startup_admission_seconds: u64,
+    /// What the route runs its CPU graph on. The absent flag is the automatic
+    /// selection, resolved once on the build worker.
+    cpu_pools: CpuSelection,
 }
 
 impl ServeOptions {
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
         let (mut listen, mut slots, mut context, mut state_budget_mib) = (None, None, None, None);
         let (mut config, mut panel_listen, mut startup_admission) = (None, None, None);
+        let (mut threads, mut policy) = (None, None);
         while let Some(flag) = args.next() {
             let v = args
                 .next()
@@ -299,6 +403,8 @@ impl ServeOptions {
                             .map_err(|_| "invalid Panel listen address")?,
                     )
                 }
+                Some("--cpu-threads") if threads.is_none() => threads = Some(cpu_threads(Some(v))?),
+                Some("--numa-policy") if policy.is_none() => policy = Some(numa_policy(Some(v))?),
                 _ => return Err(USAGE.into()),
             }
         }
@@ -317,6 +423,7 @@ impl ServeOptions {
             panel_listen,
             startup_admission_seconds: startup_admission
                 .unwrap_or(DEFAULT_STARTUP_ADMISSION_SECONDS),
+            cpu_pools: cpu_selection(threads, policy)?,
         })
     }
 }
@@ -462,6 +569,115 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["--listen", "127.0.0.1:0", "--config", "a", "--config", "b",]).is_err());
+    }
+
+    #[test]
+    fn cpu_pool_flags_are_one_opt_in_and_one_is_the_serial_route() {
+        let base = ["--listen", "127.0.0.1:0", "--context", "8"];
+        let pools = |flags: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend(flags);
+            parse(&args).map(|options| options.cpu_pools)
+        };
+        let fixed = |flags: &[&str]| match pools(flags).unwrap() {
+            CpuSelection::Fixed(config) => config,
+            other => panic!("{flags:?} selected {other:?}"),
+        };
+        // No flag: every runnable CPU, resolved once at build against the live
+        // topology rather than here.
+        assert_eq!(pools(&[]).unwrap(), CpuSelection::Auto);
+        let config = fixed(&["--cpu-threads", "6"]);
+        assert_eq!((config.threads(), config.policy()), (6, NumaPolicy::Local));
+        // One thread is the serial route exactly, so it needs no topology and a
+        // well-formed policy beside it is inert.
+        for flags in [
+            &["--cpu-threads", "1"][..],
+            &["--cpu-threads", "1", "--numa-policy", "spread"][..],
+            &["--numa-policy", "spread", "--cpu-threads", "1"][..],
+        ] {
+            assert_eq!(pools(flags).unwrap(), CpuSelection::Serial, "{flags:?}");
+        }
+        // The policy may precede or follow the count it describes.
+        for flags in [
+            &["--numa-policy", "spread", "--cpu-threads", "6"][..],
+            &["--cpu-threads", "6", "--numa-policy", "spread"][..],
+        ] {
+            assert_eq!(fixed(flags).policy(), NumaPolicy::Spread);
+        }
+        // A policy describes a pool, so it is not a configuration of its own,
+        // and every flag keeps one value.
+        for invalid in [
+            &["--numa-policy", "local"][..],
+            &["--cpu-threads", "0"][..],
+            &["--cpu-threads", "1025"][..],
+            &["--cpu-threads", "-1"][..],
+            &["--cpu-threads", "x"][..],
+            &["--cpu-threads", "4", "--cpu-threads", "4"][..],
+            &[
+                "--numa-policy",
+                "local",
+                "--numa-policy",
+                "spread",
+                "--cpu-threads",
+                "4",
+            ][..],
+            &["--cpu-threads", "4", "--numa-policy", "any"][..],
+        ] {
+            assert!(pools(invalid).is_err(), "{invalid:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn eval_pools_follow_the_weight_mode_and_never_mix_with_the_gpu_path() {
+        let cli = |flags: &[&str]| run(flags.iter().map(OsString::from));
+        let prefix = ["eval", "absent", "--weight-budget-gib", "100"];
+        let with = |flags: &[&str]| {
+            let mut args = prefix.to_vec();
+            args.extend(flags);
+            cli(&args)
+        };
+        // Every accepted shape parses through to the pack open, which fails
+        // only because this directory holds no shards: an absent count selects
+        // the automatic route, one thread the serial route, and an explicit
+        // count its pool.
+        for flags in [
+            &["--tokens", "1"][..],
+            &["--cpu-threads", "1", "--tokens", "1"][..],
+            &[
+                "--cpu-threads",
+                "1",
+                "--numa-policy",
+                "spread",
+                "--tokens",
+                "1",
+            ][..],
+            &["--cpu-threads", "4", "--tokens", "1"][..],
+            &[
+                "--cpu-threads",
+                "4",
+                "--numa-policy",
+                "spread",
+                "--tokens",
+                "1",
+            ][..],
+        ] {
+            assert_ne!(with(flags).unwrap_err(), USAGE, "{flags:?}");
+        }
+        // One execution path at a time, a policy needs its own count, and the
+        // flags keep their one position between the weight mode and --tokens.
+        for flags in [
+            &["--gpu-experts", "--cpu-threads", "4", "--tokens", "1"][..],
+            &["--cpu-threads", "4", "--gpu-experts", "--tokens", "1"][..],
+            &["--numa-policy", "local", "--tokens", "1"][..],
+            &["--tokens", "1", "--cpu-threads", "4"][..],
+        ] {
+            assert_eq!(with(flags).unwrap_err(), USAGE, "{flags:?}");
+        }
+        // An impossible count names itself instead of restating the usage.
+        assert_eq!(
+            with(&["--cpu-threads", "0", "--tokens", "1"]).unwrap_err(),
+            "--cpu-threads must be 1..=1024"
+        );
     }
 
     #[test]

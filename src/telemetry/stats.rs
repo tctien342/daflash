@@ -21,6 +21,19 @@
 //! phase by itself. Reused prefill before the first output is prefill-phase
 //! time to first byte, not TTFT.
 //!
+//! # Retired requests
+//!
+//! The live list is bounded by the slots the route admits, so the last sample of
+//! a short request would vanish the moment `End` retires it. The image therefore
+//! also keeps the last [`RECENT_ENDED`] completed requests as content-free
+//! summaries: no prompt, no text, no HTTP identity, only fixed-size numbers
+//! taken from the same events the live entry used. Their output and timing
+//! offsets are measured against the collector's own `born` instant, so several
+//! requests that end within one tick share one clock. An ended request keeps the
+//! exact values it had at `End`, including the inter-token interval to its final
+//! token; nothing is recomputed after retirement, and a lane gap hides these
+//! summaries with the rest of the payload.
+//!
 //! # Ordering
 //!
 //! One lane carries every event, so events for one request arrive in the order
@@ -96,6 +109,9 @@ const SAMPLES: usize = 8192;
 /// Inter-token samples retained per live request.
 const ITL_SAMPLES: usize = 1024;
 
+/// Completed-request summaries the image keeps after retirement.
+const RECENT_ENDED: usize = 16;
+
 /// The longest trailing window.
 const HORIZON: Duration = Duration::from_secs(60);
 
@@ -116,18 +132,56 @@ pub(crate) enum Warmup {
     Skipped { advised_bytes: usize },
 }
 
+/// One pool's node and the CPU ids its workers are pinned to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PoolReport {
+    pub node: u32,
+    pub cpus: Vec<usize>,
+}
+
+/// The CPU execution the route actually configured. Every value is what the
+/// build selected and pinned; nothing here probes bandwidth or estimates
+/// residency.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExecutionReport {
+    /// `serial`, `local` or `spread`.
+    pub policy: &'static str,
+    pub threads: usize,
+    /// Empty exactly for the serial route.
+    pub pools: Vec<PoolReport>,
+}
+
+impl ExecutionReport {
+    /// The unchanged serial route: one graph on the caller's thread, no pool.
+    pub(crate) fn serial() -> Self {
+        Self {
+            policy: "serial",
+            threads: 1,
+            pools: Vec::new(),
+        }
+    }
+}
+
+/// One startup lifecycle as a producer reports it: readiness, the bounded queue
+/// beside the listener, warmup progress, the configured logical state budget and
+/// the CPU execution the build actually configured.
+#[derive(Clone, Debug)]
+pub(crate) struct LifecycleReport {
+    pub count_ready: bool,
+    pub text_ready: bool,
+    pub startup_queue_depth: usize,
+    pub warmup: Warmup,
+    pub cpu_state_budget_bytes: Option<usize>,
+    /// `None` until the build publishes its pool choice; the serial route
+    /// publishes [`ExecutionReport::serial`] instead of leaving it unset.
+    pub cpu_execution: Option<Arc<ExecutionReport>>,
+}
+
 /// One observation a producer offers. Nothing here waits for a reader.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Event {
-    /// The startup lifecycle: readiness, the bounded request queue beside it,
-    /// warmup progress and the configured logical CPU state budget.
-    Startup {
-        count_ready: bool,
-        text_ready: bool,
-        startup_queue_depth: usize,
-        warmup: Warmup,
-        cpu_state_budget_bytes: Option<usize>,
-    },
+    /// The startup lifecycle, replacing whatever the collector held for it.
+    Startup(LifecycleReport),
     /// `started` is the CPU offer (preflight) entry, so a listener or startup
     /// wait is not part of TTFT.
     Begin {
@@ -323,6 +377,7 @@ struct Lifecycle {
     queue_depth: usize,
     warmup: Warmup,
     cpu_state_budget_bytes: Option<usize>,
+    cpu_execution: Option<Arc<ExecutionReport>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -349,9 +404,23 @@ struct Request {
     reused: usize,
     output: usize,
     ttft: Option<Duration>,
+    first_output: Option<Instant>,
     last_output: Option<Instant>,
     itl: VecDeque<f64>,
     truncated: bool,
+}
+
+/// One completed request, as the image keeps it. It is built from the live entry
+/// at `End` and never changes afterwards, so the last inter-token interval
+/// survives the retirement of the live request.
+struct Ended {
+    id: u64,
+    output: usize,
+    ttft: Option<Duration>,
+    itl: Value,
+    truncated: bool,
+    first_output: Option<Instant>,
+    last_output: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -381,6 +450,8 @@ struct Acc {
     /// Latched for the collector's whole life by the first refused event.
     invalid: bool,
     requests: BTreeMap<u64, Request>,
+    /// Completed requests, most recently ended first.
+    recent: VecDeque<Ended>,
     begun: usize,
     ended: usize,
     fresh: usize,
@@ -400,6 +471,7 @@ impl Acc {
             lifecycle: None,
             invalid: false,
             requests: BTreeMap::new(),
+            recent: VecDeque::new(),
             begun: 0,
             ended: 0,
             fresh: 0,
@@ -419,20 +491,7 @@ impl Acc {
 
     fn ingest(&mut self, event: Event, now: Instant) {
         match event {
-            Event::Startup {
-                count_ready,
-                text_ready,
-                startup_queue_depth,
-                warmup,
-                cpu_state_budget_bytes,
-            } => self.startup(
-                count_ready,
-                text_ready,
-                startup_queue_depth,
-                warmup,
-                cpu_state_budget_bytes,
-                now,
-            ),
+            Event::Startup(report) => self.startup(report, now),
             // A stale lifecycle ignores the rest: a replaced producer is the only
             // source of a trustworthy counter.
             _ if self.invalid => {}
@@ -458,6 +517,7 @@ impl Acc {
                         reused: 0,
                         output: 0,
                         ttft: None,
+                        first_output: None,
                         last_output: None,
                         itl: VecDeque::new(),
                         truncated: false,
@@ -489,41 +549,49 @@ impl Acc {
                 None => self.invalid = true,
             },
             Event::End { request_id } => {
-                if self.requests.remove(&request_id).is_some() {
-                    self.ended += 1;
-                } else {
+                let Some(request) = self.requests.remove(&request_id) else {
                     self.invalid = true;
-                }
+                    return;
+                };
+                self.ended += 1;
+                // The quantiles are taken now: the request keeps no producer
+                // after `End`, so these are its final values, final token
+                // included.
+                self.recent.push_front(Ended {
+                    id: request_id,
+                    output: request.output,
+                    ttft: request.ttft,
+                    itl: quantiles(request.itl.into_iter().collect()),
+                    truncated: request.truncated,
+                    first_output: request.first_output,
+                    last_output: request.last_output,
+                });
+                self.recent.truncate(RECENT_ENDED);
             }
         }
     }
 
-    fn startup(
-        &mut self,
-        count_ready: bool,
-        text_ready: bool,
-        queue_depth: usize,
-        warmup: Warmup,
-        cpu_state_budget_bytes: Option<usize>,
-        now: Instant,
-    ) {
-        if self.lifecycle.is_none() {
-            self.lifecycle = Some(Lifecycle {
-                baseline: now,
-                count_ready,
-                text_ready,
-                queue_depth,
-                warmup,
-                cpu_state_budget_bytes,
-            });
-            return;
-        }
-        if let Some(lifecycle) = self.lifecycle.as_mut() {
-            lifecycle.count_ready = count_ready;
-            lifecycle.text_ready = text_ready;
-            lifecycle.queue_depth = queue_depth;
-            lifecycle.warmup = warmup;
-            lifecycle.cpu_state_budget_bytes = cpu_state_budget_bytes;
+    fn startup(&mut self, report: LifecycleReport, now: Instant) {
+        match self.lifecycle.as_mut() {
+            Some(lifecycle) => {
+                lifecycle.count_ready = report.count_ready;
+                lifecycle.text_ready = report.text_ready;
+                lifecycle.queue_depth = report.startup_queue_depth;
+                lifecycle.warmup = report.warmup;
+                lifecycle.cpu_state_budget_bytes = report.cpu_state_budget_bytes;
+                lifecycle.cpu_execution = report.cpu_execution;
+            }
+            None => {
+                self.lifecycle = Some(Lifecycle {
+                    baseline: now,
+                    count_ready: report.count_ready,
+                    text_ready: report.text_ready,
+                    queue_depth: report.startup_queue_depth,
+                    warmup: report.warmup,
+                    cpu_state_budget_bytes: report.cpu_state_budget_bytes,
+                    cpu_execution: report.cpu_execution,
+                })
+            }
         }
     }
 
@@ -540,6 +608,7 @@ impl Acc {
             (None, _) => {
                 let ttft = at.saturating_duration_since(request.started);
                 request.ttft = Some(ttft);
+                request.first_output = Some(at);
                 Some((Kind::Ttft, millis_f64(ttft)))
             }
             (Some(_), Some(last)) => {
@@ -611,6 +680,11 @@ impl Acc {
                 "begun": self.begun,
                 "ended": self.ended,
                 "live": live,
+                "recent_ended": self
+                    .recent
+                    .iter()
+                    .map(|ended| ended_json(ended, self.born))
+                    .collect::<Vec<_>>(),
             },
             "devices": device_json(self.lifecycle.as_ref()?),
             "windows": windows,
@@ -689,13 +763,27 @@ fn startup_json(lifecycle: &Lifecycle) -> Value {
 
 /// The CPU route's logical state budget beside explicitly unknown physical
 /// usage: nothing here measures a device, so that value is `null`, not an
-/// estimate.
+/// estimate. `execution` is the pool choice the build actually made, or `null`
+/// until a built route reports one.
 fn device_json(lifecycle: &Lifecycle) -> Value {
     json!({
         "cpu": {
             "state_budget_bytes": lifecycle.cpu_state_budget_bytes,
             "memory_used_bytes": null,
+            "execution": lifecycle.cpu_execution.as_deref().map(execution_json),
         },
+    })
+}
+
+fn execution_json(execution: &ExecutionReport) -> Value {
+    json!({
+        "policy": execution.policy,
+        "threads": execution.threads,
+        "pools": execution
+            .pools
+            .iter()
+            .map(|pool| json!({"node": pool.node, "cpus": pool.cpus}))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -715,6 +803,24 @@ fn request_json(id: u64, request: &Request, now: Instant) -> Value {
             quantiles(request.itl.iter().copied().collect())
         },
         "truncated": request.truncated,
+    })
+}
+
+/// One completed request against the collector's born instant: the same shape a
+/// live entry reports for its final values, timed on the clock every end shares.
+fn ended_json(ended: &Ended, born: Instant) -> Value {
+    json!({
+        "id": ended.id,
+        "output_tokens": ended.output,
+        "ttft_ms": ended.ttft.map(millis_f64),
+        "itl_ms": ended.itl,
+        "truncated": ended.truncated,
+        "first_output_ms": ended
+            .first_output
+            .map(|at| millis_f64(at.saturating_duration_since(born))),
+        "last_output_ms": ended
+            .last_output
+            .map(|at| millis_f64(at.saturating_duration_since(born))),
     })
 }
 
@@ -761,13 +867,14 @@ mod tests {
     const BUDGET: usize = 1 << 26;
 
     fn startup(count_ready: bool, text_ready: bool, queue_depth: usize, warmup: Warmup) -> Event {
-        Event::Startup {
+        Event::Startup(LifecycleReport {
             count_ready,
             text_ready,
             startup_queue_depth: queue_depth,
             warmup,
             cpu_state_budget_bytes: Some(BUDGET),
-        }
+            cpu_execution: None,
+        })
     }
 
     fn finished() -> Warmup {
@@ -805,7 +912,11 @@ mod tests {
         // The configured logical budget, beside explicitly unknown physical use.
         assert_eq!(
             image["devices"],
-            json!({"cpu": {"state_budget_bytes": BUDGET, "memory_used_bytes": null}})
+            json!({"cpu": {
+                "state_budget_bytes": BUDGET,
+                "memory_used_bytes": null,
+                "execution": null,
+            }})
         );
 
         // A later stage of the same lifecycle updates fields without a restart.
@@ -849,6 +960,64 @@ mod tests {
         assert_eq!(
             acc.image(base).unwrap()["startup"]["warmup"],
             json!({"state": "skipped", "advised_bytes": 0})
+        );
+    }
+
+    #[test]
+    fn execution_reports_the_configured_pools_and_stays_null_until_known() {
+        let base = Instant::now();
+        let mut acc = Acc::new(base, 1);
+        let published = |execution: ExecutionReport| {
+            Event::Startup(LifecycleReport {
+                count_ready: true,
+                text_ready: false,
+                startup_queue_depth: 0,
+                warmup: Warmup::Pending,
+                cpu_state_budget_bytes: Some(BUDGET),
+                cpu_execution: Some(Arc::new(execution)),
+            })
+        };
+        acc.ingest(startup(false, false, 0, Warmup::Pending), base);
+        // An unbuilt route has no execution to report, which is not serial.
+        assert_eq!(
+            acc.image(base).unwrap()["devices"]["cpu"]["execution"],
+            Value::Null
+        );
+
+        acc.ingest(published(ExecutionReport::serial()), base);
+        assert_eq!(
+            acc.image(base).unwrap()["devices"]["cpu"]["execution"],
+            json!({"policy": "serial", "threads": 1, "pools": []})
+        );
+
+        // A pooled route reports the node and CPU groups it actually pinned.
+        acc.ingest(
+            published(ExecutionReport {
+                policy: "spread",
+                threads: 3,
+                pools: vec![
+                    PoolReport {
+                        node: 0,
+                        cpus: vec![0, 1],
+                    },
+                    PoolReport {
+                        node: 2,
+                        cpus: vec![6],
+                    },
+                ],
+            }),
+            base,
+        );
+        assert_eq!(
+            acc.image(base).unwrap()["devices"]["cpu"]["execution"],
+            json!({
+                "policy": "spread",
+                "threads": 3,
+                "pools": [
+                    {"node": 0, "cpus": [0, 1]},
+                    {"node": 2, "cpus": [6]},
+                ],
+            })
         );
     }
 
@@ -1075,6 +1244,174 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_request_keeps_exact_timing_and_its_last_interval() {
+        let base = Instant::now();
+        let mut acc = Acc::new(base, 1);
+        acc.ingest(startup(true, true, 0, finished()), base);
+
+        // Two requests overlap and end out of order: every offset in the summary
+        // is measured against the collector's born instant, not the request's
+        // start, so the two share one clock.
+        let one = base + Duration::from_millis(500);
+        acc.ingest(
+            Event::Begin {
+                request_id: 1,
+                started: one,
+                prompt_tokens: 3,
+            },
+            one,
+        );
+        let two = base + Duration::from_millis(700);
+        acc.ingest(
+            Event::Begin {
+                request_id: 2,
+                started: two,
+                prompt_tokens: 1,
+            },
+            two,
+        );
+        for (id, at) in [
+            (1, base + Duration::from_millis(800)),
+            (2, base + Duration::from_millis(900)),
+            (1, base + Duration::from_millis(1000)),
+            (2, base + Duration::from_millis(1100)),
+            (1, base + Duration::from_millis(1300)),
+        ] {
+            acc.ingest(Event::Output { request_id: id, at }, at);
+        }
+        acc.ingest(
+            Event::End { request_id: 2 },
+            base + Duration::from_millis(1200),
+        );
+        acc.ingest(
+            Event::End { request_id: 1 },
+            base + Duration::from_millis(1400),
+        );
+
+        let image = acc.image(base + Duration::from_millis(1500)).unwrap();
+        assert_eq!(image["requests"]["ended"], 2);
+        assert!(image["requests"]["live"].as_array().unwrap().is_empty());
+        let ended = image["requests"]["recent_ended"].as_array().unwrap();
+        assert_eq!(ended.len(), 2);
+        // Most recently ended first, with the final token's interval kept.
+        assert_eq!(
+            ended[0],
+            json!({
+                "id": 1,
+                "output_tokens": 3,
+                "ttft_ms": 300.0,
+                "itl_ms": {"p50": 200.0, "p95": 300.0, "samples": 2},
+                "truncated": false,
+                "first_output_ms": 800.0,
+                "last_output_ms": 1300.0,
+            })
+        );
+        assert_eq!(
+            ended[1],
+            json!({
+                "id": 2,
+                "output_tokens": 2,
+                "ttft_ms": 200.0,
+                "itl_ms": {"p50": 200.0, "p95": 200.0, "samples": 1},
+                "truncated": false,
+                "first_output_ms": 900.0,
+                "last_output_ms": 1100.0,
+            })
+        );
+    }
+
+    #[test]
+    fn a_retired_request_without_output_reports_nulls_and_absences() {
+        let base = Instant::now();
+        let mut acc = Acc::new(base, 1);
+        acc.ingest(startup(true, true, 0, finished()), base);
+        let started = base + Duration::from_millis(50);
+        acc.ingest(
+            Event::Begin {
+                request_id: 9,
+                started,
+                prompt_tokens: 4,
+            },
+            started,
+        );
+        acc.ingest(
+            Event::End { request_id: 9 },
+            base + Duration::from_millis(60),
+        );
+        assert_eq!(
+            acc.image(base + Duration::from_millis(70)).unwrap()["requests"]["recent_ended"],
+            json!([{
+                "id": 9,
+                "output_tokens": 0,
+                "ttft_ms": null,
+                "itl_ms": {"p50": null, "p95": null, "samples": 0},
+                "truncated": false,
+                "first_output_ms": null,
+                "last_output_ms": null,
+            }])
+        );
+
+        // One output has a TTFT and no interval to measure.
+        acc.ingest(
+            Event::Begin {
+                request_id: 10,
+                started,
+                prompt_tokens: 1,
+            },
+            started,
+        );
+        acc.ingest(
+            Event::Output {
+                request_id: 10,
+                at: base + Duration::from_millis(80),
+            },
+            base,
+        );
+        acc.ingest(
+            Event::End { request_id: 10 },
+            base + Duration::from_millis(90),
+        );
+        assert_eq!(
+            acc.image(base + Duration::from_millis(100)).unwrap()["requests"]["recent_ended"][0],
+            json!({
+                "id": 10,
+                "output_tokens": 1,
+                "ttft_ms": 30.0,
+                "itl_ms": {"p50": null, "p95": null, "samples": 0},
+                "truncated": false,
+                "first_output_ms": 80.0,
+                "last_output_ms": 80.0,
+            })
+        );
+    }
+
+    #[test]
+    fn recent_ended_retains_only_the_last_sixteen() {
+        let base = Instant::now();
+        let mut acc = Acc::new(base, 1);
+        acc.ingest(startup(true, true, 0, finished()), base);
+        for id in 1..=RECENT_ENDED as u64 + 1 {
+            let started = base + Duration::from_millis(id);
+            acc.ingest(
+                Event::Begin {
+                    request_id: id,
+                    started,
+                    prompt_tokens: 1,
+                },
+                started,
+            );
+            acc.ingest(Event::End { request_id: id }, started);
+        }
+        let image = acc.image(base + Duration::from_millis(100)).unwrap();
+        assert_eq!(image["requests"]["ended"], RECENT_ENDED + 1);
+        let ended = image["requests"]["recent_ended"].as_array().unwrap();
+        assert_eq!(ended.len(), RECENT_ENDED);
+        // Newest first: the one that fell out is the oldest end.
+        assert_eq!(ended[0]["id"], RECENT_ENDED as u64 + 1);
+        assert_eq!(ended[RECENT_ENDED - 1]["id"], 2);
+    }
+
+    #[test]
     fn a_lane_gap_hides_the_payload_for_the_rest_of_the_collector() {
         let base = Instant::now();
         let mut acc = Acc::new(base, 1);
@@ -1159,7 +1496,7 @@ mod tests {
             let mut acc = Acc::new(base, 1);
             acc.ingest(startup(true, true, 0, finished()), base);
             acc.ingest(begin(1), base);
-            acc.ingest(malformed, base);
+            acc.ingest(malformed.clone(), base);
             assert!(acc.image(base).is_none(), "{malformed:?} stayed fresh");
         }
 

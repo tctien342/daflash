@@ -16,13 +16,18 @@
 //! Liveness is the listener's, not the build's: health stays live with both stages
 //! false after a failure.
 
-use super::{CpuChat, coordinator::CpuCoordinator};
+use super::{
+    CpuChat,
+    coordinator::CpuCoordinator,
+    cpu_pools::{CpuPoolConfig, CpuSelection},
+};
 use crate::{
     pack::{QfnPack, WarmStop},
     request::{
         ChatEngine, ChatRequest, Generation, Preflight, PromptRequest, Readiness, StartError,
+        ToolChat,
     },
-    telemetry::stats::{self, Event, Stats, Warmup},
+    telemetry::stats::{self, Event, ExecutionReport, LifecycleReport, PoolReport, Stats, Warmup},
 };
 use std::{
     sync::{
@@ -71,6 +76,9 @@ struct State {
     queued: usize,
     warmup: Warmup,
     cpu_state_budget_bytes: Option<usize>,
+    /// The CPU execution this route actually configured. `None` until the build
+    /// publishes it: an unbuilt route has no answer, which is not serial.
+    cpu_execution: Option<Arc<ExecutionReport>>,
 }
 
 /// The engine a `serve` listener holds while its route is being built.
@@ -105,6 +113,7 @@ impl Startup {
                 queued: 0,
                 warmup: Warmup::Pending,
                 cpu_state_budget_bytes: None,
+                cpu_execution: None,
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -127,6 +136,8 @@ impl Startup {
     ///
     /// The pack stays published for the one warmup pass [`Self::warm`] runs after
     /// readiness: the pass advises the pages of the very lease generation serves.
+    /// The serial route: `--cpu-threads 1`, or the sole choice of a route that
+    /// runs no CPU graph. No topology is discovered.
     pub fn start_cpu(
         self: &Arc<Self>,
         pack: QfnPack,
@@ -134,8 +145,86 @@ impl Startup {
         context_limit: usize,
         state_budget_bytes: usize,
     ) -> Result<(), String> {
+        self.start_cpu_with(
+            pack,
+            slots,
+            context_limit,
+            state_budget_bytes,
+            CpuSelection::Serial,
+        )
+    }
+
+    /// The automatic route: the operator named no count, so every CPU this
+    /// process may run on is selected here, once, from the affinity-intersected
+    /// topology.
+    pub fn start_cpu_auto(
+        self: &Arc<Self>,
+        pack: QfnPack,
+        slots: usize,
+        context_limit: usize,
+        state_budget_bytes: usize,
+    ) -> Result<(), String> {
+        self.start_cpu_with(
+            pack,
+            slots,
+            context_limit,
+            state_budget_bytes,
+            CpuSelection::Auto,
+        )
+    }
+
+    /// The pooled route: one pool set is built here, on the build worker, and its
+    /// executor is shared by the canary and every session this route admits.
+    ///
+    /// The build is the only place pools are chosen or discovered. A refused
+    /// selection returns its cause to the worker like any other startup failure;
+    /// it never falls back to the serial route behind the operator's back.
+    pub fn start_cpu_pooled(
+        self: &Arc<Self>,
+        pack: QfnPack,
+        slots: usize,
+        context_limit: usize,
+        state_budget_bytes: usize,
+        pools: CpuPoolConfig,
+    ) -> Result<(), String> {
+        self.start_cpu_with(
+            pack,
+            slots,
+            context_limit,
+            state_budget_bytes,
+            CpuSelection::Fixed(pools),
+        )
+    }
+
+    fn start_cpu_with(
+        self: &Arc<Self>,
+        pack: QfnPack,
+        slots: usize,
+        context_limit: usize,
+        state_budget_bytes: usize,
+        selection: CpuSelection,
+    ) -> Result<(), String> {
+        let set = selection.build()?;
+        let (execution, cpu_execution) = match &set {
+            Some(set) => {
+                let report = ExecutionReport {
+                    policy: set.policy(),
+                    threads: set.threads(),
+                    pools: set
+                        .groups()
+                        .iter()
+                        .map(|group| PoolReport {
+                            node: group.node,
+                            cpus: group.cpus.clone(),
+                        })
+                        .collect(),
+                };
+                (Some(set.execution()), Arc::new(report))
+            }
+            None => (None, Arc::new(ExecutionReport::serial())),
+        };
         let mut coordinator =
-            CpuCoordinator::build(pack, slots, context_limit, state_budget_bytes)?;
+            CpuCoordinator::build(pack, slots, context_limit, state_budget_bytes, execution)?;
         coordinator.observe_with(self.stats.clone());
         let built = Arc::new(CpuChat(coordinator));
         let pack = built
@@ -145,6 +234,7 @@ impl Startup {
         self.publish_counting(
             Arc::clone(&built) as Arc<dyn ChatEngine>,
             Some(state_budget_bytes),
+            Some(cpu_execution),
         );
         if self.stopped() {
             return Err("startup stopped before the canary".into());
@@ -210,6 +300,7 @@ impl Startup {
             state.engine = None;
             state.pack = None;
             state.cpu_state_budget_bytes = None;
+            state.cpu_execution = None;
             state.warmup = Warmup::Skipped { advised_bytes: 0 };
             self.observe(&state);
         }
@@ -228,12 +319,18 @@ impl Startup {
 
     /// Publish the checked route and wake the queue: a count may now answer, a
     /// generation still waits for the canary.
-    fn publish_counting(&self, engine: Arc<dyn ChatEngine>, cpu_state_budget_bytes: Option<usize>) {
+    fn publish_counting(
+        &self,
+        engine: Arc<dyn ChatEngine>,
+        cpu_state_budget_bytes: Option<usize>,
+        cpu_execution: Option<Arc<ExecutionReport>>,
+    ) {
         {
             let mut state = self.state.lock().unwrap();
             state.engine = Some(engine);
             state.phase = Phase::Counting;
             state.cpu_state_budget_bytes = cpu_state_budget_bytes;
+            state.cpu_execution = cpu_execution;
             self.observe(&state);
         }
         self.changed.notify_all();
@@ -256,13 +353,14 @@ impl Startup {
     /// queue, readiness and warmup updates have the same order as their owner.
     fn observe(&self, state: &State) {
         if let Some(stats) = &self.stats {
-            stats.emit(Event::Startup {
+            stats.emit(Event::Startup(LifecycleReport {
                 count_ready: state.engine.is_some(),
                 text_ready: state.phase == Phase::Ready,
                 startup_queue_depth: state.queued,
                 warmup: state.warmup,
                 cpu_state_budget_bytes: state.cpu_state_budget_bytes,
-            });
+                cpu_execution: state.cpu_execution.clone(),
+            }));
         }
     }
 
@@ -307,6 +405,15 @@ impl ChatEngine for Startup {
         preflight: Preflight,
     ) -> Result<Generation, StartError> {
         self.ready_engine()?.start_with(request, preflight)
+    }
+
+    fn start_tool_chat_with(
+        &self,
+        request: ToolChat,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        self.ready_engine()?
+            .start_tool_chat_with(request, preflight)
     }
 
     fn count_tokens(&self, request: PromptRequest) -> Result<usize, StartError> {
@@ -429,6 +536,7 @@ mod tests {
         pool: SlotPool<Delta, ChatEnd>,
         starts: AtomicUsize,
         counts: AtomicUsize,
+        tools: AtomicUsize,
         deadline: Mutex<Option<Instant>>,
     }
 
@@ -438,6 +546,7 @@ mod tests {
                 pool: SlotPool::new(1, 2),
                 starts: AtomicUsize::new(0),
                 counts: AtomicUsize::new(0),
+                tools: AtomicUsize::new(0),
                 deadline: Mutex::new(None),
             })
         }
@@ -450,12 +559,40 @@ mod tests {
             self.counts.load(Ordering::Relaxed)
         }
 
+        fn tools(&self) -> usize {
+            self.tools.load(Ordering::Relaxed)
+        }
+
         /// The ingress deadline the last started request reached preflight with.
         fn deadline(&self) -> Instant {
             self.deadline
                 .lock()
                 .unwrap()
                 .expect("a request reached the published route")
+        }
+
+        /// The one slot a started generation takes, so a text and a tool request
+        /// share the same admission and terminal event.
+        fn generation(
+            &self,
+            prompt_tokens: usize,
+            preflight: Preflight,
+        ) -> Result<Generation, StartError> {
+            *self.deadline.lock().unwrap() = preflight.deadline;
+            let events = self
+                .pool
+                .try_submit(|slot| {
+                    let _ = slot.commit(Delta::Content("ok".into()));
+                    ChatEnd::Finished {
+                        reason: FinishReason::Stop,
+                        completion_tokens: 1,
+                    }
+                })
+                .map_err(|_| StartError::Full)?;
+            Ok(Generation {
+                prompt_tokens,
+                events,
+            })
         }
     }
 
@@ -470,21 +607,16 @@ mod tests {
             preflight: Preflight,
         ) -> Result<Generation, StartError> {
             self.starts.fetch_add(1, Ordering::Relaxed);
-            *self.deadline.lock().unwrap() = preflight.deadline;
-            let events = self
-                .pool
-                .try_submit(|slot| {
-                    let _ = slot.commit(Delta::Content("ok".into()));
-                    ChatEnd::Finished {
-                        reason: FinishReason::Stop,
-                        completion_tokens: 1,
-                    }
-                })
-                .map_err(|_| StartError::Full)?;
-            Ok(Generation {
-                prompt_tokens: request.messages.len(),
-                events,
-            })
+            self.generation(request.messages.len(), preflight)
+        }
+
+        fn start_tool_chat_with(
+            &self,
+            request: ToolChat,
+            preflight: Preflight,
+        ) -> Result<Generation, StartError> {
+            self.tools.fetch_add(1, Ordering::Relaxed);
+            self.generation(request.messages.len(), preflight)
         }
 
         fn count_tokens(&self, request: PromptRequest) -> Result<usize, StartError> {
@@ -574,15 +706,40 @@ mod tests {
     }
 
     fn chat() -> String {
-        let body = json!({
+        post(json!({
             "model": "startup-fixture",
             "messages": [{"role": "user", "content": "Hello?"}],
-        })
-        .to_string();
+        }))
+    }
+
+    /// A chat-completions request, held exactly as a client sends it.
+    fn post(body: Value) -> String {
+        let body = body.to_string();
         format!(
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         )
+    }
+
+    /// The same generation request on the tools route, which reaches the engine
+    /// through `start_tool_chat_with` instead of the text `start_with`.
+    fn tools_chat() -> String {
+        post(json!({
+            "model": "startup-fixture",
+            "messages": [{"role": "user", "content": "Hello?"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "looks a city up",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"],
+                    },
+                },
+            }],
+        }))
     }
 
     fn error_body(response: &str) -> Value {
@@ -622,7 +779,7 @@ mod tests {
         // The checked build publishes its counting stage: a count answers from the
         // same route, and generation still waits for the canary.
         let fixture = Fixture::new();
-        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None);
+        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None, None);
         assert_eq!(
             listener.health(),
             json!({"live": true, "count_ready": true, "text_ready": false})
@@ -669,10 +826,42 @@ mod tests {
         // The seat the refusal did not take still holds the one queued request.
         wait_until(&shell, 1);
         let fixture = Fixture::new();
-        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None);
+        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None, None);
         shell.advance(Phase::Ready);
         assert!(read(first).starts_with("HTTP/1.1 200 "));
         assert_eq!(fixture.starts(), 1);
+    }
+
+    #[test]
+    fn a_tool_chat_waits_for_the_canary_then_reaches_the_published_route() {
+        let shell = Startup::new(1, WAIT);
+        let listener = Listener::start(&shell);
+        let fixture = Fixture::new();
+        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None, None);
+        // A tool request is a generation request: it takes the one seat and waits
+        // for the canary instead of reaching the counting route.
+        let queued = listener.send(&tools_chat());
+        wait_until(&shell, 1);
+        assert_eq!(fixture.tools(), 0, "a tool chat started before the canary");
+        shell.advance(Phase::Ready);
+        let response = read(queued);
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(response.contains("ok"), "{response}");
+        assert_eq!(
+            fixture.tools(),
+            1,
+            "the shell did not dispatch the tool chat"
+        );
+        assert_eq!(fixture.starts(), 0, "the tool chat took the text route");
+
+        // A failed startup refuses a tool request with the shell's own generic
+        // message, not with the default engine's "tool calling is not available".
+        shell.fail();
+        let refused = read(listener.send(&tools_chat()));
+        let (head, _) = refused.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("HTTP/1.1 503 "), "{head}");
+        assert_eq!(error_body(&refused)["error"]["message"], NOT_READY);
+        assert_eq!(fixture.tools(), 1);
     }
 
     #[test]
@@ -698,7 +887,7 @@ mod tests {
         let shell = Startup::new(1, WAIT);
         let listener = Listener::start(&shell);
         let fixture = Fixture::new();
-        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None);
+        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None, None);
         let abandoned = listener.send(&chat());
         wait_until(&shell, 1);
         drop(abandoned);
@@ -716,7 +905,7 @@ mod tests {
         let shell = Startup::new(1, WAIT);
         let listener = Listener::start(&shell);
         let fixture = Fixture::new();
-        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None);
+        shell.publish_counting(Arc::clone(&fixture) as Arc<dyn ChatEngine>, None, None);
         let queued = listener.send(&chat());
         wait_until(&shell, 1);
         shell.fail();

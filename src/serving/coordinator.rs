@@ -1,17 +1,17 @@
 //! Readiness and immediate admission for the pinned CPU text route.
 use super::{
-    ChargedTarget, MODEL, TargetText, Writer, generate_for_target,
+    ChargedTarget, MODEL, TargetText, ToolCalls, Writer, generate_for_target, generate_tool_target,
     session::{CpuAdmission, OwnedCpuSession, SessionError},
     start_error, submit_immediate,
 };
 use crate::{
-    cpu::greedy,
+    cpu::{greedy, numa::CpuExecution},
     model::{self, QfnTokenizer},
     pack::QfnPack,
     profiles::{OperatorPolicy, ProfileError, ResolvedProfile, RopeScale, RouteCapabilities},
     request::{
         ChatEnd, ChatRequest, Delta, Generation, Message, Preflight, PromptRequest, Quality,
-        StartError,
+        StartError, ToolChat,
     },
     scheduler::CpuByteBudget,
     slots::SlotPool,
@@ -33,6 +33,9 @@ pub(super) struct CpuCoordinator {
     family: ReadyFamily,
     policy: OperatorPolicy,
     state_budget: CpuByteBudget,
+    /// The one pool set the canary and every session bind through. `None` is the
+    /// serial route, which no operator flag asked to change.
+    execution: Option<Arc<CpuExecution>>,
     pool: SlotPool<Delta, ChatEnd>,
     stats: Option<Stats>,
     #[cfg(test)]
@@ -46,6 +49,19 @@ enum ReadyFamily {
     },
     #[cfg(test)]
     Moe(Arc<BoundMoeV1>),
+}
+
+impl ReadyFamily {
+    /// The pinned QFN route: the only family that renders the tool template.
+    fn qfn(&self) -> Result<(&Arc<QfnPack>, &Arc<QfnTokenizer>), StartError> {
+        match self {
+            ReadyFamily::Qfn { pack, tokenizer } => Ok((pack, tokenizer)),
+            #[cfg(test)]
+            ReadyFamily::Moe(_) => Err(StartError::Unavailable(
+                "tool calling is not available for this model family".into(),
+            )),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -74,6 +90,7 @@ impl CpuCoordinator {
         slots: usize,
         context_limit: usize,
         state_budget_bytes: usize,
+        execution: Option<Arc<CpuExecution>>,
     ) -> Result<Self, String> {
         if slots == 0
             || context_limit == 0
@@ -91,6 +108,7 @@ impl CpuCoordinator {
             },
             policy,
             state_budget,
+            execution,
             pool: SlotPool::new(slots, OUTPUT_CREDIT),
             stats: None,
             #[cfg(test)]
@@ -109,9 +127,10 @@ impl CpuCoordinator {
         match &self.family {
             ReadyFamily::Qfn { pack, .. } => {
                 let state_budget = &self.state_budget;
+                let execution = self.execution.clone();
                 check_startup_canary(
                     || {
-                        CpuAdmission::reserve(Arc::clone(pack), state_budget)
+                        CpuAdmission::reserve(Arc::clone(pack), execution.clone(), state_budget)
                             .map_err(|e| e.to_string())?
                             .bind()
                             .map_err(|e| e.to_string())
@@ -141,8 +160,9 @@ impl CpuCoordinator {
         slots: usize,
         context_limit: usize,
         state_budget_bytes: usize,
+        execution: Option<Arc<CpuExecution>>,
     ) -> Result<Self, String> {
-        let ready = Self::build(pack, slots, context_limit, state_budget_bytes)?;
+        let ready = Self::build(pack, slots, context_limit, state_budget_bytes, execution)?;
         ready.canary()?;
         Ok(ready)
     }
@@ -175,6 +195,7 @@ impl CpuCoordinator {
             family: ReadyFamily::Moe(model),
             policy,
             state_budget,
+            execution: None,
             pool,
             stats: None,
             retained: None,
@@ -352,11 +373,18 @@ impl CpuCoordinator {
                         model::render_text_chat(tokenizer, messages)
                     })
                 })?;
+                let execution = self.execution.clone();
                 launch_with(
                     &self.pool,
                     Arc::clone(tokenizer),
                     checked,
-                    || CpuAdmission::reserve(Arc::clone(pack), &self.state_budget),
+                    || {
+                        CpuAdmission::reserve(
+                            Arc::clone(pack),
+                            execution.clone(),
+                            &self.state_budget,
+                        )
+                    },
                     CpuAdmission::bind,
                     observation,
                     |cpu, tok, prompt, limit, slot| {
@@ -371,6 +399,40 @@ impl CpuCoordinator {
                 })
             }
         }
+    }
+
+    /// The tool-enabled offer: the same resolution, one render and one state
+    /// charge as [`Self::offer`], with the generated frames parsed into calls.
+    pub(super) fn offer_tool_chat(
+        &self,
+        chat: ToolChat,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        let (pack, tokenizer) = self.family.qfn()?;
+        let calls = ToolCalls::new(&chat);
+        let observation = self.stats.clone().map(|stats| (stats, Instant::now()));
+        let checked = within_deadline(preflight, Instant::now, || {
+            check_rendered(
+                &self.policy,
+                preflight.quality,
+                &chat.model,
+                chat.context_limit,
+                chat.max_tokens,
+                || model::render_tool_chat(tokenizer, &chat),
+            )
+        })?;
+        let execution = self.execution.clone();
+        launch_with(
+            &self.pool,
+            Arc::clone(tokenizer),
+            checked,
+            || CpuAdmission::reserve(Arc::clone(pack), execution.clone(), &self.state_budget),
+            CpuAdmission::bind,
+            observation,
+            move |cpu, tok, prompt, limit, slot| {
+                generate_tool_target(cpu, tok, prompt, limit, slot, calls)
+            },
+        )
     }
 
     /// Count the prompt this route would render for generation. It shares model
@@ -470,20 +532,34 @@ fn check_offer(
     request: ChatRequest,
     render: impl FnOnce(&[Message]) -> Result<Vec<u32>, String>,
 ) -> Result<CheckedOffer, StartError> {
-    let (profile, prompt) = resolve_prompt(
+    let messages = request.messages;
+    check_rendered(
         policy,
+        quality,
         &request.model,
         request.context_limit,
-        quality,
-        &request.messages,
-        render,
-    )?;
+        request.max_tokens,
+        || render(&messages),
+    )
+}
+
+/// The same preflight for a request that renders itself from other fields, so a
+/// tools request resolves, renders and charges exactly as a text one does.
+fn check_rendered(
+    policy: &OperatorPolicy,
+    quality: Option<Quality>,
+    model: &str,
+    context_limit: Option<usize>,
+    max_tokens: usize,
+    render: impl FnOnce() -> Result<Vec<u32>, String>,
+) -> Result<CheckedOffer, StartError> {
+    let (profile, prompt) = resolve_rendered(policy, model, context_limit, quality, render)?;
     profile
-        .check_budget(prompt.len(), request.max_tokens)
+        .check_budget(prompt.len(), max_tokens)
         .map_err(start_error)?;
     Ok(CheckedOffer {
         prompt,
-        limit: request.max_tokens,
+        limit: max_tokens,
     })
 }
 
@@ -510,10 +586,20 @@ fn resolve_prompt(
     messages: &[Message],
     render: impl FnOnce(&[Message]) -> Result<Vec<u32>, String>,
 ) -> Result<(ResolvedProfile, Vec<u32>), StartError> {
+    resolve_rendered(policy, model, context_limit, quality, || render(messages))
+}
+
+fn resolve_rendered(
+    policy: &OperatorPolicy,
+    model: &str,
+    context_limit: Option<usize>,
+    quality: Option<Quality>,
+    render: impl FnOnce() -> Result<Vec<u32>, String>,
+) -> Result<(ResolvedProfile, Vec<u32>), StartError> {
     let profile = policy
         .resolve(model, context_limit, quality.map(Quality::name))
         .map_err(start_error)?;
-    let prompt = render(messages).map_err(StartError::Invalid)?;
+    let prompt = render().map_err(StartError::Invalid)?;
     Ok((profile, prompt))
 }
 

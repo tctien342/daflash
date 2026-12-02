@@ -80,8 +80,8 @@ is dropped the lane disconnects and the thread returns.
 | `uptime_ms` | Since the collector started. |
 | `startup` | `live`, `count_ready`, `text_ready`, `queue_depth`, `warmup`. |
 | `scheduler` | `active_slots`, `queued_slots`. |
-| `requests` | `begun`, `ended` and the live list. |
-| `devices` | `cpu`: `state_budget_bytes`, `memory_used_bytes`. |
+| `requests` | `begun`, `ended`, the live list and the retired list. |
+| `devices` | `cpu`: `state_budget_bytes`, `memory_used_bytes`, `execution`. |
 | `windows` | The named trailing windows. |
 | `totals` | Token counters and `samples_dropped`. |
 
@@ -98,9 +98,15 @@ immediately because the serving route admits Q=0 requests today, so
 `startup.queue_depth` instead, never in both.
 
 `devices.cpu` is `{"state_budget_bytes": <configured logical bytes> | null,
-"memory_used_bytes": null}` — the budget is the configured logical figure, and
-nothing here measures physical usage, so that value stays `null` rather than
-being estimated.
+"memory_used_bytes": null, "execution": <report> | null}` — the budget is the
+configured logical figure, and nothing here measures physical usage, so that
+value stays `null` rather than being estimated.
+
+`devices.cpu.execution` reports the CPU execution the build actually configured:
+`{"policy": "serial" | "local" | "spread", "threads": n, "pools": [{"node": id,
+"cpus": [id, ...]}]}`. `pools` is every group whose workers are pinned and empty
+exactly for `serial`, which is one thread on the caller with no probe. `null`
+means the build has not published a choice yet, which is not the serial route.
 
 Each live request carries `id`, `phase` (`prefill` from `Begin` until the
 producer's `Decode` event, the only writer of that field; an output token does
@@ -110,6 +116,18 @@ not move it), `prompt_tokens`, `age_ms`, `fresh_prefill_tokens`,
 reused, and this module never derives identity from a slot index, which the
 slot writer does not expose. Request state is bounded by the slots the route
 admits.
+
+`requests.recent_ended` keeps the last 16 completed requests, most recently
+ended first, so a short request's final intervals survive its `End`. Each entry
+carries `id`, `output_tokens`, `ttft_ms`, `itl_ms` and `truncated` with the
+values the live entry had at `End`, including the inter-token interval to the
+final token, plus `first_output_ms` and `last_output_ms`: integer-valued
+millisecond offsets from the collector's start (rounded to three decimals), and
+`null` when the request produced no output. They are content-free — no prompt,
+text, token IDs or HTTP identity — and a lane gap hides them with the rest of
+the payload; retention never invents a summary for a request whose `Begin` was
+lost. A live entry and a retired one never describe the same request in one
+image.
 
 ### Windows and units
 
