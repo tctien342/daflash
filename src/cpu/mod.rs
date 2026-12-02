@@ -16,7 +16,7 @@ use core::fmt;
 use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::gpu_experts::{GpuExperts, QSA_LAYER, QsaDevice, QsaKernel};
+use crate::gpu_experts::{GdnDevice, GpuExperts, QsaDevice, QsaKernel};
 #[cfg(test)]
 use crate::manifest::TensorInfo;
 use crate::{
@@ -64,6 +64,8 @@ pub enum CpuError {
     Qsa(&'static str),
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     GpuQsa(String),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    GpuGdn(String),
     Layer {
         index: usize,
         source: Box<CpuError>,
@@ -89,6 +91,8 @@ impl fmt::Display for CpuError {
             Self::Qsa(detail) => write!(f, "QSA: {detail}"),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Self::GpuQsa(error) => write!(f, "CUDA QSA: {error}"),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::GpuGdn(error) => write!(f, "CUDA GDN: {error}"),
             Self::Layer { index, source } => write!(f, "QFN layer {index}: {source}"),
         }
     }
@@ -107,7 +111,7 @@ impl std::error::Error for CpuError {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 enum EvalDevice<'step, 'pack> {
     Experts(&'step mut GpuExperts<'pack>),
-    Qsa(&'step mut QsaDevice),
+    Mixers(&'step mut DeviceMixers<'pack>),
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -115,7 +119,7 @@ impl<'pack> EvalDevice<'_, 'pack> {
     fn reborrow(&mut self) -> EvalDevice<'_, 'pack> {
         match self {
             Self::Experts(device) => EvalDevice::Experts(device),
-            Self::Qsa(device) => EvalDevice::Qsa(device),
+            Self::Mixers(devices) => EvalDevice::Mixers(devices),
         }
     }
 }
@@ -133,6 +137,8 @@ enum LayerState {
 enum Pending {
     Gdn(GdnState),
     Qsa(QsaUpdate),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    GdnDevice,
 }
 
 struct PreparedStep {
@@ -145,6 +151,8 @@ impl LayerState {
     fn commit(&mut self, delta: Pending) {
         match (self, delta) {
             (Self::Gdn(state), Pending::Gdn(next)) => *state = next,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            (Self::Gdn(state), Pending::GdnDevice) => debug_assert_eq!(state.logical_f32_len(), 0),
             (Self::Qsa(state), Pending::Qsa(next)) => state.commit(next),
             _ => unreachable!("state and prepared delta are paired by the graph"),
         }
@@ -218,17 +226,39 @@ impl Layer {
         eps: f32,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))] gpu: Option<(
             usize,
+            usize,
             EvalDevice<'_, '_>,
         )>,
     ) -> Result<Pending, CpuError> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let (experts, qsa) = match gpu {
-            Some((layer, EvalDevice::Experts(device))) => (Some((layer, device)), None),
-            Some((QSA_LAYER, EvalDevice::Qsa(device))) => (None, Some(device)),
-            _ => (None, None),
+        let (experts, qsa, gdn) = match gpu {
+            Some((_, layer, EvalDevice::Experts(device))) => (Some((layer, device)), None, None),
+            Some((pos, layer, EvalDevice::Mixers(devices))) => {
+                let qsa = devices
+                    .qsa
+                    .as_mut()
+                    .filter(|qsa| qsa.manages(layer))
+                    .map(|qsa| (layer, qsa));
+                let gdn = devices
+                    .gdn
+                    .as_mut()
+                    .filter(|gdn| gdn.manages(layer))
+                    .map(|gdn| (pos, layer, gdn));
+                let experts = devices.experts.as_mut().map(|gpu| (layer, gpu));
+                (experts, qsa, gdn)
+            }
+            None => (None, None, None),
         };
         let (mixed, injection) = self.attention.mix(x, width, eps)?;
         let (y, pending) = match (&self.mixer, state) {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            (TokenMixer::Gdn(_), LayerState::Gdn(_)) if gdn.is_some() => {
+                let (pos, layer, device) = gdn.expect("matched a device-owned GDN layer");
+                let y = device
+                    .prepare(pos, layer, &mixed)
+                    .map_err(CpuError::GpuGdn)?;
+                (y, Pending::GdnDevice)
+            }
             (TokenMixer::Gdn(m), LayerState::Gdn(s)) => {
                 let (y, next) = m.prepare(s, &mixed)?;
                 (y, Pending::Gdn(next))
@@ -299,35 +329,94 @@ pub struct QfnCpu<'a> {
     frontier: Frontier,
 }
 
-/// A development eval with exclusive ownership of both the CPU selector and
-/// its layer-3 device K/V. Neither half can be detached or rebound.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub struct GpuQsaEval<'pack> {
+struct DeviceMixers<'pack> {
+    experts: Option<GpuExperts<'pack>>,
+    qsa: Option<QsaDevice>,
+    gdn: Option<GdnDevice>,
+}
+
+/// Development eval with exclusive ownership of the CPU and CUDA token
+/// frontiers. Neither half can be detached, checkpointed or rebound.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub struct GpuMixerEval<'pack> {
     cpu: QfnCpu<'pack>,
-    device: QsaDevice,
+    devices: DeviceMixers<'pack>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-impl<'pack> GpuQsaEval<'pack> {
+impl<'pack> GpuMixerEval<'pack> {
     pub fn open(
         pack: &'pack QfnPack,
         cubin: &std::path::Path,
         tokens: usize,
         preset: &str,
     ) -> Result<Self, String> {
-        let kernel = match preset {
-            "ordinary" => QsaKernel::Ordinary,
-            "online" => QsaKernel::Online,
-            _ => return Err("DAFLASH_QSA_KERNEL must be ordinary or online".into()),
-        };
-        let cpu = QfnCpu::new(pack).map_err(|error| error.to_string())?;
-        let device = crate::gpu_experts::open_qsa(pack, cubin, tokens, kernel)?;
-        Ok(Self { cpu, device })
+        Self::open_with_mixers(pack, tokens, Some((cubin, preset)), None)
+    }
+
+    pub fn open_with_mixers(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        qsa: Option<(&std::path::Path, &str)>,
+        gdn: Option<(&std::path::Path, bool)>,
+    ) -> Result<Self, String> {
+        Self::open_hybrid(
+            pack,
+            tokens,
+            qsa.map(|(path, preset)| (path, preset, false)),
+            gdn,
+            None,
+        )
+    }
+
+    /// Eval-only placement. Size both stateful mixers before the expert caches
+    /// sample their physical headroom. Only the shared host owns commit.
+    pub fn open_hybrid(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        qsa: Option<(&std::path::Path, &str, bool)>,
+        gdn: Option<(&std::path::Path, bool)>,
+        experts: Option<&std::path::Path>,
+    ) -> Result<Self, String> {
+        use crate::gpu_experts::{mixer_cards, open_gdn, open_qsa};
+        let mut cpu = QfnCpu::new(pack).map_err(|error| error.to_string())?;
+        let cards = mixer_cards(experts.is_some())?;
+        let first = cards[0];
+        let qsa = qsa
+            .map(|(path, preset, all)| {
+                let kernel = match preset {
+                    "ordinary" => QsaKernel::Ordinary,
+                    "online" => QsaKernel::Online,
+                    _ => return Err("DAFLASH_QSA_KERNEL must be ordinary or online".into()),
+                };
+                open_qsa(pack, path, tokens, kernel, all, first)
+            })
+            .transpose()?;
+        let gdn = gdn
+            .map(|(path, all)| open_gdn(pack, path, all, first))
+            .transpose()?;
+        let experts = experts
+            .map(|path| GpuExperts::open_cards(pack, path, &cards, true))
+            .transpose()?;
+        if let Some(gdn) = &gdn {
+            for (index, state) in cpu.frontier.layers.iter_mut().enumerate() {
+                if let LayerState::Gdn(state) = state
+                    && gdn.manages(index)
+                {
+                    state.release_for_device();
+                }
+            }
+        }
+        Ok(Self {
+            cpu,
+            devices: DeviceMixers { experts, qsa, gdn },
+        })
     }
 
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, CpuError> {
         self.cpu
-            .step_inner(token, Some(EvalDevice::Qsa(&mut self.device)))
+            .step_inner(token, Some(EvalDevice::Mixers(&mut self.devices)))
     }
 
     pub fn position(&self) -> u64 {
@@ -335,9 +424,21 @@ impl<'pack> GpuQsaEval<'pack> {
     }
 
     pub fn finish(self) -> Result<(), String> {
-        crate::gpu_experts::finish_qsa(self.device)
+        if let Some(experts) = self.devices.experts {
+            experts.finish()?;
+        }
+        if let Some(gdn) = self.devices.gdn {
+            crate::gpu_experts::finish_gdn(gdn)?;
+        }
+        if let Some(qsa) = self.devices.qsa {
+            crate::gpu_experts::finish_qsa(qsa)?;
+        }
+        Ok(())
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub type GpuQsaEval<'a> = GpuMixerEval<'a>;
 
 impl<'a> QfnCpu<'a> {
     /// Bind the exact graph to this immutable pack without copying packed projections.
@@ -545,8 +646,23 @@ impl<'a> QfnCpu<'a> {
         // Publish only after the entire token, including logits, succeeded.
         // Neither commit can allocate or enqueue.
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        if let Some(EvalDevice::Qsa(qsa)) = gpu {
-            qsa.commit(pos);
+        if let Some(EvalDevice::Mixers(devices)) = gpu {
+            if let Some(gdn) = devices.gdn.as_ref()
+                && !gdn.ready(pos)
+            {
+                return Err(CpuError::Graph("incomplete staged GDN token"));
+            }
+            if let Some(qsa) = devices.qsa.as_ref()
+                && !qsa.ready(pos)
+            {
+                return Err(CpuError::Graph("incomplete staged QSA token"));
+            }
+            if let Some(qsa) = devices.qsa.as_mut() {
+                qsa.commit(pos);
+            }
+            if let Some(gdn) = devices.gdn.as_mut() {
+                gdn.commit(pos);
+            }
         }
         Ok(self.commit_step(prepared))
     }
@@ -626,7 +742,8 @@ impl<'a> QfnCpu<'a> {
                         width,
                         eps,
                         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                        gpu.as_mut().map(|gpu| (i, gpu.reborrow())),
+                        gpu.as_mut()
+                            .map(|gpu| (self.frontier.pos as usize, i, gpu.reborrow())),
                     )
                     .map_err(|source| layer_error(i, source))?,
             );

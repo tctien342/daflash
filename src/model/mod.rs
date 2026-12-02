@@ -12,14 +12,17 @@ mod tokenizer;
 pub use bpe::QfnTokenizer;
 #[cfg(test)]
 pub(crate) use bpe::test_fixture::text_chat_tokenizer;
-pub use chat::render_text_chat;
+pub use chat::{render_text_chat, render_tool_chat};
 pub use config::{Attention, GdnConfig, MoeConfig, PleConfig, QfnConfig, QsaConfig};
 #[cfg(test)]
 pub(crate) use family::{
     FamilyKind, FamilyValidationError, MandatoryOp, OpKind, OpLayout, PositionEncoding,
     SchemaValidatedFamilyPlan, validate_family,
 };
-pub use output::{END_OF_TEXT_ID, EOT_ID, OutputToken, THINK_END_ID, THINK_START_ID};
+pub use output::{
+    END_OF_TEXT_ID, EOT_ID, OutputToken, THINK_END_ID, THINK_START_ID, TOOL_CALL_CLOSE_ID,
+    TOOL_CALL_OPEN_ID, TOOL_RESPONSE_CLOSE_ID, TOOL_RESPONSE_OPEN_ID, ToolFrame,
+};
 pub(crate) use tensors::each as visit_weight_descriptors;
 
 use std::collections::BTreeMap;

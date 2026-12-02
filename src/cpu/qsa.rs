@@ -183,6 +183,7 @@ impl QsaState {
         &mut self,
         p: &QsaParams,
         step: QsaInput<'_>,
+        layer: usize,
         device: &mut crate::gpu_experts::QsaDevice,
     ) -> Result<(Vec<f32>, QsaUpdate), super::CpuError> {
         let PreparedQsa {
@@ -194,7 +195,7 @@ impl QsaState {
             .prepare_inputs(p, step, true)
             .map_err(super::CpuError::Qsa)?;
         let mut out = device
-            .prepare(self.len, &query, &update.key, &update.value, &kept)
+            .prepare_layer(layer, self.len, &query, &update.key, &update.value, &kept)
             .map_err(super::CpuError::GpuQsa)?;
         super::finite(&out, "CUDA QSA context")?;
         apply_gate(&mut out, &gate);

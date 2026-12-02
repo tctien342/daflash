@@ -76,6 +76,11 @@
 #[cfg(test)]
 #[path = "gdn_checkpoint.rs"]
 mod checkpoint;
+mod parallel;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod simd;
+
+use super::numa::CpuExecution;
 
 /// The graph's softplus threshold: above it `log1p(exp(x))` adds nothing but can overflow.
 const SOFTPLUS_THRESHOLD: f32 = 20.0;
@@ -135,6 +140,14 @@ impl GdnState {
         self.state.len() + self.conv.len()
     }
 
+    /// Drop the unused startup buffers after the private eval has bound this
+    /// layer to its device owner. An empty matrix cannot prepare on CPU.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn release_for_device(&mut self) {
+        self.state = Vec::new();
+        self.conv = Vec::new();
+    }
+
     /// Zeroed state for `p`. Validates the geometry so a later `prepare` cannot divide by zero or
     /// index past a head, and allocates fallibly: a state is model-sized, so a refused allocation
     /// is a reported error here rather than an abort.
@@ -155,26 +168,34 @@ impl GdnState {
     /// The successor is only returned when it is finite. A non-finite recurrent matrix or
     /// convolution history would otherwise be stored and carried into every later token, where it
     /// shows up as a degenerate sampler rather than as the arithmetic that produced it.
+    #[cfg(test)]
     pub(super) fn prepare(
         &self,
         p: &GdnParams,
         step: GdnInput<'_>,
     ) -> Result<(Vec<f32>, GdnState), &'static str> {
+        self.prepare_on(p, step, None)
+    }
+
+    pub(super) fn prepare_on(
+        &self,
+        p: &GdnParams,
+        step: GdnInput<'_>,
+        execution: Option<&CpuExecution>,
+    ) -> Result<(Vec<f32>, GdnState), &'static str> {
         let geometry = p.geometry()?;
         if geometry != self.geometry {
             return Err("GdnState geometry does not match GdnParams");
+        }
+        if self.state.is_empty() {
+            return Err("CPU GDN state belongs to a device-only eval layer");
         }
         geometry.check_inputs(&step)?;
 
         // Convolution over the packed channels, then SiLU: the reference applies the activation to
         // the whole output before the q|k|v split, which makes the split a view and not a copy.
-        let (activated, conv) = conv_step(
-            &self.conv,
-            step.qkv,
-            step.conv,
-            geometry.kernel,
-            geometry.channels(),
-        )?;
+        let (activated, conv) =
+            parallel::conv(&self.conv, step.qkv, step.conv, &geometry, execution)?;
 
         let key_dim = geometry.key_dim();
         let mut q = copied(&activated[..key_dim])?;
@@ -192,12 +213,8 @@ impl GdnState {
             *value = sigmoid(step.beta[head]);
         }
 
-        // The successor is built in a checked buffer rather than by cloning the state: this is the
-        // one allocation sized by the model geometry on the per-token path.
-        let mut state = copied(&self.state)?;
-        let mut readout = zeroed(geometry.value_dim())?;
-        delta_step(
-            &mut state,
+        let (state, readout) = parallel::delta(
+            &self.state,
             &DeltaInputs {
                 q: &q,
                 k: &k,
@@ -206,8 +223,8 @@ impl GdnState {
                 beta: &beta,
             },
             &geometry,
-            &mut readout,
-        );
+            execution,
+        )?;
 
         let out = norm_gated(&readout, step.z, step.norm, &geometry, p.epsilon)?;
         if !all_finite(&state) || !all_finite(&conv) || !all_finite(&out) {
@@ -354,7 +371,7 @@ impl Geometry {
         if step.qkv.len() != self.channels() {
             return Err("GdnInput: qkv length must be 2*key_heads*width + value_heads*width");
         }
-        if step.conv.len() != self.kernel * self.channels() {
+        if self.kernel.checked_mul(self.channels()) != Some(step.conv.len()) {
             return Err("GdnInput: conv length must be kernel*channels");
         }
         if step.z.len() != self.value_dim() {
@@ -407,11 +424,27 @@ fn conv_step(
     kernel: usize,
     channels: usize,
 ) -> Result<(Vec<f32>, Vec<f32>), &'static str> {
-    let taps = kernel - 1;
     let mut activated = zeroed(channels)?;
-    let mut next = zeroed(channels * taps)?;
+    let mut next = zeroed(channels * (kernel - 1))?;
+    conv_into(history, input, weights, kernel, &mut activated, &mut next);
+    Ok((activated, next))
+}
 
-    for channel in 0..channels {
+/// Evaluate a disjoint channel range into its own output/history buffers.
+fn conv_into(
+    history: &[f32],
+    input: &[f32],
+    weights: &[f32],
+    kernel: usize,
+    activated: &mut [f32],
+    next: &mut [f32],
+) {
+    let taps = kernel - 1;
+    debug_assert_eq!(activated.len(), input.len());
+    debug_assert_eq!(weights.len(), input.len() * kernel);
+    debug_assert_eq!(history.len(), input.len() * taps);
+    debug_assert_eq!(next.len(), history.len());
+    for (channel, &value) in input.iter().enumerate() {
         let weight = &weights[channel * kernel..(channel + 1) * kernel];
         let kept = &history[channel * taps..(channel + 1) * taps];
 
@@ -419,17 +452,16 @@ fn conv_step(
         for tap in 0..taps {
             sum += kept[tap] * weight[tap];
         }
-        sum += input[channel] * weight[taps];
+        sum += value * weight[taps];
 
         activated[channel] = silu(sum);
         if taps > 0 {
             next[channel * taps..channel * taps + taps - 1].copy_from_slice(&kept[1..taps]);
-            next[channel * taps + taps - 1] = input[channel];
+            next[channel * taps + taps - 1] = value;
         }
     }
-
-    Ok((activated, next))
 }
+
 /// `build_gdn_l2_norm` per row: `rms_norm(x, eps/n) * 1/sqrt(n)`.
 ///
 /// The two steps are kept apart on purpose — that is the reference's rounding — and the sum is
@@ -1172,6 +1204,40 @@ mod tests {
     }
 
     #[test]
+    fn convolution_channel_ranges_preserve_bits_and_history_order() {
+        const CHANNELS: usize = 11;
+        let mut stream = Stream(0x6abd);
+        let input = stream.values(CHANNELS);
+        for kernel in [1, 2, 4] {
+            let taps = kernel - 1;
+            let history = stream.values(CHANNELS * taps);
+            let weights = stream.values(CHANNELS * kernel);
+            let (expected, expected_history) =
+                conv_step(&history, &input, &weights, kernel, CHANNELS).unwrap();
+            let mut actual = vec![f32::NAN; CHANNELS];
+            let mut actual_history = vec![f32::NAN; CHANNELS * taps];
+            for range in [0..3, 3..10, 10..11] {
+                let slice = |stride| range.start * stride..range.end * stride;
+                conv_into(
+                    &history[slice(taps)],
+                    &input[range.clone()],
+                    &weights[slice(kernel)],
+                    kernel,
+                    &mut actual[range.clone()],
+                    &mut actual_history[slice(taps)],
+                );
+            }
+            let bits_equal = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .map(|x| x.to_bits())
+                    .eq(b.iter().map(|x| x.to_bits()))
+            };
+            assert!(bits_equal(&actual, &expected));
+            assert!(bits_equal(&actual_history, &expected_history));
+        }
+    }
+
+    #[test]
     fn the_readout_is_scaled_by_the_inverse_head_root() {
         // Checked on the raw readout, where the scale is visible: the closing RMS norm divides by
         // the row's own RMS, so it removes any positive factor the readout carries.
@@ -1335,6 +1401,63 @@ mod tests {
             .expect("prepare");
         assert_eq!(first_out, again_out);
         assert_eq!(first_state, again_state);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pooled_gdn_keeps_readout_and_both_histories_exact() {
+        let cpus = crate::cpu::numa::allowed_cpus().unwrap();
+        if cpus.len() < 2 {
+            return;
+        }
+        let pooled = CpuExecution::single_node(&cpus[..2]).unwrap();
+        let one_worker = CpuExecution::single_node(&cpus[..1]).unwrap();
+        let bits_equal = |a: &[f32], b: &[f32]| {
+            a.iter()
+                .map(|x| x.to_bits())
+                .eq(b.iter().map(|x| x.to_bits()))
+        };
+        for layer in [Layer::pinned(), Layer::new(129, 16, 48, 4, 0x1234)] {
+            let geometry = layer.params.geometry().unwrap();
+            assert!(
+                !pooled
+                    .row_tasks(geometry.channels(), 12 * size_of::<f32>())
+                    .is_empty()
+            );
+            assert!(
+                !pooled
+                    .row_tasks(17, (129 * 129 + 4 * 129) * size_of::<f32>())
+                    .is_empty()
+            );
+            let mut stream = Stream(0x65a4);
+            let mut oracle = GdnState::new(&layer.params).unwrap();
+            let mut actual = GdnState::new(&layer.params).unwrap();
+            for _ in 0..3 {
+                let token = layer.token(&mut stream);
+                let (want, successor) = oracle.prepare(&layer.params, layer.input(&token)).unwrap();
+                for execution in [&one_worker, &pooled] {
+                    let (got, next) = actual
+                        .prepare_on(&layer.params, layer.input(&token), Some(execution))
+                        .unwrap();
+                    assert!(bits_equal(&got, &want));
+                    assert!(bits_equal(&next.state, &successor.state));
+                    assert!(bits_equal(&next.conv, &successor.conv));
+                    if std::ptr::eq(execution, &pooled) {
+                        actual = next;
+                    }
+                }
+                oracle = successor;
+            }
+            let mut bad = layer.token(&mut stream);
+            bad.qkv[0] = f32::NAN;
+            assert!(
+                actual
+                    .prepare_on(&layer.params, layer.input(&bad), Some(&pooled))
+                    .is_err()
+            );
+            assert!(bits_equal(&actual.state, &oracle.state));
+            assert!(bits_equal(&actual.conv, &oracle.conv));
+        }
     }
 
     #[test]

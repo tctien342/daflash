@@ -7,12 +7,29 @@ pub const EOT_ID: u32 = 248_046;
 pub const THINK_START_ID: u32 = 248_068;
 pub const THINK_END_ID: u32 = 248_069;
 
+/// The reserved `<tool_call>` frame delimiters. Only these IDs open or close a
+/// generated call frame, so the same spelling inside ordinary text stays text.
+pub const TOOL_CALL_OPEN_ID: u32 = 248_058;
+pub const TOOL_CALL_CLOSE_ID: u32 = 248_059;
+
+/// The `<tool_response>` delimiters a renderer writes around one result.
+/// Generation never spends them.
+pub const TOOL_RESPONSE_OPEN_ID: u32 = 248_066;
+pub const TOOL_RESPONSE_CLOSE_ID: u32 = 248_067;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputToken {
     Text,
     Stop,
     ThinkStart,
     ThinkEnd,
+}
+
+/// One reserved frame delimiter in a tool-enabled generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolFrame {
+    Open,
+    Close,
 }
 
 impl QfnTokenizer {
@@ -26,6 +43,46 @@ impl QfnTokenizer {
             THINK_END_ID => Some(OutputToken::ThinkEnd),
             id if self.is_plain_token(id) => Some(OutputToken::Text),
             _ => None,
+        }
+    }
+
+    /// The reserved `<tool_call>` delimiter `id` names. Only a dedicated marker
+    /// answers `Some`; a token whose ordinary text spells one does not.
+    pub fn tool_frame(&self, id: u32) -> Option<ToolFrame> {
+        match id {
+            TOOL_CALL_OPEN_ID => Some(ToolFrame::Open),
+            TOOL_CALL_CLOSE_ID => Some(ToolFrame::Close),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::text_chat_tokenizer;
+
+    #[test]
+    fn markers_are_the_pinned_ids_and_never_ordinary_text() {
+        assert_eq!((TOOL_CALL_OPEN_ID, TOOL_CALL_CLOSE_ID), (248_058, 248_059));
+        assert_eq!(
+            (TOOL_RESPONSE_OPEN_ID, TOOL_RESPONSE_CLOSE_ID),
+            (248_066, 248_067)
+        );
+        let tokenizer = text_chat_tokenizer();
+        assert_eq!(
+            tokenizer.tool_frame(TOOL_CALL_OPEN_ID),
+            Some(ToolFrame::Open)
+        );
+        assert_eq!(
+            tokenizer.tool_frame(TOOL_CALL_CLOSE_ID),
+            Some(ToolFrame::Close)
+        );
+        // The spelling of a frame marker inside ordinary text tokenizes to
+        // ordinary pieces, so a client or model cannot forge one from prose.
+        for id in tokenizer.encode("<tool_call></tool_call>").unwrap() {
+            assert_eq!(tokenizer.tool_frame(id), None);
+            assert!(tokenizer.classify_output(id).is_some());
         }
     }
 }

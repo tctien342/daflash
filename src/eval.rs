@@ -1,6 +1,6 @@
 //! Explicit-token, target-only numerical qualification entry point (no renderer or sampler).
 use daflash::{
-    cpu::{QfnCpu, greedy},
+    cpu::{QfnCpu, greedy, numa::CpuExecution},
     pack::QfnPack,
 };
 use sha2::{Digest, Sha256};
@@ -8,6 +8,7 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     path::Path,
+    sync::Arc,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,27 @@ pub fn evaluate(
         ids,
         rows,
         output,
+        None,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        None,
+    )
+}
+
+/// The same dump over one shared CPU pool set. The caller builds the pools once
+/// for the whole run; every step of this evaluation reuses that executor.
+pub fn evaluate_with_execution(
+    pack: &QfnPack,
+    ids: &[u32],
+    rows: Rows,
+    output: Option<&Path>,
+    execution: Arc<CpuExecution>,
+) -> Result<(), String> {
+    evaluate_inner(
+        pack,
+        ids,
+        rows,
+        output,
+        Some(execution),
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         None,
     )
@@ -59,8 +81,7 @@ pub fn evaluate_with_gpu_experts(
     {
         let cubin = std::env::var_os("DAFLASH_EXPERT_CUBIN")
             .ok_or("--gpu-experts requires DAFLASH_EXPERT_CUBIN")?;
-        let session = daflash::gpu_experts::GpuExperts::open(pack, Path::new(&cubin))?;
-        evaluate_inner(pack, ids, rows, output, Some(session))
+        evaluate_inner(pack, ids, rows, output, None, Some(Path::new(&cubin)))
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
@@ -72,7 +93,7 @@ pub fn evaluate_with_gpu_experts(
 enum EvalGraph<'a> {
     Cpu(QfnCpu<'a>),
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    Qsa(daflash::cpu::GpuQsaEval<'a>),
+    Mixers(Box<daflash::cpu::GpuMixerEval<'a>>),
 }
 
 fn evaluate_inner(
@@ -80,9 +101,8 @@ fn evaluate_inner(
     ids: &[u32],
     rows: Rows,
     output: Option<&Path>,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))] mut gpu: Option<
-        daflash::gpu_experts::GpuExperts<'_>,
-    >,
+    execution: Option<Arc<CpuExecution>>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))] experts: Option<&Path>,
 ) -> Result<(), String> {
     // Refuse to truncate an existing receipt. A short/incomplete dump is never
     // accepted: consumers check the exit code, expected row count and digest.
@@ -92,18 +112,21 @@ fn evaluate_inner(
         )),
         None => Box::new(std::io::sink()),
     };
-    // Temporary eval-only development seam. Before serving uses GPU QSA,
-    // Runtime must replace the environment opt-in with explicit configuration.
+    // Temporary eval-only development seam. Before serving uses CUDA mixers,
+    // Runtime must replace these opt-ins with explicit configuration.
     let qsa_image = std::env::var_os("DAFLASH_QSA_CUBIN");
+    let gdn_image = std::env::var_os("DAFLASH_GDN_CUBIN");
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    if qsa_image.is_some() {
-        return Err("GPU QSA eval is available only on Linux x86-64".into());
+    if qsa_image.is_some() || gdn_image.is_some() {
+        return Err("GPU mixer eval is available only on Linux x86-64".into());
     }
-    let mut graph = match qsa_image {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut gpu = None;
+    let mut graph = match (qsa_image.as_deref(), gdn_image.as_deref()) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        Some(cubin) => {
-            if gpu.is_some() {
-                return Err("GPU QSA eval and --gpu-experts are separate fixtures".into());
+        (qsa, gdn) if qsa.is_some() || gdn.is_some() => {
+            if execution.is_some() {
+                return Err("CPU execution pools and CUDA mixer eval are separate fixtures".into());
             }
             let preset = std::env::var_os("DAFLASH_QSA_KERNEL");
             let preset = match preset.as_deref() {
@@ -112,14 +135,51 @@ fn evaluate_inner(
                     .to_str()
                     .ok_or("DAFLASH_QSA_KERNEL must be ordinary or online")?,
             };
-            EvalGraph::Qsa(daflash::cpu::GpuQsaEval::open(
+            let gdn_layers = std::env::var_os("DAFLASH_GDN_LAYERS");
+            let gdn = gdn
+                .map(|path| -> Result<_, String> {
+                    let all = match gdn_layers.as_deref().and_then(std::ffi::OsStr::to_str) {
+                        Some("all") => true,
+                        Some("layer0") => false,
+                        None if gdn_layers.is_none() => false,
+                        _ => return Err("DAFLASH_GDN_LAYERS must be layer0 or all".into()),
+                    };
+                    Ok((Path::new(path), all))
+                })
+                .transpose()?;
+            let qsa_layers = std::env::var_os("DAFLASH_QSA_LAYERS");
+            let qsa = qsa
+                .map(|path| -> Result<_, String> {
+                    let all = match qsa_layers.as_deref().and_then(std::ffi::OsStr::to_str) {
+                        Some("all") => true,
+                        Some("layer3") => false,
+                        None if qsa_layers.is_none() => false,
+                        _ => return Err("DAFLASH_QSA_LAYERS must be layer3 or all".into()),
+                    };
+                    Ok((Path::new(path), preset, all))
+                })
+                .transpose()?;
+            EvalGraph::Mixers(Box::new(daflash::cpu::GpuMixerEval::open_hybrid(
                 pack,
-                Path::new(&cubin),
                 ids.len(),
-                preset,
-            )?)
+                qsa,
+                gdn,
+                experts,
+            )?))
         }
-        _ => EvalGraph::Cpu(QfnCpu::new(pack).map_err(|e| e.to_string())?),
+        _ => {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some(path) = experts {
+                gpu = Some(daflash::gpu_experts::GpuExperts::open(pack, path)?);
+            }
+            EvalGraph::Cpu(
+                match &execution {
+                    Some(execution) => QfnCpu::with_execution(pack, Arc::clone(execution)),
+                    None => QfnCpu::new(pack),
+                }
+                .map_err(|e| e.to_string())?,
+            )
+        }
     };
     let mut digest = Sha256::new();
     for (i, &id) in ids.iter().enumerate() {
@@ -135,9 +195,9 @@ fn evaluate_inner(
                 (cpu.position(), logits)
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-            EvalGraph::Qsa(qsa) => {
-                let logits = qsa.step(id);
-                (qsa.position(), logits)
+            EvalGraph::Mixers(mixers) => {
+                let logits = mixers.step(id);
+                (mixers.position(), logits)
             }
         };
         let logits = logits.map_err(|e| e.to_string())?;
@@ -159,8 +219,8 @@ fn evaluate_inner(
         gpu.finish()?;
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if let EvalGraph::Qsa(qsa) = graph {
-        qsa.finish()?;
+    if let EvalGraph::Mixers(mixers) = graph {
+        mixers.finish()?;
     }
     Ok(())
 }

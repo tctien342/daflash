@@ -1,15 +1,18 @@
-//! Bind packed GGUF projections to the scalar QSA and GDN token mixers.
+//! Bind packed GGUF projections to the CPU QSA and GDN token mixers.
 use crate::model::QfnConfig;
+use std::sync::Arc;
 
 use super::{
     CpuError, finite,
     gdn::{GdnInput, GdnParams, GdnState},
+    numa::CpuExecution,
     packed::{Binding, Packed},
     qsa::{QsaInput, QsaParams, QsaState, QsaUpdate},
 };
 
 pub(super) struct Gdn {
     params: GdnParams,
+    execution: Option<Arc<CpuExecution>>,
     qkv: Packed,
     z: Packed,
     alpha: Packed,
@@ -46,6 +49,7 @@ impl Gdn {
         let load =
             |suffix, dims: &[usize]| Packed::bind(source, &format!("blk.{layer}.{suffix}"), dims);
         Ok(Self {
+            execution: source.execution.cloned(),
             qkv: load("attn_qkv.weight", &[embd, conv_channels])?,
             z: load("attn_gate.weight", &[embd, v])?,
             alpha: load("ssm_alpha.weight", &[embd, params.value_heads])?,
@@ -76,7 +80,7 @@ impl Gdn {
             finite(values, "GDN projection")?;
         }
         let (y, next) = state
-            .prepare(
+            .prepare_on(
                 &self.params,
                 GdnInput {
                     qkv: &qkv,
@@ -88,6 +92,7 @@ impl Gdn {
                     conv: &self.conv,
                     norm: &self.norm,
                 },
+                self.execution.as_deref(),
             )
             .map_err(CpuError::Gdn)?;
         Ok((self.out.mv(&y)?, next))
@@ -163,9 +168,10 @@ impl Qsa {
         &self,
         state: &mut QsaState,
         x: &[f32],
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] device: Option<
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] device: Option<(
+            usize,
             &mut crate::gpu_experts::QsaDevice,
-        >,
+        )>,
     ) -> Result<(Vec<f32>, QsaUpdate), CpuError> {
         let inputs = QsaInput {
             q_gate: self.q.mv(x)?,
@@ -180,7 +186,7 @@ impl Qsa {
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let (y, delta) = match device {
-            Some(device) => state.prepare_device(&self.params, inputs, device),
+            Some((layer, device)) => state.prepare_device(&self.params, inputs, layer, device),
             None => state.prepare(&self.params, inputs).map_err(CpuError::Qsa),
         }?;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
