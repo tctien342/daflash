@@ -5,11 +5,15 @@
 //! The Panel can report these fields, but this module neither resolves the
 //! environment reference nor binds a listener, model or slot pool.
 
-use std::fmt;
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 use super::ConfigError;
 use super::source::Source;
 use super::yaml::{Node, Scalar};
+use crate::profiles::{LoopedAdapterPolicy, MAX_QUALIFIED_PASSES, PolicyError};
 
 /// Largest context a release profile can serve; the `serve` CLI checks the
 /// same bound.
@@ -23,13 +27,29 @@ pub const DEFAULT_MAX_TOKENS: usize = 256;
 pub(super) const MAX_DEFAULT_MAX_TOKENS: usize = 4096;
 const MAX_AUTH_NAME: usize = 128;
 const BYTES_PER_MIB: usize = 1 << 20;
+/// Longest adapter path or base revision this module keeps.
+const MAX_LOOPED_PATH: usize = 4096;
+const MAX_BASE_REVISION: usize = 256;
+/// A SHA-256 digest as lowercase hexadecimal.
+const SHA256_HEX: usize = 64;
+/// Operator default when `looped_adapter.default_passes` is omitted.
+const DEFAULT_LOOPED_PASSES: u32 = 2;
 
+const PATH_GPU_HYBRID: &str = "gpu.hybrid";
+const PATH_GPU_CUBINS: &str = "gpu.hybrid.cubin_dir";
 const PATH_CONTEXT: &str = "profiles.context_limit";
 const PATH_SLOTS: &str = "slots.limit";
 const PATH_STATE: &str = "scheduler.state_budget_mib";
 const PATH_AUTH: &str = "panel.operator_token_ref";
 const PATH_REVISION: &str = "daflash_meta.revision";
 const PATH_WIRE: &str = "wire.default_max_tokens";
+const PATH_LOOPED: &str = "looped_adapter";
+const PATH_LOOPED_PATH: &str = "looped_adapter.path";
+const PATH_LOOPED_SHA256: &str = "looped_adapter.sha256";
+const PATH_LOOPED_BASE: &str = "looped_adapter.base_revision";
+const PATH_LOOPED_MAX: &str = "looped_adapter.max_passes";
+const PATH_LOOPED_DEFAULT: &str = "looped_adapter.default_passes";
+const PATH_LOOPED_QUALIFIED: &str = "looped_adapter.qualified_passes";
 
 /// Startup settings with their defaults. A `profiles.context_limit` stays
 /// unset until an operator states one, because the release has no default that
@@ -41,6 +61,10 @@ pub struct StartupOptions {
     state_budget_mib: usize,
     default_max_tokens: usize,
     auth_ref: Option<AuthRef>,
+    /// One recurrent-depth adapter (PRO-07). Configured here; loading,
+    /// verification and qualification happen outside this module.
+    looped_adapter: Option<LoopedAdapterConfig>,
+    hybrid_cubin_dir: Option<HybridCubinDir>,
     revision: u64,
     /// Present when the options were read from a file. It keeps the resolved
     /// location, the exact validated bytes and the opened file's identity and
@@ -57,6 +81,8 @@ impl Default for StartupOptions {
             state_budget_mib: crate::serving::DEFAULT_STATE_BUDGET_MIB,
             default_max_tokens: DEFAULT_MAX_TOKENS,
             auth_ref: None,
+            looped_adapter: None,
+            hybrid_cubin_dir: None,
             revision: 0,
             source: None,
         }
@@ -98,6 +124,16 @@ impl StartupOptions {
         self.auth_ref.as_ref()
     }
 
+    /// The configured recurrent-depth adapter, when the operator declared one.
+    pub fn looped_adapter(&self) -> Option<&LoopedAdapterConfig> {
+        self.looped_adapter.as_ref()
+    }
+
+    /// An explicit opt-in to the validated single-slot hybrid preset.
+    pub fn hybrid_cubin_dir(&self) -> Option<&Path> {
+        self.hybrid_cubin_dir.as_ref().map(|dir| dir.0.as_path())
+    }
+
     /// The file these options were read from, if any. Redacted on purpose: a
     /// caller needs it to persist a change, not to print it.
     pub(super) fn source(&self) -> Option<&Source> {
@@ -106,6 +142,15 @@ impl StartupOptions {
 
     pub(super) fn attach_source(&mut self, source: Source) {
         self.source = Some(source);
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct HybridCubinDir(PathBuf);
+
+impl fmt::Debug for HybridCubinDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HybridCubinDir([redacted])")
     }
 }
 
@@ -139,13 +184,59 @@ impl AuthRef {
     }
 }
 
+/// One recurrent-depth adapter (PRO-07) exactly as the operator declared it.
+/// This module validates the syntax and the pass bounds; it reads no file,
+/// hashes nothing and claims no qualification. `path`, `sha256` and
+/// `base_revision` are operator input, so `Debug` reports them redacted.
+#[derive(PartialEq, Eq)]
+pub struct LoopedAdapterConfig {
+    path: String,
+    sha256: String,
+    base_revision: String,
+    policy: LoopedAdapterPolicy,
+}
+
+impl fmt::Debug for LoopedAdapterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LoopedAdapterConfig([redacted])")
+    }
+}
+
+impl LoopedAdapterConfig {
+    /// Where the operator says the overlay is. Nothing opens it here.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The declared overlay digest as the operator spelled it.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// The base revision the overlay is pinned against.
+    pub fn base_revision(&self) -> &str {
+        &self.base_revision
+    }
+
+    /// The typed bounds and digest this route serves.
+    pub fn policy(&self) -> &LoopedAdapterPolicy {
+        &self.policy
+    }
+}
+
 pub(super) fn read(root: &Node) -> Result<StartupOptions, ConfigError> {
     let Some(groups) = root.mapping() else {
         return Err(ConfigError::general("the document is a mapping"));
     };
     let mut options = StartupOptions::default();
+    let mut slots_explicit = false;
     for (group, value) in groups {
+        if group == PATH_LOOPED {
+            options.looped_adapter = Some(looped_adapter(value)?);
+            continue;
+        }
         let section: &'static str = match group.as_str() {
+            "gpu" => "gpu",
             "profiles" => "profiles",
             "slots" => "slots",
             "scheduler" => "scheduler",
@@ -162,7 +253,9 @@ pub(super) fn read(root: &Node) -> Result<StartupOptions, ConfigError> {
                 ("profiles", "context_limit") => {
                     options.context_limit = Some(count(field, PATH_CONTEXT, 1, MAX_CONTEXT)?);
                 }
+                ("gpu", "hybrid") => options.hybrid_cubin_dir = Some(hybrid_dir(field)?),
                 ("slots", "limit") => {
+                    slots_explicit = true;
                     options.slot_limit =
                         count(field, PATH_SLOTS, 1, crate::slots::DEFAULT_SLOT_CAP)?;
                 }
@@ -202,7 +295,36 @@ pub(super) fn read(root: &Node) -> Result<StartupOptions, ConfigError> {
             }
         }
     }
+    if options.hybrid_cubin_dir.is_some() && !slots_explicit {
+        options.slot_limit = 1;
+    }
     Ok(options)
+}
+
+fn hybrid_dir(section: &Node) -> Result<HybridCubinDir, ConfigError> {
+    let fields = section
+        .mapping()
+        .ok_or_else(|| ConfigError::field(PATH_GPU_HYBRID, "a section is a mapping"))?;
+    let mut dir = None;
+    for (key, field) in fields {
+        if key != "cubin_dir" {
+            return Err(ConfigError::unexpected(format!("{PATH_GPU_HYBRID}.{key}")));
+        }
+        let path = PathBuf::from(text(
+            field,
+            PATH_GPU_CUBINS,
+            MAX_LOOPED_PATH,
+            "the path is longer than 4096 bytes",
+        )?);
+        if !path.is_absolute() {
+            return Err(ConfigError::field(
+                PATH_GPU_CUBINS,
+                "expected an absolute directory path",
+            ));
+        }
+        dir = Some(HybridCubinDir(path));
+    }
+    dir.ok_or_else(|| ConfigError::field(PATH_GPU_CUBINS, MISSING))
 }
 
 fn plain<'a>(field: &'a Node, path: &'static str) -> Result<&'a Scalar, ConfigError> {
@@ -231,4 +353,180 @@ fn decimal(text: &str) -> Option<u64> {
         return None;
     }
     text.parse().ok()
+}
+
+/// Read the one declared adapter. Paths, revisions and the digest are operator
+/// input and never reach an error or a `Debug` report. A missing required
+/// field, a value of the wrong scalar style, an out-of-bounds count, an
+/// unordered qualified list and a digest that is not 64 lowercase hexadecimal
+/// characters are all rejections; nothing is repaired.
+fn looped_adapter(section: &Node) -> Result<LoopedAdapterConfig, ConfigError> {
+    let Some(fields) = section.mapping() else {
+        return Err(ConfigError::field(PATH_LOOPED, "a section is a mapping"));
+    };
+    let mut path = None;
+    let mut sha256 = None;
+    let mut base_revision = None;
+    let mut max_passes = None;
+    let mut default_passes = None;
+    let mut qualified_passes = Vec::new();
+    for (name, field) in fields {
+        match name.as_str() {
+            "path" => {
+                path = Some(text(
+                    field,
+                    PATH_LOOPED_PATH,
+                    MAX_LOOPED_PATH,
+                    "the path is longer than 4096 bytes",
+                )?)
+            }
+            "sha256" => sha256 = Some(digest(field)?),
+            "base_revision" => {
+                base_revision = Some(text(
+                    field,
+                    PATH_LOOPED_BASE,
+                    MAX_BASE_REVISION,
+                    "the revision is longer than 256 bytes",
+                )?)
+            }
+            "max_passes" => {
+                max_passes = Some(count(field, PATH_LOOPED_MAX, 1, u32::MAX as usize)? as u32)
+            }
+            "default_passes" => {
+                default_passes =
+                    Some(count(field, PATH_LOOPED_DEFAULT, 1, u32::MAX as usize)? as u32)
+            }
+            "qualified_passes" => {
+                qualified_passes = passes(field)?;
+            }
+            _ => return Err(ConfigError::unexpected(format!("{PATH_LOOPED}.{name}"))),
+        }
+    }
+    let path = path.ok_or_else(|| ConfigError::field(PATH_LOOPED_PATH, MISSING))?;
+    let (sha256, digest) = sha256.ok_or_else(|| ConfigError::field(PATH_LOOPED_SHA256, MISSING))?;
+    let base_revision =
+        base_revision.ok_or_else(|| ConfigError::field(PATH_LOOPED_BASE, MISSING))?;
+    let max_passes = max_passes.ok_or_else(|| ConfigError::field(PATH_LOOPED_MAX, MISSING))?;
+    let policy = LoopedAdapterPolicy::new(
+        digest,
+        default_passes.unwrap_or(DEFAULT_LOOPED_PASSES),
+        max_passes,
+        qualified_passes,
+    )
+    .map_err(policy_rejection)?;
+    Ok(LoopedAdapterConfig {
+        path,
+        sha256,
+        base_revision,
+        policy,
+    })
+}
+
+const MISSING: &str = "the key is required";
+
+/// One path or revision: an unquoted, nonempty, bounded scalar.
+fn text(
+    field: &Node,
+    path: &'static str,
+    max: usize,
+    too_long: &'static str,
+) -> Result<String, ConfigError> {
+    let value = plain(field, path)?;
+    if value.text.is_empty() {
+        return Err(ConfigError::field(path, "expected a nonempty value"));
+    }
+    if value.text.len() > max {
+        return Err(ConfigError::field(path, too_long));
+    }
+    Ok(value.text.clone())
+}
+
+/// `sha256` keeps the operator's spelling for display and yields the bytes the
+/// policy pins, so the two can never disagree.
+fn digest(field: &Node) -> Result<(String, [u8; 32]), ConfigError> {
+    let value = plain(field, PATH_LOOPED_SHA256)?;
+    let Some(bytes) = hex(&value.text) else {
+        return Err(ConfigError::field(
+            PATH_LOOPED_SHA256,
+            "expected 64 lowercase hexadecimal characters",
+        ));
+    };
+    Ok((value.text.clone(), bytes))
+}
+
+fn hex(text: &str) -> Option<[u8; 32]> {
+    if text.len() != SHA256_HEX {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (slot, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+        *slot = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(bytes)
+}
+
+/// Lowercase only, so one digest has one spelling in a config file.
+fn nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// A block list of pass counts. Ascending, uniqueness and the bound against
+/// `max_passes` stay with [`LoopedAdapterPolicy::new`], so both readers agree.
+fn passes(field: &Node) -> Result<Vec<u32>, ConfigError> {
+    let Node::Seq(items) = field else {
+        return Err(ConfigError::field(
+            PATH_LOOPED_QUALIFIED,
+            "expected a block list of pass counts",
+        ));
+    };
+    if items.len() > MAX_QUALIFIED_PASSES {
+        return Err(ConfigError::field(
+            PATH_LOOPED_QUALIFIED,
+            "is longer than the 64-entry bound",
+        ));
+    }
+    items
+        .iter()
+        .map(|item| {
+            if !item.plain {
+                return Err(ConfigError::field(
+                    PATH_LOOPED_QUALIFIED,
+                    "expected an unquoted pass count",
+                ));
+            }
+            if item.text.len() > 1 && item.text.starts_with('0') {
+                return Err(ConfigError::field(
+                    PATH_LOOPED_QUALIFIED,
+                    "expected canonical decimal without leading zeros",
+                ));
+            }
+            decimal(&item.text)
+                .and_then(|number| u32::try_from(number).ok())
+                .ok_or_else(|| {
+                    ConfigError::field(PATH_LOOPED_QUALIFIED, "expected a decimal integer")
+                })
+        })
+        .collect()
+}
+
+/// The constructor's rejection as the field path it came from. Every reason is
+/// static, so no configured value reaches a log line.
+fn policy_rejection(error: PolicyError) -> ConfigError {
+    match error {
+        PolicyError::InvalidPassBounds { .. } => ConfigError::field(
+            PATH_LOOPED_DEFAULT,
+            "expected a pass count in 1..=max_passes",
+        ),
+        PolicyError::TooManyQualifiedPasses { .. } => {
+            ConfigError::field(PATH_LOOPED_QUALIFIED, "is longer than the 64-entry bound")
+        }
+        _ => ConfigError::field(
+            PATH_LOOPED_QUALIFIED,
+            "expected strictly ascending counts within 1..=max_passes",
+        ),
+    }
 }

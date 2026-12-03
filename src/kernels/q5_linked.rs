@@ -47,6 +47,8 @@ pub(crate) struct WorkerProof {
 pub(crate) struct Q5DownPolicy<'a> {
     proof: Option<&'a WorkerProof>,
     mask_avx2: bool,
+    #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+    ordered_fixture: bool,
 }
 
 impl<'a> Q5DownPolicy<'a> {
@@ -54,12 +56,25 @@ impl<'a> Q5DownPolicy<'a> {
         Self {
             proof: None,
             mask_avx2: false,
+            #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+            ordered_fixture: false,
+        }
+    }
+
+    /// Keep the linked/raw witness on its original row-order oracle; the
+    /// ordinary policy exercises the production prepared projection instead.
+    #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+    pub(crate) fn for_fixture(proof: Option<&'a WorkerProof>, mask_avx2: bool) -> Self {
+        Self {
+            proof,
+            mask_avx2,
+            ordered_fixture: true,
         }
     }
 
     #[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
-    pub(crate) fn for_fixture(proof: Option<&'a WorkerProof>, mask_avx2: bool) -> Self {
-        Self { proof, mask_avx2 }
+    pub(crate) fn ordered_fixture(&self) -> bool {
+        self.ordered_fixture
     }
 }
 

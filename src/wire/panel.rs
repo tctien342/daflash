@@ -147,6 +147,7 @@ pub(super) struct PanelStatus {
     pub slot_limit: usize,
     pub state_budget_mib: usize,
     pub default_max_tokens: usize,
+    pub models: Arc<super::models::ModelRoutes>,
 }
 
 /// A bound Panel socket. The boot owner binds it beside the inference listener
@@ -250,6 +251,7 @@ fn status_body(panel: &PanelView<'_>) -> Value {
         "base_revision": revision.to_string(),
         "edit_epoch": panel.edit_epoch,
         "apply_enabled": panel.store.is_some(),
+        "looped_adapters": status.models.operator_status(),
         "effective": {
             "profiles.context_limit": status.context_limit,
             "slots.limit": status.slot_limit,

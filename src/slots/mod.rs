@@ -2,7 +2,7 @@
 use std::fmt;
 use std::io;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -78,6 +78,68 @@ impl fmt::Display for SlotCancelled {
 }
 
 impl std::error::Error for SlotCancelled {}
+
+/// A generation-based wake for a caller that owns slots without a worker.
+///
+/// Read `generation`, scan the slots, then `wait_after` the value read: a change
+/// published in between is kept, so no wake is lost and nothing polls. Only the
+/// claimant that installed it on a slot is notified for that epoch.
+pub struct SlotWake {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl SlotWake {
+    /// A wake with generation 0 and no waiters.
+    pub fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// Announce that a slot may have released credit or drained.
+    pub fn notify(&self) {
+        {
+            let mut generation = self.generation.lock().unwrap();
+            *generation = generation.wrapping_add(1);
+        }
+        self.changed.notify_all();
+    }
+
+    pub fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap()
+    }
+
+    /// Block until a notify happens after `seen` and return that generation.
+    /// The caller owns any deadline; a slot never holds a wake it cannot serve.
+    pub fn wait_after(&self, seen: u64) -> u64 {
+        let generation = self
+            .changed
+            .wait_while(self.generation.lock().unwrap(), |generation| {
+                *generation == seen
+            })
+            .unwrap();
+        *generation
+    }
+}
+
+impl Default for SlotWake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A publication that did not take effect, returned with its owner intact.
+#[derive(Debug)]
+pub enum TryPublishError<D, E> {
+    /// No free credit. The slot is otherwise untouched, so the caller may retry
+    /// this same event after its wake or publish it through the blocking path.
+    NoCredit(SlotEvent<D, E>),
+    /// The slot, epoch or ticket is no longer active. Late output of a canceled
+    /// request is discarded rather than queued.
+    Closed,
+}
 
 /// A bounded set of request workers. Each worker owns one CPU session.
 pub struct SlotPool<D, E> {
@@ -196,6 +258,34 @@ impl<D, E> SlotPool<D, E> {
         let step = channel.detached_step()?;
         Some(DrainingGrant { channel, step })
     }
+
+    /// Claim one reusable slot under the pool lock, or report `Full`. Only this
+    /// lock admits owners, so a reusable channel cannot become occupied or
+    /// consume another epoch between the candidate scan and the claim.
+    fn claim_epoch(&self, wake: Option<Arc<SlotWake>>) -> Result<SlotClaim<'_, D, E>, SubmitError> {
+        let state = self.state.lock().unwrap();
+        let index = state.candidate().ok_or(SubmitError::Full)?;
+        let claim = state.claim(self, index);
+        if let Some(wake) = wake {
+            claim.channel.arm_wake(claim.owner, wake);
+        }
+        Ok(claim)
+    }
+
+    /// Claim one slot for the caller's own thread instead of a spawned worker.
+    /// The active limit and old-handle reaping apply exactly as they do to
+    /// `try_submit`, but a claim only joins a worker of this slot that already
+    /// drained, and a pool used only through this entry has none to join.
+    /// Nothing is spawned.
+    ///
+    /// `wake` is bound to this claim epoch and announced after an ack, cancel,
+    /// publication or grant retirement, then forgotten once the channel drains.
+    /// A slot announces only the wake of the claim that owns it: a caller that
+    /// shares this pool with `try_submit` jobs must announce those slots'
+    /// progress itself. The caller announces its own admission enqueue.
+    pub fn try_claim_writer(&self, wake: Arc<SlotWake>) -> Result<SlotHandle<D, E>, SubmitError> {
+        Ok(self.claim_epoch(Some(wake))?.attach())
+    }
 }
 
 /// Read-only marker for a detached request's active grant in the FIN fixture.
@@ -228,12 +318,7 @@ impl<D: Send + 'static, E: Send + 'static> SlotPool<D, E> {
         &self,
         job: impl FnOnce(&mut SlotWriter<D, E>) -> E + Send + 'static,
     ) -> Result<SlotReceiver<D, E>, SubmitError> {
-        let claim = {
-            let state = self.state.lock().unwrap();
-            let index = state.candidate().ok_or(SubmitError::Full)?;
-            state.claim(self, index)
-        };
-        claim.launch(job)
+        self.claim_epoch(None)?.launch(job)
     }
 }
 
@@ -244,6 +329,36 @@ pub(crate) struct SlotClaim<'a, D, E> {
     channel: Arc<Channel<D, E>>,
     owner: Owner,
     launched: bool,
+}
+
+impl<D, E> SlotClaim<'_, D, E> {
+    /// Join the retired worker of this slot before it is reused, without a pool
+    /// lock across the join. Only this claim can do it: the channel is occupied.
+    fn reap(&self) {
+        let old_worker = self.pool.state.lock().unwrap().entries[self.owner.slot]
+            .worker
+            .take();
+        if let Some(worker) = old_worker {
+            let _ = worker.join();
+        }
+    }
+
+    /// Hand the epoch to the caller's own thread. Nothing is spawned, so the
+    /// caller owns stepping, publication, cancellation and detachment.
+    fn attach(mut self) -> SlotHandle<D, E> {
+        self.reap();
+        self.launched = true;
+        (
+            SlotWriter {
+                channel: Arc::clone(&self.channel),
+                owner: self.owner,
+            },
+            SlotReceiver {
+                channel: Arc::clone(&self.channel),
+                owner: self.owner,
+            },
+        )
+    }
 }
 
 impl<D: Send + 'static, E: Send + 'static> SlotClaim<'_, D, E> {
@@ -257,11 +372,8 @@ impl<D: Send + 'static, E: Send + 'static> SlotClaim<'_, D, E> {
             owner,
             ..
         } = self;
-        let old_worker = pool.state.lock().unwrap().entries[owner.slot].worker.take();
         // The new lease keeps other submissions out during reaping and spawn.
-        if let Some(worker) = old_worker {
-            let _ = worker.join();
-        }
+        self.reap();
         let mut writer = SlotWriter {
             channel: Arc::clone(channel),
             owner,
@@ -393,6 +505,70 @@ impl<D, E> SlotWriter<D, E> {
     pub fn commit(&mut self, delta: D) -> Result<(), SlotCancelled> {
         self.channel.publish(self.owner, SlotEvent::Delta(delta))
     }
+
+    /// This writer's slot and claim epoch. A later claim of the same slot has a
+    /// different epoch.
+    pub fn key(&self) -> (usize, u64) {
+        (self.owner.slot, self.owner.epoch)
+    }
+
+    /// The epoch is still admitted and has not been canceled.
+    pub fn is_active(&self) -> bool {
+        self.channel.is_active(self.owner)
+    }
+
+    /// Reserve one checked CPU ticket without waiting for credit. `None` leaves
+    /// the slot untouched: the output queue is full, a ticket is already in
+    /// flight, and the caller rechecks after its wake. The grant keeps the slot
+    /// unreclaimable until it retires, even if this writer is dropped first.
+    pub fn try_grant(&self) -> Result<Option<SlotGrant<D, E>>, SlotCancelled> {
+        let step = self.channel.try_reserve(self.owner)?;
+        Ok(step.map(|step| SlotGrant {
+            channel: Arc::clone(&self.channel),
+            step,
+            retired: false,
+        }))
+    }
+
+    /// Publish one already-decided event without waiting for credit. The error
+    /// keeps the event, so a full queue can be retried after its wake. A
+    /// detached or canceled slot discards the event instead.
+    pub fn try_publish(&mut self, event: SlotEvent<D, E>) -> Result<(), TryPublishError<D, E>> {
+        self.channel.try_publish(self.owner, event)
+    }
+}
+
+/// One checked ticket reserved for the caller's own CPU step. The channel stays
+/// occupied while it exists, so a dropped writer cannot hand the slot to another
+/// epoch before the ticket retires.
+pub struct SlotGrant<D, E> {
+    channel: Arc<Channel<D, E>>,
+    step: channel::Step,
+    retired: bool,
+}
+
+impl<D, E> SlotGrant<D, E> {
+    /// The epoch still holds this ticket and has not been canceled.
+    pub fn is_active(&self) -> bool {
+        self.channel.step_active(self.step)
+    }
+
+    /// Retire the ticket and, when `delta` is given, queue that one delta under
+    /// the same lock so no other publication can interleave. A canceled epoch
+    /// rejects the delta and discards it; the ticket still retires.
+    pub fn complete(mut self, delta: Option<D>) -> Result<(), TryPublishError<D, E>> {
+        self.retired = true;
+        self.channel.finish(self.step, delta)
+    }
+}
+
+impl<D, E> Drop for SlotGrant<D, E> {
+    fn drop(&mut self) {
+        if !self.retired {
+            // A grant dropped without completing retires exactly its own ticket.
+            let _ = self.channel.finish(self.step, None);
+        }
+    }
 }
 
 // A proposal retains allocation identity only. It cannot reserve, run, or
@@ -476,8 +652,133 @@ impl<D, E> SlotReceiver<D, E> {
     }
 }
 
+/// One claim handed to the caller's own thread: its writer and its receiver.
+pub type SlotHandle<D, E> = (SlotWriter<D, E>, SlotReceiver<D, E>);
+
 impl<D, E> Drop for SlotReceiver<D, E> {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::{SlotEvent, SlotPool, SlotWake, SubmitError, TryPublishError};
+    use std::sync::Arc;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// A full output queue gives no credit and keeps the event, and the wake a
+    /// slot announces before the waiter captures its scan cannot be lost.
+    #[test]
+    fn refused_publication_keeps_its_event_and_the_next_wake_is_not_lost() {
+        let pool = SlotPool::<u32, u32>::new(1, 1);
+        let wake = Arc::new(SlotWake::new());
+        let (mut writer, mut receiver) = pool.try_claim_writer(Arc::clone(&wake)).unwrap();
+        assert_eq!(writer.key(), (0, 1));
+        assert!(writer.is_active());
+
+        writer.try_publish(SlotEvent::Delta(1)).unwrap();
+        assert!(matches!(
+            writer.try_publish(SlotEvent::Delta(2)),
+            Err(TryPublishError::NoCredit(SlotEvent::Delta(2)))
+        ));
+        // No credit, no ticket: a grant never waits for a credit it cannot get.
+        assert!(matches!(writer.try_grant(), Ok(None)));
+
+        // Capture before the change, wait after it: the announce the ack makes
+        // is kept, so the caller rescans instead of missing the release.
+        let seen = wake.generation();
+        assert_eq!(receiver.recv_timeout(WAIT), Ok(SlotEvent::Delta(1)));
+        receiver.ack();
+        assert!(wake.wait_after(seen) > seen);
+
+        writer.try_publish(SlotEvent::Delta(2)).unwrap();
+        assert_eq!(receiver.recv_timeout(WAIT), Ok(SlotEvent::Delta(2)));
+        receiver.ack();
+
+        let grant = writer.try_grant().unwrap().unwrap();
+        assert!(grant.is_active());
+        // A ticket in flight refuses a second one without touching the slot.
+        assert!(matches!(writer.try_grant(), Ok(None)));
+        // Dropping a grant retires exactly its own ticket, with no delta.
+        drop(grant);
+        assert!(matches!(writer.try_grant(), Ok(Some(_))));
+    }
+
+    /// Cancelling after a grant leaves the slot occupied until the CPU graph
+    /// retires that ticket; reuse then gets a new epoch that stale work cannot
+    /// touch.
+    #[test]
+    fn cancel_after_grant_drains_before_reuse_and_an_old_epoch_stays_immutable() {
+        let pool = SlotPool::<u32, u32>::new(1, 2);
+        let wake = Arc::new(SlotWake::new());
+        let (writer, mut receiver) = pool.try_claim_writer(Arc::clone(&wake)).unwrap();
+        let (old_channel, old_owner, old_key) =
+            (Arc::clone(&writer.channel), writer.owner, writer.key());
+        let grant = writer.try_grant().unwrap().unwrap();
+        // The job returns while its granted graph still runs.
+        drop(writer);
+        assert!(matches!(
+            pool.try_claim_writer(Arc::clone(&wake)),
+            Err(SubmitError::Full)
+        ));
+        receiver.cancel();
+        drop(receiver);
+        // Cancellation discards output but cannot reclaim a grant in flight.
+        assert!(matches!(
+            pool.try_claim_writer(Arc::clone(&wake)),
+            Err(SubmitError::Full)
+        ));
+        assert!(!grant.is_active());
+        assert!(matches!(
+            grant.complete(Some(7)),
+            Err(TryPublishError::Closed)
+        ));
+
+        let (mut next, mut next_receiver) = pool.try_claim_writer(Arc::clone(&wake)).unwrap();
+        assert_ne!(next.key(), old_key);
+        assert_eq!(next.key().0, old_key.0);
+        // The retired epoch holds no ticket and no publication in the new one.
+        assert!(matches!(
+            old_channel.try_reserve(old_owner),
+            Err(super::SlotCancelled)
+        ));
+        assert!(matches!(
+            old_channel.try_publish(old_owner, SlotEvent::Delta(9)),
+            Err(TryPublishError::Closed)
+        ));
+        assert!(next.is_active());
+        next.try_publish(SlotEvent::Delta(3)).unwrap();
+        assert_eq!(next_receiver.recv_timeout(WAIT), Ok(SlotEvent::Delta(3)));
+        assert_eq!(
+            next_receiver.recv_timeout(WAIT),
+            Err(RecvTimeoutError::Timeout)
+        );
+        drop(next);
+        next_receiver.cancel();
+        drop(next_receiver);
+
+        // A grant dropped after cancellation retires its own ticket, and that
+        // drain still announces the wake the channel then disarms.
+        let (writer, mut receiver) = pool.try_claim_writer(Arc::clone(&wake)).unwrap();
+        let canceled = writer.key();
+        let grant = writer.try_grant().unwrap().unwrap();
+        drop(writer);
+        receiver.cancel();
+        let seen = wake.generation();
+        assert!(matches!(
+            pool.try_claim_writer(Arc::clone(&wake)),
+            Err(SubmitError::Full)
+        ));
+        drop(grant);
+        assert!(wake.wait_after(seen) > seen);
+
+        let (mut fresh, mut fresh_receiver) = pool.try_claim_writer(Arc::clone(&wake)).unwrap();
+        assert_ne!(fresh.key(), canceled);
+        fresh.try_publish(SlotEvent::Delta(4)).unwrap();
+        assert_eq!(fresh_receiver.recv_timeout(WAIT), Ok(SlotEvent::Delta(4)));
     }
 }

@@ -18,7 +18,7 @@ use std::{env, path::Path};
 use daflash::{
     assets,
     kernels::{self, dot_row},
-    loader::VerifiedShard,
+    loader::{self, VerifiedShard},
     manifest::{self, DType},
     model, pack,
 };

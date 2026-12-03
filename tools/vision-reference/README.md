@@ -133,3 +133,34 @@ probe. At three workers, only the Rust warm-up completed (1572.128 s).
 Neither trial produced a complete measured pair. Do not use these samples
 as a median, a parity result, or a cap tier. The CPU matrix excludes 4096
 tokens; that workload belongs to a future GPU encoder.
+
+### CPU image input correctness probe
+
+`mtmd-text-reference` uses the same pinned CMake checkout as `vision-reference`.
+It keeps the entire image in one mtmd microbatch, uses CPU-only execution
+with mmap weights, F32 K/V and flash attention disabled, and emits the text
+chunk IDs, image grid, position span, actual token count and first logits.
+It also reports greedy token IDs before detokenization. One whole image per
+microbatch matters for QFN's PLE predecessor lookup at repeated temporal
+positions.
+
+Generate the fixed 96×64 RGB8 non-square image and its prompt with
+`python3 -B tools/vision-reference/text_fixture.py fixture "$SHARD1" "$WORK"`
+(requires Python Jinja2). The prompt is rendered from the checked template in
+shard 1, with the image placeholder replaced by the mtmd media marker. Run the
+reference with the shard, projector, generated prompt and image paths,
+`MIN_TOKENS=1`, `MAX_TOKENS=6`, and a microbatch of at least 32. Save stdout
+and use `--dump-projected FILE --dump-logits FILE`. Run the Rust probe
+`vision::reference::text::projected_prompt` with the same projected file
+and grid (`DAFLASH_VISION_GRID=3,2`). It also requires
+`DAFLASH_VISION_PACK`, `DAFLASH_VISION_ROWS`, `DAFLASH_VISION_LOGITS`,
+`DAFLASH_VISION_CORES`, and `DAFLASH_VISION_QUESTION` (from `question.txt`). Instead of
+`DAFLASH_VISION_ROWS`, set `DAFLASH_VISION_PNG` and
+`DAFLASH_VISION_PROJECTOR` to exercise the native PNG and projector path.
+
+`text_fixture.py compare same-operands REF_LOG REF_LOGITS RUST_LOG RUST_LOGITS`
+requires identical text IDs and logical/rotary counts, then checks the
+first logit row at relative L2 ≤ `1e-5`. Use `compare greedy` for the separate
+native image encode smoke and its first eight greedy IDs. Verify that the
+same projected file was used by both engines for the first gate. These are
+correctness checks, not latency or throughput claims.

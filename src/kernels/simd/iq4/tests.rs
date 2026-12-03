@@ -167,6 +167,11 @@ fn zero_rows_are_exactly_zero_and_signed_extremes_match() {
             }
         }
         for (block, data) in prepared.chunks_exact_mut(prepared_bytes).enumerate() {
+            // A unit activation scale, so the extremes reach a nonzero result.
+            match dtype {
+                DType::IQ4NL => data[..2].copy_from_slice(&0x3c00u16.to_le_bytes()),
+                _ => data[..4].copy_from_slice(&1.0_f32.to_le_bytes()),
+            }
             let quants = match dtype {
                 DType::IQ4NL => data[2..].as_mut(),
                 _ => data[4..4 + 256].as_mut(),
@@ -199,6 +204,217 @@ fn zero_rows_are_exactly_zero_and_signed_extremes_match() {
             got.to_bits(),
             want.to_bits(),
             "{dtype:?} inf scale: {got:e} != {want:e}"
+        );
+    }
+}
+
+fn expert(dtype: DType, weights: &[u8], prepared: &[u8]) -> f32 {
+    // Safety: AVX2 is present on this host and the slices carry whole blocks.
+    unsafe {
+        match dtype {
+            DType::IQ4NL => iq4_nl_expert(weights, prepared),
+            DType::IQ4XS => iq4_xs_expert(weights, prepared),
+            other => panic!("no IQ4 expert leaf for {other:?}"),
+        }
+    }
+}
+
+/// The expert's arithmetic written out from the packed bytes: one exact integer
+/// sum per 32-lane group, then that group's scale, in row order. Scalar and
+/// independent of the vector nibble order, sign handling and magnitudes, so a
+/// transcription error there cannot cancel.
+fn integer_reading(dtype: DType, weights: &[u8], prepared: &[u8]) -> f32 {
+    let code =
+        |byte: u8, plane: usize| i32::from(CODEBOOK[usize::from((byte >> (4 * plane)) & 15)]);
+    let mut sum = 0.0_f32;
+    match dtype {
+        DType::IQ4NL => {
+            for (w, x) in weights
+                .chunks_exact(IQ4_NL_BYTES)
+                .zip(prepared.chunks_exact(Q8_0_BYTES))
+            {
+                let scale = half(w) * half(x);
+                let mut lanes = 0_i32;
+                for plane in 0..2 {
+                    for lane in 0..16 {
+                        lanes +=
+                            code(w[2 + lane], plane) * i32::from(x[2 + 16 * plane + lane] as i8);
+                    }
+                }
+                sum += scale * lanes as f32;
+            }
+        }
+        DType::IQ4XS => {
+            for (w, x) in weights
+                .chunks_exact(IQ4_XS_BYTES)
+                .zip(prepared.chunks_exact(Q8_K_BYTES))
+            {
+                let d = half(w);
+                let high = u16::from_le_bytes([w[2], w[3]]);
+                let activation = f32::from_le_bytes([x[0], x[1], x[2], x[3]]);
+                for group in 0..IQ4_XS_GROUPS {
+                    let low = (w[4 + group / 2] >> (4 * (group % 2))) & 0x0f;
+                    let scale = i16::from(low) | (((high >> (2 * group)) & 3) as i16) << 4;
+                    let group_scale = (d * f32::from(scale - 32)) * activation;
+                    let mut lanes = 0_i32;
+                    for plane in 0..2 {
+                        for lane in 0..16 {
+                            lanes += code(w[8 + 16 * group + lane], plane)
+                                * i32::from(x[4 + 32 * group + 16 * plane + lane] as i8);
+                        }
+                    }
+                    sum += group_scale * lanes as f32;
+                }
+            }
+        }
+        other => panic!("no IQ4 integer reading for {other:?}"),
+    }
+    sum
+}
+
+/// One deterministic simulated plane: `rows` packed rows of the same width
+/// against one prepared operand, the encoder's own bytes for a fixed
+/// activation, so the plane is the operands production actually supplies. The
+/// rows keep the packed fixture's per-block scales and add a distinct first
+/// block scale per row.
+fn expert_plane(dtype: DType, seed: usize, rows: usize) -> Vec<(f32, f32)> {
+    let (weight_block, prepared_block) = block_bytes(dtype);
+    let blocks = [1, 2, 5][seed % 3];
+    let width = blocks * dtype.block().0;
+    let weights: Vec<u8> = (0..rows)
+        .flat_map(|row| {
+            let mut bytes = packed_row(dtype, blocks);
+            let scale = 0x2c00u16.wrapping_add((seed as u16 * 97).wrapping_add(row as u16 * 13));
+            bytes[..2].copy_from_slice(&scale.to_le_bytes());
+            bytes
+        })
+        .collect();
+    let x: Vec<f32> = (0..width)
+        .map(|lane| {
+            let t = (lane * 29 + seed * 7) as f32;
+            (t * 0.013).sin() * (1.0 + (lane % 11) as f32) * 0.5
+        })
+        .collect();
+    let prepared = prepare_projection_input(dtype, &x).unwrap();
+    let bytes = prepared.prepared_bytes().unwrap();
+    assert_eq!(bytes.len(), blocks * prepared_block);
+    weights
+        .chunks_exact(blocks * weight_block)
+        .map(|row| {
+            let got = expert(dtype, row, bytes);
+            if is_x86_feature_detected!("f16c") {
+                // Safety: the test admitted AVX2 and F16C, and row and
+                // activation each carry complete blocks of the stated dtype.
+                let fast = unsafe {
+                    match dtype {
+                        DType::IQ4NL => iq4_nl_expert_f16c(row, bytes),
+                        DType::IQ4XS => iq4_xs_expert_f16c(row, bytes),
+                        _ => unreachable!(),
+                    }
+                };
+                assert_eq!(fast.to_bits(), got.to_bits());
+            }
+            (leaf(dtype, row, bytes), got)
+        })
+        .collect()
+}
+
+#[test]
+fn expert_planes_track_the_ordered_leaves_within_relative_l2() {
+    if !is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let (mut error, mut norm, mut worst, mut seen) = (0.0_f64, 0.0_f64, 0.0_f64, 0);
+    for dtype in [DType::IQ4NL, DType::IQ4XS] {
+        for seed in 0..15 {
+            for &(want, got) in &expert_plane(dtype, seed, 4 + seed % 5) {
+                assert!(
+                    got.is_finite() && want.is_finite(),
+                    "{dtype:?}: {got:e} / {want:e}"
+                );
+                error += (f64::from(got) - f64::from(want)).powi(2);
+                norm += f64::from(want).powi(2);
+                worst = worst.max(f64::from((got - want).abs()) / f64::from(want.abs()));
+                seen += 1;
+            }
+        }
+    }
+    assert!(norm > 0.0);
+    let rel_l2 = (error / norm).sqrt();
+    assert!(rel_l2 <= 1e-5, "expert rel-L2 {rel_l2:e} over {seen} rows");
+    println!("expert: rows={seen} rel_l2={rel_l2:e} max_row_rel={worst:e}");
+}
+
+#[test]
+fn expert_matches_an_independent_integer_reading() {
+    if !is_x86_feature_detected!("avx2") {
+        return;
+    }
+    // The codebook is the signed operand, so its magnitude must survive
+    // negation, and it bounds a `vpmaddubsw` pair together with the largest
+    // unsigned quant magnitude, 128, inside i16.
+    let largest = CODEBOOK
+        .iter()
+        .map(|code| code.unsigned_abs())
+        .max()
+        .unwrap();
+    assert_eq!(largest, 127);
+    assert!(2 * i32::from(largest) * 128 <= i32::from(i16::MAX));
+
+    for dtype in [DType::IQ4NL, DType::IQ4XS] {
+        let (bytes, prepared_bytes) = block_bytes(dtype);
+        for seed in 0..12 {
+            let blocks = 1 + seed % 5;
+            let weights = packed_row(dtype, blocks);
+            let prepared = prepared_blocks(dtype, blocks);
+            let got = expert(dtype, &weights, &prepared);
+            let want = integer_reading(dtype, &weights, &prepared);
+            assert!(
+                got.is_finite() && want.is_finite(),
+                "{dtype:?}: {got:e} / {want:e}"
+            );
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "{dtype:?} seed {seed}: {got:e} != {want:e}"
+            );
+        }
+        // Both signed extremes of the codebook and of the prepared quant: -128,
+        // which only the unsigned magnitude operand can carry, and 127.
+        // Three blocks, not four: the alternating scales and code planes would
+        // cancel exactly over an even count.
+        let mut weights = vec![0u8; 3 * bytes];
+        let mut prepared = vec![0u8; 3 * prepared_bytes];
+        for (block, data) in weights.chunks_exact_mut(bytes).enumerate() {
+            data[..2].copy_from_slice(&[0x00, if block % 2 == 0 { 0x3c } else { 0xbc }]);
+            for quant in &mut data[2..] {
+                *quant = if block % 3 == 0 { 0x0f } else { 0xf0 };
+            }
+        }
+        for (block, data) in prepared.chunks_exact_mut(prepared_bytes).enumerate() {
+            // A unit activation scale, so the extremes reach a nonzero result.
+            match dtype {
+                DType::IQ4NL => data[..2].copy_from_slice(&0x3c00u16.to_le_bytes()),
+                _ => data[..4].copy_from_slice(&1.0_f32.to_le_bytes()),
+            }
+            let quants = match dtype {
+                DType::IQ4NL => data[2..].as_mut(),
+                _ => data[4..4 + 256].as_mut(),
+            };
+            for (lane, quant) in quants.iter_mut().enumerate() {
+                *quant = if (lane + block) % 2 == 0 { 0x80 } else { 0x7f };
+            }
+        }
+        // The fixture has to carry both extremes, or the check proves nothing.
+        assert!(weights.contains(&0x0f) && weights.contains(&0xf0));
+        assert!(prepared.contains(&0x80));
+        let got = expert(dtype, &weights, &prepared);
+        let want = integer_reading(dtype, &weights, &prepared);
+        assert!(got.is_finite() && got != 0.0, "{dtype:?}: {got:e}");
+        assert_eq!(
+            got.to_bits(),
+            want.to_bits(),
+            "{dtype:?} extremes: {got:e} != {want:e}"
         );
     }
 }

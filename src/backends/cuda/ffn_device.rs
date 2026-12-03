@@ -62,13 +62,16 @@
 //! starts staging retires the backend that owns the context; `close` and the
 //! backend's `Drop` are the same one idempotent retirement.
 
+use super::expert_batch::{self, Batch, CopyLane, GatePlan, Job, PackJob};
+use super::ffn_arena::{Arena, Range};
 use super::moe_ffn::{Call, Entries, FfnExpert, Plane, Planes, Workspace};
 use super::{
-    CUdeviceptr, Device, Driver, ExpertBackend, Failure, HEADROOM, check, free_bytes, moe_ffn,
-    projection, projection_entry, reserve, scoped,
+    CUcontext, CUdeviceptr, Device, Driver, ExpertBackend, ExpertProjection, Failure, HEADROOM,
+    MixerContext, PROJECTION_SLOTS, check, free_bytes, moe_ffn, projection, projection_entry,
+    reserve, scoped,
 };
 use crate::manifest::DType;
-use std::{cell::Cell, path::Path};
+use std::{cell::Cell, collections::HashMap, path::Path};
 
 /// The one shared expert of a layer, as the expert index its key names.
 const SHARED_OFFSET: usize = moe_ffn::EXPERTS;
@@ -171,6 +174,8 @@ struct Resident {
     down_plane: CUdeviceptr,
     /// The layer's F32 router row, when the admission carried one.
     router: Option<CUdeviceptr>,
+    /// When present these device addresses are views, not owning slabs.
+    arena_range: Option<Range>,
     /// The exact bytes this entry's slabs hold, router row included.
     bytes: usize,
 }
@@ -211,14 +216,10 @@ impl Resident {
 }
 
 /// One admitted entry by its stable key.
-fn find(resident: &[Resident], key: usize) -> Option<&Resident> {
-    resident.iter().find(|entry| entry.key == key)
-}
-
 /// What one admission did on the card.
 enum Admitted {
     /// The slabs this admission allocated and the free bytes after them.
-    Published(Vec<CUdeviceptr>, usize),
+    Published(Vec<CUdeviceptr>, usize, Option<Range>),
     /// The card has no room for this charge, and nothing changed.
     Full(String),
     /// This format cannot run here, and nothing changed.
@@ -253,9 +254,25 @@ pub(crate) struct FfnMemory {
     pub(crate) weight_upload_bytes: u64,
 }
 
+/// What one promotion changed: the pinned host bytes and device bytes the
+/// grouped prompt workspace released, and what the decode workspace keeps.
+pub(crate) struct Promoted {
+    pub(crate) released_pinned: usize,
+    pub(crate) released_device: usize,
+    pub(crate) kept_pinned: usize,
+    pub(crate) kept_device: usize,
+}
+
 /// One FFN residency owner: the card's one-device backend, the chain's entries
 /// and scratch, and the experts the caller admitted into it.
 pub(crate) struct FfnDevice {
+    /// The opt-in long prefill's two bounded windows, each one whole `Batch` with
+    /// its own staging, streams and phase. Declared first so a dropped card frees
+    /// their pinned staging while the context that owns it is still alive.
+    long: Option<LongWindows>,
+    /// How many scoped CPU helpers fill that window's write-combined staging, or
+    /// zero for the serial owner pack the stock path ships.
+    long_pack: usize,
     /// The accepted device this owner borrows: driver, context, module and
     /// entries, retired exactly once by that backend.
     backend: ExpertBackend,
@@ -264,12 +281,154 @@ pub(crate) struct FfnDevice {
     entries: Entries,
     /// The chain's spans, allocated at `open` and reused by every call.
     space: Workspace,
-    /// Admitted experts, keyed by the caller's stable key, in admission order.
-    resident: Vec<Resident>,
+    /// Admitted experts indexed by the caller's stable key.
+    resident: HashMap<usize, Resident>,
+    arena: Option<Arena>,
     memory: FfnMemory,
     /// Why the last admission reported no room, kept because `Ok(false)` carries
     /// no message: a caller that tunes a capacity wants the numbers.
     refusal: Option<String>,
+}
+
+/// The long prefill's two windows with the context that owns their pinned
+/// staging, so a card that is dropped without `close` still releases them — and
+/// does so before the backend retires that context.
+pub(crate) struct LongWindows {
+    windows: [Option<Batch>; 2],
+    driver: Driver,
+    context: CUcontext,
+}
+
+impl LongWindows {
+    /// One card's two windows, each a whole bounded `Batch`.
+    ///
+    /// SAFETY: `driver` and `context` are the card's own, `module` was loaded
+    /// into it, and no wave has been published by either window yet.
+    unsafe fn open(
+        driver: Driver,
+        context: CUcontext,
+        module: super::CUmodule,
+        slots: usize,
+        bytes: usize,
+    ) -> Result<Self, String> {
+        let mut owner = Self {
+            windows: [None, None],
+            driver,
+            context,
+        };
+        for window in &mut owner.windows {
+            // SAFETY: as documented on the constructor. The owner can retire
+            // the first window if the second cannot be admitted.
+            *window = unsafe {
+                scoped(&driver, context, || {
+                    Batch::open_window(&driver, module, slots, bytes)
+                })?
+            };
+        }
+        Ok(owner)
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut Batch> {
+        self.windows.get_mut(index)?.as_mut()
+    }
+
+    fn limits(&self) -> Option<(usize, usize)> {
+        self.windows.first()?.as_ref()?.prefill_limits()
+    }
+
+    /// All windows must pass the settled fence before the first is consumed.
+    /// On refusal `release` still owns both staging allocations for retirement.
+    ///
+    /// SAFETY: this owner's context is current.
+    unsafe fn finish(&mut self) -> Result<(usize, usize), String> {
+        for window in self.windows.iter().flatten() {
+            // SAFETY: both windows belong to this current context.
+            unsafe { window.fence(&self.driver)? };
+        }
+        let mut released = (0, 0);
+        let mut result = Ok(());
+        for window in self.windows.iter_mut().filter_map(Option::take) {
+            let (pinned, device) = window.footprint();
+            released.0 += pinned;
+            released.1 += device;
+            // SAFETY: the full pair passed the fence before any free.
+            result = result.and(unsafe { window.free(&self.driver) });
+        }
+        result.map(|()| released)
+    }
+
+    fn release(&mut self) -> Result<(), String> {
+        let mut first_error = None;
+        for window in self.windows.iter_mut() {
+            let Some(window) = window.take() else {
+                continue;
+            };
+            // SAFETY: this owner holds the card's context, which is still live
+            // because `FfnDevice` declares this field before the backend retired
+            // by its own `Drop`.
+            let released = unsafe {
+                scoped(&self.driver, self.context, || {
+                    window.release_host(&self.driver)
+                })
+            };
+            if let Err(error) = released {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for LongWindows {
+    fn drop(&mut self) {
+        let _ = self.release();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationFormat {
+    Q8,
+    Q8K,
+}
+
+impl ActivationFormat {
+    pub(crate) fn of(dtype: DType) -> Option<Self> {
+        match dtype {
+            DType::IQ2S | DType::IQ3XXS | DType::IQ4XS | DType::Q6K => Some(Self::Q8K),
+            DType::IQ4NL | DType::Q2_0 | DType::Q5_0 | DType::Q8_0 => Some(Self::Q8),
+            _ => None,
+        }
+    }
+
+    fn extent(self, width: usize) -> Option<usize> {
+        let (lanes, bytes) = match self {
+            Self::Q8 => (32, 34),
+            Self::Q8K => (256, 292),
+        };
+        (width > 0 && width.is_multiple_of(lanes)).then_some(width / lanes * bytes)
+    }
+}
+
+/// Caller-owned activation data remains live through the synchronous
+/// upload. Prepared mode never interprets these bytes as an f32 row.
+#[derive(Clone, Copy)]
+pub(crate) enum ExpertInput<'a> {
+    Raw(&'a [f32]),
+    Prepared {
+        format: ActivationFormat,
+        width: usize,
+        gate: &'a [u8],
+        // The host owns SiLU and all Q8 encoding. On return the bytes are
+        // owned and preserved through the CUDA down operand copy.
+        prepare_down: fn(DType, &[f32], &[f32]) -> Result<Vec<u8>, String>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BatchRequest<'a> {
+    pub(crate) key: usize,
+    pub(crate) input: ExpertInput<'a>,
+    pub(crate) cold: Option<FfnExpert<'a>>,
 }
 
 impl FfnDevice {
@@ -281,17 +440,41 @@ impl FfnDevice {
     /// `expert_matvec.cubin` image holding every advertised entry; the caller
     /// verifies its digest and leaves `CUDA_FORCE_PTX_JIT` unset.
     pub(crate) fn open(cubin: &Path, uuid: [u8; 16]) -> Result<Self, String> {
+        Self::open_with_projection(cubin, uuid, ExpertProjection::Ordered)
+    }
+
+    pub(crate) fn open_with_projection(
+        cubin: &Path,
+        uuid: [u8; 16],
+        mode: ExpertProjection,
+    ) -> Result<Self, String> {
+        Self::open_in(cubin, uuid, mode, None)
+    }
+
+    pub(crate) fn open_in(
+        cubin: &Path,
+        uuid: [u8; 16],
+        mode: ExpertProjection,
+        shared: Option<&std::rc::Rc<MixerContext>>,
+    ) -> Result<Self, String> {
         if uuid == [0; 16] {
             return Err("no device uuid".to_owned());
         }
-        let mut backend = ExpertBackend::open(cubin, &[uuid])?;
+        let mut backend = ExpertBackend::open_in(cubin, &[uuid], shared)?;
         let device = backend.device_index(uuid)?;
+        backend.devices[device].projection_mode = mode;
         let (driver, context) = backend.parts(device);
         // Safety: the context and module are this backend's own, and a failed
         // step retires that backend with its context.
         let opened = unsafe {
             scoped(&driver, context, || {
-                acquire(&driver, &mut backend.devices[device])
+                let bound = &mut backend.devices[device];
+                if mode != ExpertProjection::Ordered {
+                    for row in 0..PROJECTION_SLOTS {
+                        projection_entry(&driver, bound, row)?;
+                    }
+                }
+                acquire(&driver, bound)
             })
         };
         let (entries, space, initial_free) = match opened {
@@ -303,8 +486,11 @@ impl FfnDevice {
             device,
             entries,
             space,
-            resident: Vec::new(),
+            resident: HashMap::new(),
+            arena: None,
             refusal: None,
+            long: None,
+            long_pack: 0,
             memory: FfnMemory {
                 initial_free,
                 budget: initial_free.saturating_sub(HEADROOM),
@@ -314,6 +500,351 @@ impl FfnDevice {
                 weight_upload_bytes: 0,
             },
         })
+    }
+
+    /// The batch workspace is allocated before the exclusive arena cap.
+    pub(crate) fn enable_batch(&mut self) -> Result<(), String> {
+        self.enable_batch_mode(None)
+    }
+
+    pub(crate) fn enable_batch_mode(&mut self, prefill_width: Option<usize>) -> Result<(), String> {
+        self.backend.usable()?;
+        let (driver, context) = self.backend.parts(self.device);
+        let device = &mut self.backend.devices[self.device];
+        // SAFETY: this is the private context, before any cache or wave exists.
+        let result = unsafe {
+            scoped(&driver, context, || {
+                device.batch = Batch::open(&driver, device.module, prefill_width)?;
+                if device.batch.is_none() {
+                    return Err("expert image is missing M13 batch entries".into());
+                }
+                let free = free_bytes(&driver)?;
+                self.memory.initial_free = free;
+                self.memory.min_free = free;
+                self.memory.budget = free.saturating_sub(HEADROOM);
+                Ok(())
+            })
+        };
+        result.map_err(|err| self.backend.fail(err))
+    }
+
+    pub(crate) fn batch_enabled(&self) -> bool {
+        self.backend
+            .devices
+            .get(self.device)
+            .is_some_and(|d| d.batch.is_some())
+    }
+
+    /// Promotes this card from the wide grouped prompt workspace to the stock
+    /// decode one.
+    ///
+    /// Called once, at a settled prompt boundary. The release fences both streams
+    /// and frees the grouped pinned and device workspace with its streams and
+    /// events, then the card opens the decode workspace it keeps for the rest of
+    /// the session. Admitted keys, the arena cap, admission and every counter stay
+    /// as they were, so experts the prompt admitted keep serving. `None` means
+    /// this card never had a grouped workspace and nothing changed.
+    pub(crate) fn promote_experts(&mut self) -> Result<Option<Promoted>, String> {
+        self.backend.usable()?;
+        let (driver, context) = self.backend.parts(self.device);
+        let device = &mut self.backend.devices[self.device];
+        // A card that opened with the decode workspace, or with none, keeps it: a
+        // grouped prompt workspace is the only one this seam replaces.
+        if device.batch.as_ref().is_none_or(|batch| !batch.grouped()) {
+            return Ok(None);
+        }
+        let module = device.module;
+        // SAFETY: the private context owns the module and the workspace, and the
+        // prompt boundary settled every wave on it. A refused fence puts the
+        // grouped workspace back, so retirement still quarantines its pinned
+        // staging instead of leaving it to the process. Once the free starts, the
+        // workspace is gone whatever it reports, so it is never released twice.
+        let result = unsafe {
+            scoped(&driver, context, || {
+                let grouped = device.batch.take().expect("checked grouped workspace");
+                let released = grouped.footprint();
+                // SAFETY: as above; the fence owns no state and frees nothing.
+                if let Err(error) = grouped.fence(&driver) {
+                    device.batch = Some(grouped);
+                    return Err(error);
+                }
+                // SAFETY: the fence above settled both streams, and the owning
+                // context is current.
+                grouped.free(&driver)?;
+                // SAFETY: the owning context is current and these are its
+                // allocations. A refusal retires the card, which destroys the
+                // partial workspace with the context.
+                let decode = Batch::open(&driver, module, None)?;
+                let Some(batch) = decode else {
+                    return Err("expert image is missing M13 batch entries".into());
+                };
+                let kept = batch.footprint();
+                device.batch = Some(batch);
+                Ok(Promoted {
+                    released_pinned: released.0,
+                    released_device: released.1,
+                    kept_pinned: kept.0,
+                    kept_device: kept.1,
+                })
+            })
+        };
+        match result {
+            Ok(promoted) => Ok(Some(promoted)),
+            Err(error) => Err(self.backend.fail(error)),
+        }
+    }
+
+    /// Swap the long workspace pair for the configured decode workspace, in
+    /// place. The arena, resident ranges, budget and backend lease do not move.
+    pub(crate) fn promote_long(&mut self, batch: bool) -> Result<Promoted, String> {
+        self.backend.usable()?;
+        let windows = self
+            .long
+            .as_mut()
+            .ok_or("long expert windows are not open")?;
+        let (driver, context) = self.backend.parts(self.device);
+        let device = &mut self.backend.devices[self.device];
+        if device.batch.is_some() {
+            return Err("stock workspace already open beside long expert windows".into());
+        }
+        // SAFETY: the owning context is current inside scoped. A failed fence
+        // preserves window ownership; no pointers or decode work are published.
+        let result = unsafe {
+            scoped(&driver, context, || {
+                let (released_pinned, released_device) = windows.finish()?;
+                let (kept_pinned, kept_device) = if batch {
+                    let decode = Batch::open(&driver, device.module, None)?
+                        .ok_or("expert image is missing M13 batch entries")?;
+                    let footprint = decode.footprint();
+                    device.batch = Some(decode);
+                    footprint
+                } else {
+                    (0, 0)
+                };
+                // A different workspace must not spend the driver's reserve or
+                // reset the recorded lifetime low-water mark and arena budget.
+                let free = free_bytes(&driver)?;
+                if free < HEADROOM {
+                    return Err(format!(
+                        "decode expert workspace leaves {free} bytes free, under {HEADROOM}"
+                    ));
+                }
+                self.memory.min_free = self.memory.min_free.min(free);
+                Ok(Promoted {
+                    released_pinned,
+                    released_device,
+                    kept_pinned,
+                    kept_device,
+                })
+            })
+        };
+        let promoted = result.map_err(|error| self.backend.fail(error))?;
+        self.long = None;
+        self.long_pack = 0;
+        Ok(promoted)
+    }
+
+    pub(crate) const BATCH_RANKS: usize = expert_batch::RANKS;
+    pub(crate) const MAX_PREFILL_WIDTH: usize = expert_batch::MAX_PREFILL_WIDTH;
+
+    pub(crate) fn prefill_limits(&self) -> Option<(usize, usize)> {
+        self.backend
+            .devices
+            .get(self.device)?
+            .batch
+            .as_ref()?
+            .prefill_limits()
+    }
+
+    /// Opens the opt-in long prefill's two windows on this card.
+    ///
+    /// Each window is one whole bounded `Batch`: its own staging, its own streams
+    /// and its own phase, so one window's weight DMA and gate wave run while the
+    /// other window's down operand is prepared. Both are allocated here — after
+    /// the mixers and before the arena reads free VRAM — so the arena sizes only
+    /// what is left and the session's headroom report is exact.
+    ///
+    /// A refusal is a whole-session refusal: the caller asked for the long path
+    /// and never falls back to the stock per-token wave, which would upload the
+    /// same key many times.
+    pub(crate) fn enable_long_prefill(&mut self, slots: usize, bytes: usize) -> Result<(), String> {
+        self.backend.usable()?;
+        if self.long.is_some() {
+            return Err("long expert prefill is already open".into());
+        }
+        // Read before the allocation, so a misspelt ablation refuses the session
+        // instead of opening windows this process would pack the other way.
+        let pack = long_pack_helpers()?;
+        let (driver, context) = self.backend.parts(self.device);
+        let module = self.backend.devices[self.device].module;
+        // SAFETY: this is the card's own context, and no wave of either window has
+        // been published yet.
+        let opened = unsafe { LongWindows::open(driver, context, module, slots, bytes) };
+        match opened {
+            Ok(windows) if windows.limits().is_some() => {
+                self.long = Some(windows);
+                self.long_pack = pack;
+                println!("gpu_prefill_pack card={} helpers={pack}", self.device);
+                Ok(())
+            }
+            Ok(_) => Err("expert image has no grouped prefill entries".into()),
+            Err(error) => Err(self.backend.fail(error)),
+        }
+    }
+
+    /// The window both of this card's long prefill slots were opened with.
+    pub(crate) fn long_prefill_limits(&self) -> Option<(usize, usize)> {
+        self.long.as_ref()?.limits()
+    }
+
+    /// The window one call drives, with the byte counter its uploads charge.
+    fn long_window(
+        &mut self,
+        window: usize,
+    ) -> Result<(&mut Batch, &mut u64, Driver, CUcontext), String> {
+        self.backend.usable()?;
+        let (driver, context) = self.backend.parts(self.device);
+        let Self { long, memory, .. } = self;
+        let window = long
+            .as_mut()
+            .and_then(|windows| windows.get_mut(window))
+            .ok_or_else(|| format!("no long expert prefill window {window}"))?;
+        Ok((window, &mut memory.weight_upload_bytes, driver, context))
+    }
+
+    /// Stages one window and leaves its gate wave and readback in flight: the
+    /// activations are copied, every cold key is packed and DMA'd on the window's
+    /// upload stream, and the grouped gate entries launch once the last copy lands.
+    /// The WC fills run on this thread, or over `long_pack` scoped helpers, which
+    /// never enter the context: only this thread issues the copies.
+    pub(crate) fn long_open(
+        &mut self,
+        window: usize,
+        requests: &[BatchRequest<'_>],
+    ) -> Result<(), String> {
+        let jobs = self.batch_jobs(requests)?;
+        let pack = self.long_pack;
+        let (batch, copied, driver, context) = self.long_window(window)?;
+        // SAFETY: the owning context is current for begin_gate. The reserved
+        // ranges stay live until finish or abort. CopyLane enters that context
+        // for each enqueue, so the context must not be current while driving it.
+        let plan = unsafe { scoped(&driver, context, || batch.begin_gate(&driver, &jobs)) }?;
+        let (packs, mut lane) = batch.pipe(&plan, driver, context, copied, None)?;
+        if packs.is_empty() {
+            return lane.close_if_ready();
+        }
+        expert_batch::pack_on_helpers(packs, pack, |item| lane.push(item))
+    }
+
+    /// Waits for the window's gate wave, prepares its down operand on the host and
+    /// launches the down wave with its readback in flight.
+    ///
+    /// It returns before the down wave settles, so a caller drives every card's
+    /// down launch before it collects any of them.
+    pub(crate) fn long_launch(
+        &mut self,
+        window: usize,
+        requests: &[BatchRequest<'_>],
+    ) -> Result<(), String> {
+        let jobs = self.batch_jobs(requests)?;
+        let (batch, _copied, driver, context) = self.long_window(window)?;
+        // SAFETY: this is the gate wave `long_open` left in flight on this window.
+        unsafe { scoped(&driver, context, || batch.submit_down(&driver, &jobs)) }
+    }
+
+    /// Settles the window's down wave and returns one row per request in request
+    /// order. Only this call waits on the down wave.
+    pub(crate) fn long_finish(
+        &mut self,
+        window: usize,
+        requests: &[BatchRequest<'_>],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let jobs = self.batch_jobs(requests)?;
+        let (batch, _copied, driver, context) = self.long_window(window)?;
+        // SAFETY: this is the down wave `long_launch` left in flight.
+        unsafe { scoped(&driver, context, || batch.finish(&driver, jobs.len())) }
+    }
+
+    /// Settles a window whose wave may be in flight and publishes nothing.
+    pub(crate) fn long_abort(&mut self, window: usize) -> Result<(), String> {
+        let (batch, _copied, driver, context) = self.long_window(window)?;
+        // SAFETY: this card's context covers both of this window's streams.
+        unsafe { scoped(&driver, context, || batch.abort(&driver)) }
+    }
+
+    /// Reserves storage before the session admits any rank. The caller opens
+    /// all fixed mixer workspaces first and owns this card through eval.
+    pub(crate) fn reserve_arena(&mut self) -> Result<(), String> {
+        self.backend.usable()?;
+        if !self.resident.is_empty() || self.arena.is_some() {
+            return Err("reserve the expert arena before any admission".into());
+        }
+        let (driver, context) = self.backend.parts(self.device);
+        // SAFETY: this context owns the backing until retirement. All its
+        // other fixed allocations already exist.
+        // Layer-major prefill can warm many expert launches before the last
+        // mixer reaches position zero. Leave room for deferred Driver backing
+        // without lowering the full session's 1 GiB free-memory floor.
+        const PREFILL_WARM_MARGIN: usize = 64 << 20;
+        let warm_margin = if self.prefill_limits().is_some() {
+            PREFILL_WARM_MARGIN
+        } else {
+            0
+        };
+        let result = unsafe {
+            scoped(&driver, context, || {
+                Arena::open(&driver, free_bytes(&driver)?, warm_margin)
+            })
+        };
+        match result {
+            Ok((arena, free)) => {
+                self.memory.budget = arena.capacity();
+                self.memory.min_free = self.memory.min_free.min(free);
+                self.arena = Some(arena);
+                Ok(())
+            }
+            Err(error) => Err(self.backend.fail(error)),
+        }
+    }
+
+    /// The arena's aligned extents may be stricter than the packed-byte cap.
+    /// With slabs there is no arena limit; admission still queries the Driver.
+    pub(crate) fn has_admission_space(&self, planes: &FfnExpert<'_>, empty: bool) -> bool {
+        self.arena.as_ref().is_none_or(|arena| {
+            arena.has_room(
+                [planes.gate.len(), planes.up.len(), planes.down.len()],
+                empty,
+            )
+        })
+    }
+
+    /// Whether this card would accept `planes` once the exact resident `victim`
+    /// released its triple: the budget gate and one contiguous aligned arena run
+    /// — the run that release would form, or one that is free already, because a
+    /// release never shrinks the free set.
+    ///
+    /// Read-only, so a caller can decide before any resident entry leaves the
+    /// device. Only arena-backed residents answer true; a slab card, an unknown
+    /// key and a fragmented arena all answer false and leave the old path.
+    pub(crate) fn fits_after_release(
+        &self,
+        limit: usize,
+        charge: usize,
+        planes: &FfnExpert<'_>,
+        victim: usize,
+    ) -> bool {
+        let Some(entry) = self.resident.get(&victim) else {
+            return false;
+        };
+        let Some((arena, range)) = self.arena.as_ref().zip(entry.arena_range) else {
+            return false;
+        };
+        let live = self.memory.live.saturating_sub(entry.bytes);
+        live.checked_add(charge).is_some_and(|total| total <= limit)
+            && arena.has_room_after_release(
+                range,
+                [planes.gate.len(), planes.up.len(), planes.down.len()],
+            )
     }
 
     /// Reads the approved SM120 UUIDs, in driver order, without opening a card.
@@ -406,6 +937,33 @@ impl FfnDevice {
         expert: FfnExpert<'_>,
         router: Option<&[u8]>,
     ) -> Result<bool, String> {
+        self.admit_storage(key, gate_up, down, expert, router, false)
+    }
+
+    pub(crate) fn reserve_batch_expert(
+        &mut self,
+        key: usize,
+        gate_up: DType,
+        down: DType,
+        expert: FfnExpert<'_>,
+    ) -> Result<bool, String> {
+        // A whole key is reserved by either prepared workspace: the stock batch of
+        // the chronological wave, or the long prefill's own pair of windows.
+        if self.arena.is_none() || (self.long.is_none() && !self.batch_enabled()) {
+            return Err("batched expert reservation needs an enabled arena".into());
+        }
+        self.admit_storage(key, gate_up, down, expert, None, true)
+    }
+
+    fn admit_storage(
+        &mut self,
+        key: usize,
+        gate_up: DType,
+        down: DType,
+        expert: FfnExpert<'_>,
+        router: Option<&[u8]>,
+        deferred: bool,
+    ) -> Result<bool, String> {
         self.backend.usable()?;
         let named = slot(key)?;
         pinned(named, gate_up, down)?;
@@ -414,7 +972,7 @@ impl FfnDevice {
                 "key {key} is a routed expert and carries no router row"
             ));
         }
-        if find(&self.resident, key).is_some() {
+        if self.resident.contains_key(&key) {
             return Err(format!("key {key} is already resident"));
         }
         // Every plane and the router row are checked before the budget or the
@@ -470,13 +1028,16 @@ impl FfnDevice {
                     (gate_up_row, down_row),
                     &planes,
                     &copied,
+                    self.arena
+                        .as_mut()
+                        .map(|arena| (arena, self.memory.min_free, deferred)),
                 )
             })
         };
         // Charge successful copies regardless of whether all slabs were admitted.
         self.memory.weight_upload_bytes += copied.get();
-        let (spanned, free) = match outcome {
-            Ok(Admitted::Published(spanned, free)) => (spanned, free),
+        let (spanned, free, arena_range) = match outcome {
+            Ok(Admitted::Published(spanned, free, arena_range)) => (spanned, free, arena_range),
             // Neither refusal allocated anything or changed any device state.
             Ok(Admitted::Full(reason)) => {
                 self.refuse(reason);
@@ -496,18 +1057,22 @@ impl FfnDevice {
                 )));
             }
         };
-        self.resident.push(Resident {
+        self.resident.insert(
             key,
-            gate_up,
-            down,
-            gate_up_row,
-            down_row,
-            gate,
-            up,
-            down_plane,
-            router: router_span,
-            bytes: charge,
-        });
+            Resident {
+                key,
+                gate_up,
+                down,
+                gate_up_row,
+                down_row,
+                gate,
+                up,
+                down_plane,
+                router: router_span,
+                arena_range,
+                bytes: charge,
+            },
+        );
         self.record(charge, free)?;
         self.refusal = None;
         Ok(true)
@@ -519,20 +1084,163 @@ impl FfnDevice {
     /// a later admission may spend are the exact remainder.
     pub(crate) fn evict_expert(&mut self, key: usize) -> Result<(), String> {
         self.backend.usable()?;
-        let Some(index) = self.resident.iter().position(|entry| entry.key == key) else {
+        let Some(&entry) = self.resident.get(&key) else {
             return Err(format!("key {key} is not resident"));
         };
-        let entry = self.resident[index];
-        let (driver, context) = self.backend.parts(self.device);
-        // Safety: the entry's spans are this card's own allocations on the current
-        // context and are freed once.
-        let freed = unsafe { scoped(&driver, context, || free_spans(&driver, &entry.spans())) };
-        if let Err(error) = freed {
-            return Err(self.backend.fail(error));
+        if let Some(range) = entry.arena_range {
+            // The preceding projection settled before returning, so no
+            // device read can still reference the range at this boundary.
+            let released = self
+                .arena
+                .as_mut()
+                .ok_or_else(|| "arena-owned resident has no arena".to_owned())
+                .and_then(|arena| arena.release(range));
+            if let Err(error) = released {
+                return Err(self.backend.fail(error));
+            }
+        } else {
+            let (driver, context) = self.backend.parts(self.device);
+            // SAFETY: only independently allocated roots reach cuMemFree.
+            let freed = unsafe { scoped(&driver, context, || free_spans(&driver, &entry.spans())) };
+            if let Err(error) = freed {
+                return Err(self.backend.fail(error));
+            }
         }
-        self.resident.remove(index);
+        self.resident.remove(&key);
         self.memory.live = self.memory.live.saturating_sub(entry.bytes);
         Ok(())
+    }
+
+    fn batch_jobs<'a>(&self, requests: &[BatchRequest<'a>]) -> Result<Vec<Job<'a>>, String> {
+        requests
+            .iter()
+            .map(|request| {
+                let entry = self
+                    .resident
+                    .get(&request.key)
+                    .ok_or("batch key is not reserved")?;
+                let ExpertInput::Prepared {
+                    format,
+                    width,
+                    gate,
+                    prepare_down,
+                } = request.input
+                else {
+                    return Err("batch expert needs prepared operands".into());
+                };
+                if width != moe_ffn::WIDTH
+                    || ActivationFormat::of(entry.gate_up) != Some(format)
+                    || format.extent(width) != Some(gate.len())
+                {
+                    return Err("wrong expert batch input extent".into());
+                }
+                if let Some(planes) = &request.cold {
+                    Planes::streamed(planes)
+                        .check(0, [entry.gate_up, entry.gate_up, entry.down])?;
+                    if entry.arena_range.is_none() {
+                        return Err("batch expert upload needs arena views".into());
+                    }
+                }
+                Ok(Job {
+                    gate: entry.gate,
+                    up: entry.up,
+                    down: entry.down_plane,
+                    gate_kind: entry.gate_up_row,
+                    down_kind: entry.down_row,
+                    down_dtype: entry.down,
+                    input: gate,
+                    prepare: prepare_down,
+                    cold: request.cold,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn begin_batch_gate<'a>(
+        &mut self,
+        requests: &[BatchRequest<'a>],
+    ) -> Result<GatePlan<'a>, String> {
+        let jobs = self.batch_jobs(requests)?;
+        self.batch_call(|batch, driver| {
+            // SAFETY: cached spans and hit inputs remain live until completion.
+            unsafe { batch.begin_gate(driver, &jobs) }
+        })
+    }
+
+    pub(crate) fn pack_batch_gate(&mut self, plan: &GatePlan<'_>) -> Result<(), String> {
+        self.backend.usable()?;
+        self.backend.devices[self.device]
+            .batch
+            .as_mut()
+            .ok_or("no batch workspace")?
+            .pack_gate(plan)
+    }
+
+    pub(crate) fn pack_pipe<'b, 'a>(
+        &'b mut self,
+        plan: &'b GatePlan<'a>,
+        decode: Option<&[BatchRequest<'a>]>,
+    ) -> Result<(Vec<PackJob<'b, 'a>>, CopyLane<'b, 'a>), String> {
+        self.backend.usable()?;
+        let jobs = decode
+            .map(|requests| self.batch_jobs(requests))
+            .transpose()?;
+        let (driver, context) = self.backend.parts(self.device);
+        self.backend.devices[self.device]
+            .batch
+            .as_mut()
+            .ok_or("no batch workspace")?
+            .pipe(
+                plan,
+                driver,
+                context,
+                &mut self.memory.weight_upload_bytes,
+                jobs,
+            )
+    }
+
+    pub(crate) fn submit_batch_gate(&mut self, plan: GatePlan<'_>) -> Result<(), String> {
+        let mut copied = 0;
+        let result = self.batch_call(|batch, driver| {
+            // SAFETY: this device produced and packed the plan. Its wave owns
+            // these staging and arena ranges until the completion fence.
+            unsafe { batch.submit_gate(driver, &plan, &mut copied, false) }
+        });
+        self.memory.weight_upload_bytes += copied;
+        result
+    }
+
+    pub(crate) fn submit_batch_down(
+        &mut self,
+        requests: &[BatchRequest<'_>],
+    ) -> Result<(), String> {
+        let jobs = self.batch_jobs(requests)?;
+        self.batch_call(|batch, driver| {
+            // SAFETY: this is the gate wave just enqueued on this card, and no
+            // cache or workspace mutation intervened.
+            unsafe { batch.submit_down(driver, &jobs) }
+        })
+    }
+
+    pub(crate) fn finish_batch(&mut self, rows: usize) -> Result<Vec<Vec<f32>>, String> {
+        self.batch_call(|batch, driver| {
+            // SAFETY: `rows` is the size of the matching previously enqueued wave.
+            unsafe { batch.finish(driver, rows) }
+        })
+    }
+
+    fn batch_call<T>(
+        &mut self,
+        work: impl FnOnce(&mut Batch, &Driver) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.backend.usable()?;
+        let (driver, context) = self.backend.parts(self.device);
+        let batch = self.backend.devices[self.device]
+            .batch
+            .as_mut()
+            .ok_or("no batch workspace")?;
+        // SAFETY: the context and batch workspace belong to this device alone.
+        unsafe { scoped(&driver, context, || work(batch, &driver)) }
     }
 
     /// Projects one resident expert against one operand row.
@@ -542,23 +1250,38 @@ impl FfnDevice {
     /// projection rows bound at admission. Only the raw, unweighted down row is
     /// copied back, once; no packed weight moves.
     pub(crate) fn project_expert(&mut self, key: usize, x: &[f32]) -> Result<Vec<f32>, String> {
+        self.project_input(key, ExpertInput::Raw(x))
+    }
+
+    pub(crate) fn project_input(
+        &mut self,
+        key: usize,
+        input: ExpertInput<'_>,
+    ) -> Result<Vec<f32>, String> {
         self.backend.usable()?;
-        if x.len() != moe_ffn::WIDTH {
-            return Err(format!(
-                "operand has {} of {} values",
-                x.len(),
-                moe_ffn::WIDTH
-            ));
-        }
-        if !x.iter().all(|value| value.is_finite()) {
-            return Err("operand is not finite".to_owned());
-        }
-        let Some(entry) = find(&self.resident, key).copied() else {
+        let mode = self.backend.devices[self.device].projection_mode;
+        let Some(entry) = self.resident.get(&key).copied() else {
             return Err(format!("key {key} is not resident"));
         };
+        match (mode, input) {
+            (
+                ExpertProjection::Prepared,
+                ExpertInput::Prepared {
+                    format,
+                    width,
+                    gate,
+                    ..
+                },
+            ) if width == moe_ffn::WIDTH
+                && ActivationFormat::of(entry.gate_up) == Some(format)
+                && format.extent(width) == Some(gate.len()) => {}
+            (ExpertProjection::Ordered | ExpertProjection::Warp, ExpertInput::Raw(x))
+                if x.len() == moe_ffn::WIDTH && x.iter().all(|v| v.is_finite()) => {}
+            _ => return Err("expert operand does not match the selected projection".into()),
+        }
         let (driver, context) = self.backend.parts(self.device);
-        // Safety: the context, the scratch and every resident plane are this
-        // card's own and no other owner uses them.
+        // Safety: the resident spans, workspace and projection entries are
+        // owned by the current context. Input format and extent were checked.
         let outcome = unsafe {
             scoped(&driver, context, || {
                 let device = &mut self.backend.devices[self.device];
@@ -566,21 +1289,51 @@ impl FfnDevice {
                 // resolved when this entry was admitted.
                 let gate_up = projection_entry(&driver, device, entry.gate_up_row)?;
                 let down = projection_entry(&driver, device, entry.down_row)?;
-                moe_ffn::down_row(
-                    &driver,
-                    &self.entries,
-                    gate_up,
-                    down,
-                    &self.space,
-                    &entry.planes(),
-                    x,
-                )
+                match input {
+                    ExpertInput::Raw(x) => moe_ffn::down_row(
+                        &driver,
+                        &self.entries,
+                        gate_up,
+                        down,
+                        &self.space,
+                        &entry.planes(),
+                        x,
+                    ),
+                    ExpertInput::Prepared {
+                        gate, prepare_down, ..
+                    } => moe_ffn::prepared_down_row(
+                        &driver,
+                        gate_up,
+                        down,
+                        &self.space,
+                        &entry.planes(),
+                        gate,
+                        ActivationFormat::of(entry.down)
+                            .and_then(|f| f.extent(moe_ffn::HIDDEN))
+                            .ok_or("unsupported prepared down shape")?,
+                        |g, u| prepare_down(entry.down, g, u),
+                    ),
+                }
             })
         };
         match outcome {
             Ok(row) => Ok(row),
             Err(error) => Err(self.backend.fail(error)),
         }
+    }
+
+    /// Read a complete staged result before another operation reuses the workspace.
+    #[cfg(test)]
+    pub(crate) fn project_expert_stages(
+        &mut self,
+        key: usize,
+        x: &[f32],
+    ) -> Result<moe_ffn::FfnRows, String> {
+        self.project_expert(key, x)?;
+        let (driver, context) = self.backend.parts(self.device);
+        // SAFETY: the just-completed projection populated all four spans in
+        // this private workspace. No other caller can submit before readback.
+        unsafe { scoped(&driver, context, || moe_ffn::rows(&driver, &self.space)) }
     }
 
     /// Sums the caller's rows into one row on the device.
@@ -684,19 +1437,17 @@ impl FfnDevice {
         routed: &[(usize, f32)],
     ) -> Result<Vec<f32>, String> {
         self.backend.usable()?;
-        let Some(shared) = self.resident.iter().find(|entry| {
-            entry.key == SHARED_OFFSET && entry.is_l0_shared() && entry.router.is_some()
-        }) else {
+        let Some(shared) = self
+            .resident
+            .get(&SHARED_OFFSET)
+            .filter(|entry| entry.is_l0_shared() && entry.router.is_some())
+        else {
             return Err("the shared expert is not resident with its router row".to_owned());
         };
         let shared = *shared;
         let mut planes = Vec::with_capacity(routed.len());
         for (id, weight) in routed {
-            let Some(entry) = self
-                .resident
-                .iter()
-                .find(|entry| entry.key == *id && entry.is_l0_routed())
-            else {
+            let Some(entry) = self.resident.get(id).filter(|entry| entry.is_l0_routed()) else {
                 return Err(format!("expert {id} is not resident in layer 0's formats"));
             };
             planes.push((*weight, entry.planes()));
@@ -767,9 +1518,14 @@ impl FfnDevice {
     /// Retires the card once, through the backend that owns its context.
     ///
     /// Consuming the device retires it before it returns; an omitted `close`
-    /// leaves the same retirement to the backend's `Drop`.
-    pub(crate) fn close(self) -> Result<(), String> {
-        self.backend.close()
+    /// leaves the same retirement to the backend's `Drop`. The long prefill's
+    /// windows are freed first, because `long` is declared before the backend and
+    /// releases its pinned staging and streams while their context is still live.
+    pub(crate) fn close(mut self) -> Result<(), String> {
+        // Moving the backend into close would otherwise retire the driver and
+        // context before the remaining fields' destructors run.
+        let windows = self.long.take().map_or(Ok(()), |mut owner| owner.release());
+        windows.and(self.backend.close())
     }
 
     /// Records why one admission reported no room, for a caller that keeps the
@@ -790,6 +1546,46 @@ impl FfnDevice {
         self.memory.peak = self.memory.peak.max(self.memory.live);
         self.memory.min_free = self.memory.min_free.min(free);
         Ok(())
+    }
+}
+
+/// The long prefill's per-window device operations: one bounded `Batch` each, so
+/// a window's staging and phase are independent of the other window's.
+impl super::expert_prefill::Windows for FfnDevice {
+    fn open(&mut self, window: usize, requests: &[BatchRequest<'_>]) -> Result<(), String> {
+        self.long_open(window, requests)
+    }
+
+    fn launch(&mut self, window: usize, requests: &[BatchRequest<'_>]) -> Result<(), String> {
+        self.long_launch(window, requests)
+    }
+
+    fn finish(
+        &mut self,
+        window: usize,
+        requests: &[BatchRequest<'_>],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        self.long_finish(window, requests)
+    }
+
+    fn abort(&mut self, window: usize) -> Result<(), String> {
+        self.long_abort(window)
+    }
+}
+
+/// The long window's host pack width, from off-by-default
+/// `DAFLASH_M24_PAR_PACK`: unset or `0` keeps the serial owner pack, `1` spreads
+/// one window's WC fills over up to three scoped CPU helpers. Anything else is an
+/// error rather than a silent default, so a misspelt ablation cannot measure the
+/// other arm.
+fn long_pack_helpers() -> Result<usize, String> {
+    match std::env::var("DAFLASH_M24_PAR_PACK").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("") | Ok("0") => Ok(0),
+        Ok("1") => Ok(3),
+        Ok(other) => Err(format!("DAFLASH_M24_PAR_PACK is {other:?}, not 0 or 1")),
+        Err(std::env::VarError::NotUnicode(value)) => {
+            Err(format!("DAFLASH_M24_PAR_PACK is {value:?}, not UTF-8"))
+        }
     }
 }
 
@@ -867,6 +1663,7 @@ unsafe fn admit_region(
     rows: (usize, usize),
     planes: &[(&[u8], usize)],
     copied: &Cell<u64>,
+    arena: Option<(&mut Arena, usize, bool)>,
 ) -> Result<Admitted, String> {
     // Safety: the module is live in the current context, and a failed lookup
     // changes no context state.
@@ -874,6 +1671,20 @@ unsafe fn admit_region(
         if let Err(error) = unsafe { projection_entry(driver, device, row) } {
             return Ok(Admitted::Unsupported(error));
         }
+    }
+    if let Some((arena, reserved_free, deferred)) = arena {
+        let storage = if deferred {
+            arena.reserve_weight_views(planes)
+        } else {
+            // SAFETY: the ranges belong to this context. The copies settle here.
+            unsafe { arena.upload(driver, planes, copied) }
+        }?;
+        return match storage {
+            Some((views, range)) => Ok(Admitted::Published(views, reserved_free, Some(range))),
+            None => Ok(Admitted::Full(format!(
+                "expert arena has no contiguous range for key {key}"
+            ))),
+        };
     }
     // The physical gate: the charge is what the pack stores, not what the driver
     // allocates for it, so the card's own count decides whether the fixed
@@ -896,8 +1707,17 @@ unsafe fn admit_region(
         Err(Failure::Full(error)) => return Ok(Admitted::Full(error)),
         Err(Failure::Failed(error)) => return Err(error),
     };
-    // Safety: as for the first sample.
-    let free = unsafe { free_bytes(driver)? };
+    // Safety: as for the first sample. Roll back unpublished roots even
+    // when the final device query fails.
+    let free = match unsafe { free_bytes(driver) } {
+        Ok(free) => free,
+        Err(error) => {
+            if let Err(cleanup) = free_spans(driver, &spans) {
+                return Err(format!("{error}; rollback: {cleanup}"));
+            }
+            return Err(error);
+        }
+    };
     // The reserve is a model of the driver's bookkeeping; if the card disagrees,
     // the slabs go back and this admission is a refusal, so the headroom is never
     // spent by an admission that already published.
@@ -907,7 +1727,7 @@ unsafe fn admit_region(
             "key {key} left {free} free, under {HEADROOM} of headroom"
         )));
     }
-    Ok(Admitted::Published(spans, free))
+    Ok(Admitted::Published(spans, free, None))
 }
 
 /// What one admission reserves on the card: every slab rounded up to a whole
@@ -1256,19 +2076,20 @@ mod tests {
             up: 2,
             down_plane: 3,
             router: None,
+            arena_range: None,
             bytes: FfnDevice::expert_bytes(gate_up, down).unwrap(),
         };
         let routed = resident(4, ROUTED.0, ROUTED.1);
         let shared = resident(SHARED_OFFSET, SHARED.0, SHARED.1);
         let generic = resident(4 + KEY_STRIDE, DType::IQ2S, DType::Q2_0);
-        let residents = [routed, shared, generic];
+        let residents = HashMap::from([routed, shared, generic].map(|entry| (entry.key, entry)));
         // The same id in a later layer is a different expert, not layer 0's.
-        assert_eq!(find(&residents, 4).map(|entry| entry.key), Some(4));
+        assert_eq!(residents.get(&4).map(|entry| entry.key), Some(4));
         assert_eq!(
-            find(&residents, 4 + KEY_STRIDE).map(|entry| entry.gate_up),
+            residents.get(&(4 + KEY_STRIDE)).map(|entry| entry.gate_up),
             Some(DType::IQ2S)
         );
-        assert!(find(&residents, 5).is_none());
+        assert!(!residents.contains_key(&5));
         assert!(routed.is_l0_routed());
         assert!(!generic.is_l0_routed(), "another format is another expert");
         assert!(shared.is_l0_shared());

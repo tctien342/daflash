@@ -2,16 +2,18 @@ use daflash::{
     assets,
     config::StartupOptions,
     pack::QfnPack,
-    serving::{CpuPoolConfig, NumaPolicy, cpu_pools::CpuSelection},
+    serving::{CpuPoolConfig, NumaPolicy, cpu_pools::CpuSelection, startup::VisionConfig},
 };
 use sha2::{Digest, Sha256};
 use std::{env, ffi::OsString, path::Path, path::PathBuf, process::ExitCode};
 
 mod eval;
+mod slice_cli;
 
 const USAGE: &str = "Usage: daflash inspect <UD-IQ4_XS-directory> --weight-budget-gib <GiB>\n\
-       daflash eval <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] [--gpu-experts | --cpu-threads <1..1024> [--numa-policy local|spread]] --tokens <id[,id...]> [--logits <final-row-file> | --all-logits <all-rows-file>]\n\
-       daflash serve <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] --listen <loopback-IP:port> [--context <1..4096>] [--slots <1..4>] [--state-budget-mib <MiB>] [--startup-admission-seconds <1..600>] [--cpu-threads <1..1024> [--numa-policy local|spread]] [--config <path> [--panel-listen <loopback-IP:port>]]\n\
+       daflash eval <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] [--gpu-experts] [--cpu-threads <1..1024> [--numa-policy local|spread]] --tokens <id[,id...]> [--logits <final-row-file> | --all-logits <all-rows-file>] [--capture-slices <new-dir>]\n\
+       daflash slice <dir> --layers <ids|gdn|qsa|moe|head> [--positions <a..b>] [--repeat N] [--cpu-threads N] [--trust-weights]\n\
+       daflash serve <directory> --weight-budget-gib <GiB> [--mmap-weights [--trust-weights] | --snapshot-weights] --listen <loopback-IP:port> [--context <1..4096>] [--slots <1..4>] [--state-budget-mib <MiB>] [--startup-admission-seconds <1..600>] [--gpu-experts (single slot)] [--cpu-threads <1..1024> [--numa-policy local|spread]] [--config <path> [--panel-listen <loopback-IP:port>]] [--vision-projector <path> --vision-cores <id[,id...]>]\n\
 The ceiling caps logical weight bytes in both modes; it is not a reservation of RAM.\n\
 serve reads a context limit from --context or profiles.context_limit in --config; one is\n\
 required. A CLI number wins over the same setting in --config. --panel-listen starts the\n\
@@ -32,7 +34,8 @@ and schema checks plus the same immutability promise, and prints for every shard
 did not check and the inode identity it recorded. Without a weight-mode flag, eval and serve\n\
 map every shard only when the kernel reports an fs-verity seal on each opened descriptor, and\n\
 otherwise copy the whole pack. inspect always copies.\n\
---gpu-experts (eval only) uses the SM120 cubin at DAFLASH_EXPERT_CUBIN for resident experts.\n\
+--gpu-experts uses the SM120 cubin at DAFLASH_EXPERT_CUBIN for resident experts.\n\
+serve also accepts the gpu.hybrid.cubin_dir startup preset, with explicit DAFLASH_* overrides.\n\
 --cpu-threads N runs the CPU graph over N affinity-pinned pool threads, chosen once\n\
 from this process's allowed CPUs: --numa-policy local (the default) keeps every\n\
 thread on the lowest node that can hold them, and spread deals them round robin over\n\
@@ -176,6 +179,9 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     }
+    if cmd == "slice" {
+        return slice_cli::run(args);
+    }
     if !matches!(cmd.as_str(), "inspect" | "eval" | "serve") {
         return Err(USAGE.into());
     }
@@ -202,9 +208,7 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
             let (mode, next) = weight_mode(&mut args)?;
             let gpu_experts = next.as_deref() == Some("--gpu-experts".as_ref());
             let mut next = if gpu_experts { args.next() } else { next };
-            // `--cpu-threads N [--numa-policy local|spread]` is the CPU opt-in
-            // in this same position, and the two execution paths are separate
-            // fixtures: an explicit mix is refused rather than resolved.
+            // An explicit pool also supplies the host graph in GPU eval.
             let (mut threads, mut policy) = (None, None);
             if next.as_deref() == Some("--cpu-threads".as_ref()) {
                 threads = Some(cpu_threads(next_text(&mut args))?);
@@ -213,9 +217,6 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
                     policy = Some(numa_policy(next_text(&mut args))?);
                     next = args.next();
                 }
-            }
-            if gpu_experts && threads.is_some() {
-                return Err(USAGE.into());
             }
             let pools = cpu_selection(threads, policy)?;
             if next.as_deref() != Some("--tokens".as_ref()) {
@@ -229,30 +230,52 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
                 .split(',')
                 .map(|s| s.parse::<u32>().map_err(|_| "invalid --tokens list"))
                 .collect::<Result<Vec<_>, _>>()?;
-            let (selection, out) = match args.next() {
-                None => (eval::Rows::Final, None),
-                Some(s) if s == "--logits" || s == "--all-logits" => {
-                    let rows = if s == "--all-logits" {
-                        eval::Rows::All
-                    } else {
-                        eval::Rows::Final
-                    };
-                    (rows, Some(PathBuf::from(args.next().ok_or(USAGE)?)))
-                }
-                Some(_) => return Err(USAGE.into()),
-            };
-            if args.next().is_some() {
-                return Err(USAGE.into());
+            let (selection, out, capture) = slice_cli::eval_outputs(&mut args)?;
+            if capture.is_some()
+                && (gpu_experts
+                    || !matches!(mode, WeightMode::Mmap | WeightMode::TrustedMmap)
+                    || env::var_os("DAFLASH_QSA_CUBIN").is_some()
+                    || env::var_os("DAFLASH_GDN_CUBIN").is_some()
+                    || env::var_os("DAFLASH_HC_CUBIN").is_some())
+            {
+                return Err("--capture-slices requires CPU-only --mmap-weights eval".into());
             }
             let pack = mode.open(&dir, budget)?;
-            // The GPU-mixer route (a QSA or GDN cubin in the environment) runs
-            // no CPU graph, so flags the operator omitted select no pool there.
-            // An explicit count keeps its M5 behaviour.
+            if let Some(capture) = capture {
+                let set = pools.build()?;
+                let threads = set.as_ref().map_or(1, |set| set.threads());
+                let archive = daflash::cpu::slices::Capture::create(
+                    &capture,
+                    dir.canonicalize().map_err(|e| e.to_string())?,
+                    threads,
+                    &ids,
+                )?;
+                return eval::evaluate_capture(
+                    &pack,
+                    &ids,
+                    selection,
+                    out.as_deref(),
+                    set.map(|set| set.execution()),
+                    archive,
+                );
+            }
+            // Preserve the serial host graph of the GPU fixtures when pool
+            // flags are omitted. Explicit counts use the same Runtime bind.
             let gpu_mixer = std::env::var_os("DAFLASH_QSA_CUBIN").is_some()
                 || std::env::var_os("DAFLASH_GDN_CUBIN").is_some();
             match (gpu_experts, pools) {
-                (true, _) => {
-                    eval::evaluate_with_gpu_experts(&pack, &ids, selection, out.as_deref())
+                (true, pools) => {
+                    let execution = match pools {
+                        CpuSelection::Auto => None,
+                        explicit => explicit.build()?.map(|set| set.execution()),
+                    };
+                    eval::evaluate_with_gpu_experts(
+                        &pack,
+                        &ids,
+                        selection,
+                        out.as_deref(),
+                        execution,
+                    )
                 }
                 (false, CpuSelection::Auto) if gpu_mixer => {
                     eval::evaluate(&pack, &ids, selection, out.as_deref())
@@ -282,8 +305,19 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
             // health answers and requests queue before any model work exists. The
             // numbers the build needs are copied out now: `settings` does not move.
             let (slots, context) = (settings.slot_limit(), settings.context_limit());
+            let cubin_dir = config.as_ref().and_then(StartupOptions::hybrid_cubin_dir);
+            let use_hybrid = options.check_backend(slots, cubin_dir.is_some())?;
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let hybrid = use_hybrid
+                .then(|| daflash::gpu_experts::HybridOptions::for_serve(cubin_dir))
+                .transpose()?;
+            let backend = if use_hybrid { "hybrid" } else { "cpu" };
             let state_budget = settings.state_budget_bytes();
             let pools = options.cpu_pools;
+            let vision = options
+                .vision
+                .map(VisionConfig::partition_text_cpus)
+                .transpose()?;
             let startup = daflash::serving::startup::Startup::new(
                 slots,
                 std::time::Duration::from_secs(options.startup_admission_seconds),
@@ -298,11 +332,11 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
                 .transpose()?;
             match panel {
                 Some(panel) => eprintln!(
-                    "listening={inference} backend=cpu mode=greedy model={} panel={panel}",
+                    "listening={inference} backend={backend} mode=greedy model={} panel={panel}",
                     daflash::serving::MODEL
                 ),
                 None => eprintln!(
-                    "listening={inference} backend=cpu mode=greedy model={}",
+                    "listening={inference} backend={backend} mode=greedy model={}",
                     daflash::serving::MODEL
                 ),
             }
@@ -316,15 +350,37 @@ fn run(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
             let build = std::thread::Builder::new()
                 .name("daflash-startup".into())
                 .spawn(move || {
-                    let ready = mode.open(&dir, budget).and_then(|pack| match pools {
-                        CpuSelection::Serial => {
-                            startup.start_cpu(pack, slots, context, state_budget)
+                    let ready = mode.open(&dir, budget).and_then(|pack| {
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                        if let Some(hybrid) = hybrid {
+                            return startup.start_hybrid(
+                                pack,
+                                context,
+                                state_budget,
+                                pools,
+                                hybrid,
+                            );
                         }
-                        CpuSelection::Auto => {
-                            startup.start_cpu_auto(pack, slots, context, state_budget)
+                        if let Some(vision) = vision {
+                            return startup.start_cpu_vision(
+                                pack,
+                                slots,
+                                context,
+                                state_budget,
+                                pools,
+                                vision,
+                            );
                         }
-                        CpuSelection::Fixed(pools) => {
-                            startup.start_cpu_pooled(pack, slots, context, state_budget, pools)
+                        match pools {
+                            CpuSelection::Serial => {
+                                startup.start_cpu(pack, slots, context, state_budget)
+                            }
+                            CpuSelection::Auto => {
+                                startup.start_cpu_auto(pack, slots, context, state_budget)
+                            }
+                            CpuSelection::Fixed(pools) => {
+                                startup.start_cpu_pooled(pack, slots, context, state_budget, pools)
+                            }
                         }
                     });
                     match ready {
@@ -359,14 +415,43 @@ struct ServeOptions {
     /// What the route runs its CPU graph on. The absent flag is the automatic
     /// selection, resolved once on the build worker.
     cpu_pools: CpuSelection,
+    gpu_experts: bool,
+    vision: Option<VisionConfig>,
 }
 
 impl ServeOptions {
+    fn check_backend(&self, slots: usize, preset: bool) -> Result<bool, String> {
+        let use_hybrid = self.gpu_experts || preset;
+        if use_hybrid {
+            if self.vision.is_some() {
+                return Err(
+                    "vision requires the CPU route; disable --gpu-experts and gpu.hybrid".into(),
+                );
+            }
+            if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                return Err("--gpu-experts is available only on Linux x86-64".into());
+            }
+            if slots != 1 {
+                return Err("hybrid serving requires one effective slot".into());
+            }
+        }
+        Ok(use_hybrid)
+    }
+
     fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
         let (mut listen, mut slots, mut context, mut state_budget_mib) = (None, None, None, None);
         let (mut config, mut panel_listen, mut startup_admission) = (None, None, None);
+        let (mut projector, mut vision_cores) = (None, None);
         let (mut threads, mut policy) = (None, None);
+        let mut gpu_experts = false;
         while let Some(flag) = args.next() {
+            if flag == "--gpu-experts" {
+                if gpu_experts {
+                    return Err(USAGE.into());
+                }
+                gpu_experts = true;
+                continue;
+            }
             let v = args
                 .next()
                 .and_then(|s| s.into_string().ok())
@@ -389,6 +474,17 @@ impl ServeOptions {
                     context = Some(v.parse::<usize>().map_err(|_| "invalid context limit")?)
                 }
                 Some("--config") if config.is_none() => config = Some(PathBuf::from(v)),
+                Some("--vision-projector") if projector.is_none() && !v.is_empty() => {
+                    projector = Some(PathBuf::from(v));
+                }
+                Some("--vision-cores") if vision_cores.is_none() => {
+                    let cores: Vec<usize> = v
+                        .split(',')
+                        .map(str::parse)
+                        .collect::<Result<_, _>>()
+                        .map_err(|_| "invalid --vision-cores list")?;
+                    vision_cores = Some(cores);
+                }
                 Some("--startup-admission-seconds") if startup_admission.is_none() => {
                     startup_admission = Some(
                         v.parse::<u64>()
@@ -408,6 +504,19 @@ impl ServeOptions {
                 _ => return Err(USAGE.into()),
             }
         }
+        let vision = match (projector, vision_cores) {
+            (None, None) => None,
+            (Some(projector), Some(cores)) => Some(VisionConfig {
+                projector,
+                cores,
+                max_image_tokens: 88,
+            }),
+            _ => {
+                return Err(
+                    "--vision-projector and --vision-cores must be supplied together".into(),
+                );
+            }
+        };
         let listen = listen.ok_or("missing --listen")?;
         if !listen.ip().is_loopback() {
             return Err(USAGE.into());
@@ -424,6 +533,8 @@ impl ServeOptions {
             startup_admission_seconds: startup_admission
                 .unwrap_or(DEFAULT_STARTUP_ADMISSION_SECONDS),
             cpu_pools: cpu_selection(threads, policy)?,
+            gpu_experts,
+            vision,
         })
     }
 }
@@ -542,6 +653,44 @@ mod tests {
     }
 
     #[test]
+    fn serve_hybrid_is_explicit_and_single_slot() {
+        let default = parse(&["--listen", "127.0.0.1:0"]).unwrap();
+        assert!(!default.gpu_experts);
+        assert!(!default.check_backend(4, false).unwrap());
+        assert!(default.check_backend(4, true).is_err());
+        assert_eq!(
+            default.check_backend(1, true).is_ok(),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
+        let hybrid = parse(&["--gpu-experts", "--listen", "127.0.0.1:0", "--slots", "1"]).unwrap();
+        assert!(hybrid.gpu_experts);
+        assert!(hybrid.check_backend(2, false).is_err());
+        assert_eq!(
+            hybrid.check_backend(1, false).is_ok(),
+            cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        );
+        assert!(parse(&["--listen", "127.0.0.1:0", "--gpu-experts", "--gpu-experts"]).is_err());
+    }
+
+    #[test]
+    fn serve_vision_requires_cpu_with_either_hybrid_selector() {
+        let args = [
+            "--listen",
+            "127.0.0.1:0",
+            "--vision-projector",
+            "mmproj-F16.gguf",
+            "--vision-cores",
+            "31",
+        ];
+        let vision = parse(&args).unwrap();
+        assert!(!vision.check_backend(1, false).unwrap());
+        let error = "vision requires the CPU route; disable --gpu-experts and gpu.hybrid";
+        assert_eq!(vision.check_backend(1, true).unwrap_err(), error);
+        let explicit = parse(&[args.as_slice(), &["--gpu-experts"]].concat()).unwrap();
+        assert_eq!(explicit.check_backend(1, false).unwrap_err(), error);
+    }
+
+    #[test]
     fn serve_flags_name_the_config_file_and_an_opt_in_panel_listener() {
         let options = parse(&[
             "--listen",
@@ -628,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn eval_pools_follow_the_weight_mode_and_never_mix_with_the_gpu_path() {
+    fn eval_pools_follow_the_weight_mode_and_accept_an_explicit_gpu_pair() {
         let cli = |flags: &[&str]| run(flags.iter().map(OsString::from));
         let prefix = ["eval", "absent", "--weight-budget-gib", "100"];
         let with = |flags: &[&str]| {
@@ -642,6 +791,17 @@ mod tests {
         // count its pool.
         for flags in [
             &["--tokens", "1"][..],
+            &["--gpu-experts", "--tokens", "1"][..],
+            &["--gpu-experts", "--cpu-threads", "1", "--tokens", "1"][..],
+            &[
+                "--gpu-experts",
+                "--cpu-threads",
+                "4",
+                "--numa-policy",
+                "local",
+                "--tokens",
+                "1",
+            ][..],
             &["--cpu-threads", "1", "--tokens", "1"][..],
             &[
                 "--cpu-threads",
@@ -663,10 +823,9 @@ mod tests {
         ] {
             assert_ne!(with(flags).unwrap_err(), USAGE, "{flags:?}");
         }
-        // One execution path at a time, a policy needs its own count, and the
-        // flags keep their one position between the weight mode and --tokens.
+        // A policy needs its own count, and flags keep their position.
         for flags in [
-            &["--gpu-experts", "--cpu-threads", "4", "--tokens", "1"][..],
+            &["--gpu-experts", "--numa-policy", "local", "--tokens", "1"][..],
             &["--cpu-threads", "4", "--gpu-experts", "--tokens", "1"][..],
             &["--numa-policy", "local", "--tokens", "1"][..],
             &["--tokens", "1", "--cpu-threads", "4"][..],

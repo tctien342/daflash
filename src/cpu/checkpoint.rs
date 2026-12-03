@@ -255,6 +255,7 @@ fn layout(
 ) -> Result<CpuCheckpointLayout, CpuCheckpointError> {
     let position = frontier.pos;
     if position == 0
+        || frontier.media.is_some()
         || graph.layers.len() != cfg.layers.len()
         || frontier.layers.len() != cfg.layers.len()
     {
@@ -356,6 +357,7 @@ impl CopyBuffers {
             layers,
             ple: source.ple.copy_checkpoint(self)?,
             pos: source.pos,
+            media: None,
         })
     }
 

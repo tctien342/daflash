@@ -12,7 +12,7 @@ use super::*;
 use serde_json::{Value, json};
 
 // A valid 1×1 PNG. These probes test the part type, not malformed media.
-const PNG_BASE64: &str =
+pub(super) const PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
 
 /// A local (Chat/Responses) rejection: the exact status, envelope, code and
@@ -98,16 +98,23 @@ fn chat_ignores_unread_headers_and_rejects_unsupported_fields_and_media() {
         rejected[field] = value;
         local_rejection(&server, &request(&rejected, ""), message);
     }
-    // A provider-shaped image part is a content array, which this text-only
-    // message form cannot decode.
+    // A well-formed inline PNG reaches the opt-in hook, which is off here.
     let mut media = body(false);
     media["messages"] = json!([{"role": "user", "content": [
         {"type": "text", "text": "What is in this image?"},
         {"type": "image_url",
             "image_url": {"url": format!("data:image/png;base64,{PNG_BASE64}"), "detail": "auto"}}]}]);
-    local_rejection(&server, &request(&media, ""), "content must be a string");
+    let response = server.call(&media);
+    let (_, payload) = split(&response, 503);
+    let error: Value = serde_json::from_str(payload).unwrap();
+    assert_eq!(error["error"]["code"], "model_unavailable");
+    assert_eq!(error["error"]["message"], "inline PNG input is not enabled");
     media["tools"] = json!([{"type": "function", "function": {"name": "get_weather"}}]);
-    local_rejection(&server, &request(&media, ""), "content must be a string");
+    local_rejection(
+        &server,
+        &request(&media, ""),
+        "image input does not support tools or conversation history",
+    );
     // Rejections never reach the engine: only the three accepted probes did.
     assert_eq!(engine.starts.load(Ordering::Relaxed), 3);
     assert_eq!(engine.admits.load(Ordering::Relaxed), 3);
@@ -465,11 +472,20 @@ fn messages_tools_and_media_cells_match_the_provider_shape() {
             "unsupported Messages field \"stop_sequences\"",
         );
 
-        // Each non-text block is refused by the shared text-block reader, so
-        // media and tool blocks share one static message.
+        let mut image = messages_body();
+        image["messages"] = json!([{"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG_BASE64}}
+        ]}]);
+        let response = server.raw(&create(&image));
+        let error = provider_error(&response, 503, "api_error");
+        assert_eq!(error["error"]["message"], "inline PNG input is not enabled");
+        image.as_object_mut().unwrap().remove("max_tokens");
+        let response = server.raw(&messages_request(COUNT, &image, version));
+        let error = provider_error(&response, 503, "api_error");
+        assert_eq!(error["error"]["message"], "inline PNG input is not enabled");
+
+        // Other non-text blocks still go through the text-block reader.
         for block in [
-            json!({"type": "image", "source": {"type": "base64", "media_type": "image/png",
-                "data": PNG_BASE64}}),
             json!({"type": "tool_use", "id": "toolu_01A", "name": "get_weather",
                 "input": {"location": "Hanoi"}}),
             json!({"type": "tool_result", "tool_use_id": "toolu_01A", "content": "31 C"}),

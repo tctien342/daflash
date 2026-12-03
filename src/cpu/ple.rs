@@ -37,6 +37,16 @@ pub(super) struct PleUpdate {
     normalized: Vec<f32>,
 }
 
+impl PleUpdate {
+    pub(super) fn slice_row(&self) -> &[f32] {
+        &self.normalized
+    }
+
+    pub(super) fn from_slice(token: u32, normalized: Vec<f32>) -> Self {
+        Self { token, normalized }
+    }
+}
+
 #[cfg(test)]
 impl PleUpdate {
     pub(super) fn logical_payload_bytes(&self) -> usize {

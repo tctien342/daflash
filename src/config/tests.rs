@@ -38,7 +38,30 @@ fn defaults_apply_when_keys_are_omitted() {
         assert_eq!(options.revision(), 0);
         assert_eq!(options.default_max_tokens(), DEFAULT_MAX_TOKENS);
         assert!(options.auth_ref().is_none());
+        assert!(options.hybrid_cubin_dir().is_none());
     }
+}
+
+#[test]
+fn hybrid_is_optional_and_defaults_to_one_slot_only_when_omitted() {
+    let gpu = "gpu:\n  hybrid:\n    cubin_dir: /operator/private/gpu\n";
+    let options = accept(gpu);
+    assert_eq!(
+        options.hybrid_cubin_dir(),
+        Some(std::path::Path::new("/operator/private/gpu"))
+    );
+    assert_eq!(options.slot_limit(), 1);
+    assert!(!format!("{options:?}").contains("/operator/private"));
+    let slots = "slots:\n  limit: 2\n";
+    assert_eq!(accept(&format!("{gpu}{slots}")).slot_limit(), 2);
+    assert_eq!(accept(&format!("{slots}{gpu}")).slot_limit(), 2);
+    assert_eq!(
+        reject("gpu:\n  hybrid:\n    cubin_dir: relative\n").path,
+        Some("gpu.hybrid.cubin_dir")
+    );
+    reject("gpu:\n  hybrid: true\n");
+    reject("gpu:\n  hybrid:\n    expert_batch: true\n");
+    reject("gpu:\n  hybrid:\n    cubin_dir: /one\n    cubin_dir: /two\n");
 }
 
 #[test]
@@ -483,8 +506,9 @@ daflash_meta:
   revision: 7   # bumped by the Panel
 wire:
   default_max_tokens: 128
-slots:
-  limit: 2
+gpu:
+  hybrid:
+    cubin_dir: /operator/cubins
 panel:
   operator_token_ref: env:DAFLASH_PANEL_TOKEN
 ";
@@ -522,6 +546,11 @@ panel:
         reloaded.auth_ref().map(|auth| auth.env_name()),
         Some("DAFLASH_PANEL_TOKEN")
     );
+    assert_eq!(
+        reloaded.hybrid_cubin_dir(),
+        Some(std::path::Path::new("/operator/cubins"))
+    );
+    assert_eq!(reloaded.slot_limit(), 1);
     // An unchanged submission performs no write at all.
     assert_eq!(
         store.apply(8, 512),
@@ -801,5 +830,172 @@ fn a_bare_file_name_syncs_the_current_directory() {
     assert_eq!(
         module(std::path::Path::new("/etc/daflash.yaml")),
         std::path::Path::new("/etc")
+    );
+}
+
+// PRO-07: the operator's recurrent-depth adapter. These fixtures cover the
+// declared syntax and the typed policy; nothing here reads or hashes an overlay.
+const LOOPED_SHA256: &str = "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5";
+const LOOPED: &str = "\
+looped_adapter:
+  path: /models/looped/ckpt_final.safetensors
+  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+  base_revision: hf@2026-11-30
+  max_passes: 8
+  default_passes: 3
+  qualified_passes:
+    - 1
+    - 2
+    - 3
+";
+
+#[test]
+fn looped_adapter_is_read_into_a_typed_policy() {
+    let mixed = format!("slots:\n  limit: 2\n{LOOPED}profiles:\n  context_limit: 2048\n");
+    for (source, slot_limit) in [
+        (LOOPED, crate::slots::DEFAULT_SLOT_CAP),
+        (mixed.as_str(), 2),
+    ] {
+        let options = accept(source);
+        assert_eq!(options.slot_limit(), slot_limit);
+        let adapter = options
+            .looped_adapter()
+            .expect("the section configures one adapter");
+        assert_eq!(adapter.path(), "/models/looped/ckpt_final.safetensors");
+        assert_eq!(adapter.sha256(), LOOPED_SHA256);
+        assert_eq!(adapter.base_revision(), "hf@2026-11-30");
+        let policy = adapter.policy();
+        assert_eq!(policy.digest(), [0xa5; 32]);
+        assert_eq!(policy.default_passes(), 3);
+        assert_eq!(policy.max_passes(), 8);
+        assert_eq!(policy.qualified_passes(), [1, 2, 3]);
+        // The operator's spelling and `Debug` reports stay out of a log line.
+        let shown = format!("{options:?} {adapter:?}");
+        assert!(shown.contains("redacted"), "{shown}");
+        for secret in [LOOPED_SHA256, "ckpt_final", "hf@2026-11-30"] {
+            assert!(!shown.contains(secret), "{secret} leaked in {shown}");
+        }
+    }
+
+    assert!(accept("").looped_adapter().is_none());
+    // An omitted default is the publisher's evaluated 2; an omitted qualified
+    // list qualifies nothing.
+    let minimal = accept(
+        "looped_adapter:\n  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 4\n",
+    );
+    let policy = minimal.looped_adapter().unwrap().policy();
+    assert_eq!(policy.default_passes(), 2);
+    assert_eq!(policy.max_passes(), 4);
+    assert!(policy.qualified_passes().is_empty());
+
+    // The canonical encoder round-trips the block list the store leaves alone.
+    let document = yaml::parse(LOOPED.as_bytes()).expect("the tree parses");
+    let encoded = yaml::encode(&document.root);
+    assert_eq!(encoded, LOOPED);
+    assert_eq!(
+        accept(&encoded).looped_adapter(),
+        accept(LOOPED).looped_adapter()
+    );
+}
+
+#[test]
+fn looped_adapter_rejections_name_the_field_without_the_value() {
+    const HEAD: &str = "looped_adapter:\n";
+    let section = reject("looped_adapter: 2\n");
+    assert_eq!(section.path, Some("looped_adapter"));
+    assert_eq!(section.reason, "a section is a mapping");
+    for (body, path, reason) in [
+        ("  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 4\n".to_owned(), "looped_adapter.path", "the key is required"),
+        ("  path: /m/ckpt.safetensors\n  base_revision: r1\n  max_passes: 4\n".to_owned(), "looped_adapter.sha256", "the key is required"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  max_passes: 4\n".to_owned(), "looped_adapter.base_revision", "the key is required"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n".to_owned(), "looped_adapter.max_passes", "the key is required"),
+        ("  path: '/m/ckpt.safetensors'\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 4\n".to_owned(), "looped_adapter.path", "expected an unquoted value"),
+        ("  path: /m/ckpt.safetensors\n  sha256: 'A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5'\n  base_revision: r1\n  max_passes: 4\n".to_owned(), "looped_adapter.sha256", "expected an unquoted value"),
+        ("  path: /m/ckpt.safetensors\n  sha256: A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5A5\n  base_revision: r1\n  max_passes: 4\n".to_owned(), "looped_adapter.sha256", "expected 64 lowercase hexadecimal characters"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5\n  base_revision: r1\n  max_passes: 4\n".to_owned(), "looped_adapter.sha256", "expected 64 lowercase hexadecimal characters"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: 'r1'\n  max_passes: 4\n".to_owned(), "looped_adapter.base_revision", "expected an unquoted value"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 0\n".to_owned(), "looped_adapter.max_passes", "out of range"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 4294967296\n".to_owned(), "looped_adapter.max_passes", "out of range"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 8\n  default_passes: 9\n".to_owned(), "looped_adapter.default_passes", "expected a pass count in 1..=max_passes"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 8\n  qualified_passes: 2\n".to_owned(), "looped_adapter.qualified_passes", "expected a block list of pass counts"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 8\n  qualified_passes:\n    - '1'\n".to_owned(), "looped_adapter.qualified_passes", "expected an unquoted pass count"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 8\n  qualified_passes:\n    - x\n".to_owned(), "looped_adapter.qualified_passes", "expected a decimal integer"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 8\n  qualified_passes:\n    - 01\n".to_owned(), "looped_adapter.qualified_passes", "expected canonical decimal without leading zeros"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 8\n  qualified_passes:\n    - 3\n    - 2\n".to_owned(), "looped_adapter.qualified_passes", "expected strictly ascending counts within 1..=max_passes"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 8\n  qualified_passes:\n    - 2\n    - 2\n".to_owned(), "looped_adapter.qualified_passes", "expected strictly ascending counts within 1..=max_passes"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 8\n  qualified_passes:\n    - 0\n".to_owned(), "looped_adapter.qualified_passes", "expected strictly ascending counts within 1..=max_passes"),
+        ("  path: /m/ckpt.safetensors\n  sha256: a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5\n  base_revision: r1\n  max_passes: 8\n  qualified_passes:\n    - 8\n    - 9\n".to_owned(), "looped_adapter.qualified_passes", "expected strictly ascending counts within 1..=max_passes"),
+    ] {
+        let text = format!("{HEAD}{body}");
+        let error = reject(&text);
+        assert_eq!(error.path, Some(path), "{text}");
+        assert_eq!(error.reason, reason, "{text}");
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("ckpt.safetensors"), "{shown}");
+    }
+    assert_eq!(
+        reject(&format!(
+            "looped_adapter:\n  path: /m/ckpt.safetensors\n  sha256: {LOOPED_SHA256}\n  base_revision: r1\n  max_passes: 4\n  digest: x\n"
+        ))
+        .key
+        .as_deref(),
+        Some("looped_adapter.digest")
+    );
+}
+
+#[test]
+fn looped_adapter_bounds_its_qualified_list_and_its_strings() {
+    let mut text = format!(
+        "looped_adapter:\n  path: /m/ckpt.safetensors\n  sha256: {LOOPED_SHA256}\n  base_revision: r1\n  max_passes: 100\n  qualified_passes:\n"
+    );
+    for passes in 1..=65 {
+        text.push_str(&format!("    - {passes}\n"));
+    }
+    assert_eq!(rejection(&text), "is longer than the 64-entry bound");
+
+    let long_path = format!("  path: /{}\n", "m".repeat(4096));
+    let error = reject(&format!(
+        "looped_adapter:\n{long_path}  sha256: {LOOPED_SHA256}\n  base_revision: r1\n  max_passes: 4\n"
+    ));
+    assert_eq!(error.path, Some("looped_adapter.path"));
+    assert_eq!(error.reason, "the path is longer than 4096 bytes");
+
+    let long_revision = format!("  base_revision: {}\n", "r".repeat(257));
+    let error = reject(&format!(
+        "looped_adapter:\n  path: /m/ckpt.safetensors\n  sha256: {LOOPED_SHA256}\n{long_revision}  max_passes: 4\n"
+    ));
+    assert_eq!(error.path, Some("looped_adapter.base_revision"));
+    assert_eq!(error.reason, "the revision is longer than 256 bytes");
+}
+
+#[test]
+fn apply_keeps_the_looped_adapter_section() {
+    let fixture = Fixture::new("looped");
+    fixture.write(&format!(
+        "daflash_meta:\n  revision: 3\nwire:\n  default_max_tokens: 128\n{LOOPED}"
+    ));
+    let store = fixture.store();
+    assert_eq!(
+        store.apply(3, 256),
+        Ok(ApplyOutcome::Applied {
+            revision: 4,
+            default_max_tokens: 256,
+            durable: true,
+        })
+    );
+    let reloaded = StartupOptions::load(&fixture.path).expect("the rewritten file loads");
+    assert_eq!(
+        (reloaded.revision(), reloaded.default_max_tokens()),
+        (4, 256)
+    );
+    let adapter = reloaded.looped_adapter().expect("the section survives");
+    assert_eq!(adapter.path(), "/models/looped/ckpt_final.safetensors");
+    assert_eq!(adapter.policy().default_passes(), 3);
+    assert_eq!(adapter.policy().qualified_passes(), [1, 2, 3]);
+    let written = fixture.text();
+    assert!(written.contains("looped_adapter:"), "{written}");
+    assert!(
+        written.contains("base_revision: hf@2026-11-30"),
+        "{written}"
     );
 }

@@ -62,19 +62,47 @@ impl Log {
     ///
     /// The returned payloads are the intact entries in file order.
     pub(super) fn open(directory: &Path, session: u64) -> Result<(Self, Vec<Vec<u8>>), LogError> {
+        Self::attach(directory, session, false)
+    }
+
+    /// Create this session's log where no file of that name exists yet. A
+    /// serving caller uses an engine-owned session ID, so the exclusive create
+    /// is what makes the file unreachable from any client-supplied ID.
+    pub(super) fn create(directory: &Path, session: u64) -> Result<(Self, Vec<Vec<u8>>), LogError> {
+        Self::attach(directory, session, true)
+    }
+
+    fn attach(
+        directory: &Path,
+        session: u64,
+        fresh: bool,
+    ) -> Result<(Self, Vec<Vec<u8>>), LogError> {
         // The caller owns this directory and has already created it; ancestors are
         // not created here, because their names could not be synced.
         let directory_file = File::open(directory).map_err(|_| LogError::Failed)?;
         let path = directory.join(file_name(session));
         let mut options = OpenOptions::new();
-        options.read(true).append(true).create(true);
+        options.read(true).append(true);
+        if fresh {
+            options.create_new(true);
+        } else {
+            options.create(true);
+        }
         #[cfg(unix)]
         {
             // Outcomes can carry scratchpad content: keep the file owner-only.
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&path).map_err(|_| LogError::Failed)?;
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            // An existing name is another owner's session: never opened for this
+            // fresh scope, exactly as a held lock refuses a second writer.
+            Err(error) if fresh && error.kind() == ErrorKind::AlreadyExists => {
+                return Err(LogError::Locked);
+            }
+            Err(_) => return Err(LogError::Failed),
+        };
         match file.try_lock() {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(LogError::Locked),
@@ -434,6 +462,20 @@ mod tests {
         std::fs::write(&path, &impossible).unwrap();
         assert_eq!(Log::open(&directory.0, 7).err(), Some(LogError::Corrupt));
         assert_eq!(std::fs::read(&path).unwrap(), impossible);
+    }
+
+    #[test]
+    fn a_fresh_session_is_created_exclusively() {
+        let directory = PrivateDir::new();
+        let (mut log, payloads) = Log::create(&directory.0, 9).unwrap();
+        assert!(payloads.is_empty());
+        log.append(b"first").unwrap();
+        // The name now exists: a fresh create never opens it as a new scope.
+        assert_eq!(Log::create(&directory.0, 9).err(), Some(LogError::Locked));
+        // A trusted reopen may still recover the same session.
+        drop(log);
+        let (_, payloads) = Log::open(&directory.0, 9).unwrap();
+        assert_eq!(payloads, vec![b"first".to_vec()]);
     }
 
     #[test]

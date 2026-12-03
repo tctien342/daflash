@@ -26,7 +26,7 @@ mod store;
 mod tests;
 mod yaml;
 
-pub use schema::{AuthRef, DEFAULT_MAX_TOKENS, MAX_CONTEXT, StartupOptions};
+pub use schema::{AuthRef, DEFAULT_MAX_TOKENS, LoopedAdapterConfig, MAX_CONTEXT, StartupOptions};
 pub(crate) use store::{ApplyError, ApplyOutcome, ApplyStore};
 
 /// Largest configuration file this module reads. A longer file is rejected

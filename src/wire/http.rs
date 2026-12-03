@@ -1,7 +1,7 @@
 //! API-01/API-02/API-03: bounded, single-request HTTP transport for selected local targets.
 use super::messages::Version;
 use super::next_request_id;
-use crate::profiles::ProfileError;
+use crate::profiles::{LoopedError, ProfileError};
 use crate::request::{Preflight, Quality, Readiness, StartError};
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
@@ -129,6 +129,27 @@ fn profile_error(error: ProfileError) -> HttpError {
     }
 }
 
+/// Map typed selector failures without echoing filenames or request model IDs.
+pub(super) fn looped_error(error: LoopedError) -> HttpError {
+    match error {
+        LoopedError::Profile(error) => profile_error(error),
+        LoopedError::UnknownAdapter => HttpError::new(404, "unknown adapter", "unknown_adapter"),
+        LoopedError::InvalidSelector => {
+            HttpError::new(400, "invalid adapter selector", "invalid_adapter_selector")
+        }
+        LoopedError::PassesOutOfRange { .. } => HttpError::new(
+            400,
+            "adapter passes out of range",
+            "adapter_passes_out_of_range",
+        ),
+        LoopedError::UnqualifiedPasses { .. } => HttpError::new(
+            400,
+            "adapter passes not qualified",
+            "adapter_passes_unqualified",
+        ),
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum ReadFailure {
     Closed,
@@ -157,6 +178,7 @@ pub(super) fn readiness(readiness: Readiness) -> Value {
 pub(super) enum Target {
     Health,
     EngineStats,
+    Models,
     Chat,
     Messages,
     MessagesCount,
@@ -169,6 +191,7 @@ pub(super) enum Target {
 pub(super) enum Route {
     Health,
     EngineStats,
+    Models,
     Chat,
     Messages(Version),
     MessagesCount,
@@ -586,7 +609,10 @@ fn parse_head(
         return Err(HttpError::new(404, "route not found", "not_found"));
     };
     // Read-only local routes take no body and fix no inference request ID.
-    if matches!(target, Target::Health | Target::EngineStats) {
+    if matches!(
+        target,
+        Target::Health | Target::EngineStats | Target::Models
+    ) {
         if req.method != Some("GET") {
             return Err(
                 HttpError::new(405, "this route requires GET", "method_not_allowed")
@@ -594,10 +620,11 @@ fn parse_head(
             );
         }
         body_free_framing(req.headers)?;
-        let route = if target == Target::Health {
-            Route::Health
-        } else {
-            Route::EngineStats
+        let route = match target {
+            Target::Health => Route::Health,
+            Target::EngineStats => Route::EngineStats,
+            Target::Models => Route::Models,
+            _ => unreachable!(),
         };
         return Ok((route, 0));
     }
@@ -614,7 +641,7 @@ fn parse_head(
         ));
     }
     let route = match target {
-        Target::Health | Target::EngineStats => unreachable!(),
+        Target::Health | Target::EngineStats | Target::Models => unreachable!(),
         Target::Chat => Route::Chat,
         Target::Responses => Route::Responses,
         Target::ResponsesInputTokens => Route::ResponsesInputTokens,

@@ -275,6 +275,8 @@ pub(super) struct Workspace {
     plane: CUdeviceptr,
     /// The caller's operand, read by every gate/up projection.
     input: CUdeviceptr,
+    // One owner for the adjacent gate and up rows. The up pointer is
+    // a view and must not be freed independently.
     gate: CUdeviceptr,
     up: CUdeviceptr,
     activated: CUdeviceptr,
@@ -295,12 +297,17 @@ impl Workspace {
     /// Safety: a context this backend owns is current on this thread. A step
     /// that fails here leaves the earlier spans to that context's destroy.
     pub(super) unsafe fn allocate(driver: &Driver, plane: usize) -> Result<Self, String> {
+        // SAFETY: both rows belong to the current context's workspace.
+        let gate = unsafe { allocate(driver, 2 * HIDDEN_BYTES) }?;
+        let up = gate
+            .checked_add(HIDDEN_BYTES as u64)
+            .ok_or("gate/up workspace address overflow")?;
         Ok(Self {
             // Safety: every span is this context's allocation of its own size.
             plane: unsafe { allocate(driver, plane)? },
             input: unsafe { allocate(driver, WIDTH_BYTES)? },
-            gate: unsafe { allocate(driver, HIDDEN_BYTES)? },
-            up: unsafe { allocate(driver, HIDDEN_BYTES)? },
+            gate,
+            up,
             activated: unsafe { allocate(driver, HIDDEN_BYTES)? },
             down: unsafe { allocate(driver, WIDTH_BYTES)? },
             accum: unsafe { allocate(driver, WIDTH_BYTES)? },
@@ -326,7 +333,6 @@ impl Workspace {
             self.plane,
             self.input,
             self.gate,
-            self.up,
             self.activated,
             self.down,
             self.accum,
@@ -846,6 +852,50 @@ pub(super) unsafe fn down_row(
     }
 }
 
+/// Synchronously compose exact prepared packed dots around the host's
+/// activation. The host closure supplies the down bytes after both readbacks.
+///
+/// Safety: entries and spans belong to the current private context; the
+/// caller validated the gate encoding and exact extent for the two entries.
+pub(super) unsafe fn prepared_down_row(
+    driver: &Driver,
+    gate_up: (CUfunction, c_uint),
+    down: (CUfunction, c_uint),
+    space: &Workspace,
+    planes: &Planes<'_>,
+    gate_input: &[u8],
+    down_bytes: usize,
+    prepare_down: impl FnOnce(&[f32], &[f32]) -> Result<Vec<u8>, String>,
+) -> Result<Vec<f32>, String> {
+    if gate_input.len() > WIDTH_BYTES || down_bytes > WIDTH_BYTES {
+        return Err("prepared expert input exceeds workspace".into());
+    }
+    // SAFETY: checked input copies fit the workspace. Both projections
+    // settle before reading outputs or overwriting their input span.
+    unsafe {
+        upload(
+            driver,
+            space.input,
+            gate_input.as_ptr().cast(),
+            gate_input.len(),
+        )?;
+        project(driver, gate_up, space, planes.gate, space.input, space.gate)?;
+        project(driver, gate_up, space, planes.up, space.input, space.up)?;
+        settle(driver)?;
+        // `gate` owns two contiguous rows, and both launches have settled.
+        let gate_up = row(driver, space.gate, 2 * HIDDEN)?;
+        let (gate, up) = gate_up.split_at(HIDDEN);
+        let encoded = prepare_down(gate, up)?;
+        if encoded.len() != down_bytes {
+            return Err("prepared down input has the wrong extent".into());
+        }
+        upload(driver, space.input, encoded.as_ptr().cast(), encoded.len())?;
+        project(driver, down, space, planes.down, space.input, space.down)?;
+        settle(driver)?;
+        row(driver, space.down, WIDTH)
+    }
+}
+
 /// The one shared scale a verifying call reads back.
 struct SharedScale {
     logit: f32,
@@ -1050,7 +1100,7 @@ unsafe fn upload(
 ///
 /// Safety: every launch that writes those spans has completed and each is this
 /// context's allocation of its row's width.
-unsafe fn rows(driver: &Driver, space: &Workspace) -> Result<FfnRows, String> {
+pub(super) unsafe fn rows(driver: &Driver, space: &Workspace) -> Result<FfnRows, String> {
     Ok(FfnRows {
         gate: unsafe { row(driver, space.gate, HIDDEN)? },
         up: unsafe { row(driver, space.up, HIDDEN)? },

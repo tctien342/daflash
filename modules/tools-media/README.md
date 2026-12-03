@@ -18,8 +18,11 @@ and use Linux `SCHED_BATCH` or a lower nice priority. Bound waiting jobs and run
 one encode per pool at a time. Reserve the vision threads, decoded RGB bytes,
 projector residency and peak encode scratch separately from decode. Reject or
 defer work that cannot fit this budget. Cancel between blocks and do not publish
-partial embeddings. These are admission rules for a future serving caller; the
-CPU pool itself provides affinity, a bounded queue and cancellation. The
+partial embeddings. The CPU pool
+provides affinity, a bounded queue and cancellation. Opt-in Chat and Messages
+use bounded inline PNG and a fresh CPU text session. Messages token counting
+uses the same plan without running the projector. See the
+[vision encoder notes](../../src/vision/README.md) for formats and limits. The
 current projector reader validates layout, not the release digest. Its revision
 in the cache key is an operator assertion: reuse across opens requires the exact
 release bytes.
@@ -56,5 +59,35 @@ and is not a budget tier; it belongs to a future GPU encoder.
 The vision unit tests cover malformed tables, the inclusive tier boundary,
 budgets below the first tier and above the last, the configured floor, a
 single-tier table, and mismatched worker counts or placement.
+
+### Private mini-tools on Chat Completions
+
+The development CPU route is off by default. Set `DAFLASH_MINI_TOOL_JOURNAL_DIR`
+for the serving process to opt in. The directory must already exist, be local
+and be writable only by the operator running the process. This environment
+variable is a temporary development setting; a production CLI/YAML setting
+belongs to Runtime. Retain or prune the journal directory under operator control
+while no process owns it.
+
+Only plain Chat Completions requests without client tools advertise
+`engine_mini_batch`. Explicit client tool choices and tool history keep their
+client tool path, even if a client function has that same name. Messages,
+Responses, and structured output do not opt in. The private function takes one
+`items` array of one to eight `{id, tool, arguments}` objects. Item IDs are
+positive integers unique within the request. `calculator` takes `expression`,
+`datetime` takes `zone`, and `regex` takes `pattern` and `text`. Scratchpad,
+sampling settings and runtime status are not enabled on this route.
+
+Only committed frame markers emitted during thinking start a batch. In the
+answer, call delimiters and their contents are ordinary text: they do not run
+or write to the journal. Tool execution takes place after the closing marker's CPU step retires. The engine
+writes the outcome before feeding a tool response and a new thinking prefix
+back into the same live slot. Private frame and continuation tokens use a
+separate physical context reservation and never become client deltas or billed
+completion tokens. Cancellation stops continuation; it does not erase an
+already stored outcome. Reopening the journal with a trusted engine-issued
+scope and later generation can reuse that outcome. A fresh HTTP request gets a
+new identity and is not recovery; there is no HTTP resume or crash-time decode
+recovery.
 
 **Acceptance.** Test dependent batches, oversized regexes and expressions, DST and time zones, client tool name collisions, code samples and cancellation or replay before and after journal writes. Check that private frames never leak into SSE. A Responses client must see the calculated answer and a subsequent client tool call. Two images with identical dimensions and different content must have different keys. Changing the cap or projector must invalidate the corresponding cache. Run vision alongside decode and verify that encoder failure affects only dependent requests.

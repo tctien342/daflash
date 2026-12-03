@@ -162,6 +162,23 @@ publication, including an abandoned token and bitwise retry. Set `all`
 to run the all-layer check after the layer-0 check passes. State reads and
 seeding used by this fixture are not available to eval or serving.
 
+### Composed eval context and teardown
+
+A composed eval uses one context on the first card for QSA, GDN, HC,
+head and HC's optional router. Each has its own spans; the context owns
+its device allocations. Work remains synchronous at each mixer boundary
+and no context is current when control returns to the caller. Experts
+keep their own contexts. Configured serving retains private placements.
+
+All mixer leases stay on the eval thread. A failed device operation poisons
+the shared context, so peers cannot publish staged state or issue more
+work. HC retires router and HC graph executables, streams and pinned spans
+before releasing its lease. An unsuccessful drain leaves the pinned DMA
+spans allocated. The final mixer lease destroys the context, which retires
+its device allocations and modules, then unloads the driver; an unconfirmed
+destroy retains the driver library. Explicit close and Drop use the same
+once-only teardown.
+
 ## Whole-model eval with GPU experts
 
 On Linux x86-64, build the SM120 cubin as above and pass its path in
@@ -189,6 +206,28 @@ card opens. A failed card does not remove a healthy card from the cache.
 The optional eval session reports per-card request, hit, miss, eviction,
 transfer and memory counters. The VRAM budget is free memory after setup
 less 1 GiB. The CPU-only eval and serving paths do not initialize CUDA.
+
+In tokenwise eval with a shared mixer context, the GPU0 expert cache
+takes a lease on that same context. GPU1, grouped prefill, standalone
+experts, and configured serving retain their original contexts. The
+coordinator serializes submissions and returns with no current context.
+Expert staging is drained before release; an unconfirmed DMA quarantines
+the staging and poisons the shared lease. The last graph lease owns
+context destruction and the remaining device allocations.
+
+`DAFLASH_EXPERT_MISS` ablates the cold rank, routed or shared, because both
+use the same cache. The default, `cpu`, keeps that contribution on the CPU
+path above while admission prepares a later hit. `device` runs the same
+gate/up, SiLU and down on the card that just admitted the triple and returns
+that one row, so a cold request pays the upload and one projection instead of
+the host arithmetic. The shared expert's sigmoid scale stays on the host in
+either mode. Rank order, admission, eviction and the CPU fallback for a
+failed card are unchanged: a card that fails is retired and that rank falls
+back to the CPU row. Those rows still count as misses and a successful cold
+one is also reported in `cold_gpu`, which counts projections and not every
+miss, so `hits + misses` remains `requests`. Any other value fails setup. The
+ignored `qfn_layer0_residency_sm120` fixture checks cold rows against its CPU
+reference in either mode.
 
 ## Selected F32 QSA eval
 
@@ -247,6 +286,216 @@ Neither CPU-only eval nor serving changes. CPU retains its expert miss
 path and its QSA projections, indexer and gate, along with the embedding,
 HC, PLE, normalization, head and routing. This does not enable full
 GPU decode or rebalance state between cards.
+
+## Pooled hybrid with full QSA
+
+Add `--cpu-threads N --numa-policy local` after `--gpu-experts` to use the
+same placement and shared executor as pooled CPU eval. All host projections
+bind to that executor; the coordinator batches routed and shared expert
+misses into non-submitting worker jobs and merges their results by rank.
+Omitting the pool flags preserves the serial host path of the GPU fixtures.
+
+Build `qsa_full.cu` for SM120 with `--fmad=false --ftz=false --prec-div=true
+--prec-sqrt=true`. Set `DAFLASH_QSA_MODE=full` and point
+`DAFLASH_QSA_CUBIN` at this image. Keep `DAFLASH_QSA_LAYERS=all` and the
+GDN and experts settings above. Q6_K Q/K/V/output, BF16 index projections,
+weighted RMS, RoPE, four-token index pool, causal block selection, selected
+attention and gate run in one QSA context on the first card. Each layer
+has disjoint append-only K/V and index spans; only the uncommitted cell
+(and, on completion, its new index pool) can be overwritten. No CPU
+copies of this state or intermediate QSA outputs are needed. The shared
+workspace settles before reuse and the host publishes after all stages
+and logits succeed. CPU still owns HC, PLE, embedding, head and expert
+routing, including host fallback. This remains eval-only.
+
+`qfn_full_qsa_sm120` (ignored) takes `DAFLASH_QSA_OPERATOR_PACK` and the
+full cubin under a single SM120 lease. It checks same-operand operators
+on all twelve real weight sets, abandoned appends at pool/page boundaries,
+and exact rankout at the 512/513 cutoff. For per-op attribution, use
+`DAFLASH_HYBRID_PROFILE=1` in a separate run; it records coordinator wall
+and summed process CPU time (including worker threads) after the first
+token. These phase times are not a substitute for uninstrumented decode
+timing or CUDA kernel event timing.
+
+With pools, omit `--gpu-experts` to keep expert projections on the CPU
+while using CUDA QSA and GDN. This avoids the duplicate work on a cold
+cache rank. The two-card path is still available explicitly; set
+`DAFLASH_EXPERT_COMBINE=host` to fold the already downloaded expert rows
+in original rank order without copying them back to a device.
+
+### HC ingress experiment
+
+Set `DAFLASH_HC_CUBIN` to `hc.cu` built for SM120 with the same floating
+point flags as full QSA. The first device keeps the attention and FFN
+HC weights for all 48 layers. Each call uploads one four-stream residual
+and returns the mixed row and four injection scales; the host still
+applies the residual update. HC has no cursor and keeps no token history.
+Head HC, the output head, and PLE are unchanged. No change is enabled in
+CPU-only eval or serving. `qfn_hc_and_qsa_sm120` compares both ingress
+outputs for all 96 stages on fixed operands and reports wall time including
+transfers. It also reruns the full QSA operators against the same authenticated
+pack.
+
+## Hybrid configuration
+
+`HybridOptions` snapshots the existing QSA, GDN and HC environment settings
+and reads the expert image only when explicitly requested. It owns paths,
+not Driver handles, allocations or a graph. Eval and other host callers
+can pass its borrowed options to `GpuMixerEval::open_hybrid` on the thread
+that will own the resulting graph.
+
+## Expert projection, storage and placement
+
+For `DAFLASH_EXPERT_PROJECTION=warp`, point `DAFLASH_EXPERT_CUBIN` at
+the image built from `expert_warp.cu` for SM120 with FMA contraction
+and FTZ disabled. A warp decodes and multiplies one packed row
+cooperatively, but the sum follows the existing block/lane order. The
+image also carries the ordered entries, including the existing Q5_0
+warp path. Ordered projection remains the default.
+
+For `DAFLASH_EXPERT_PROJECTION=prepared`, build `expert_prepared.cu` with
+those same flags and pass the resulting image as `DAFLASH_EXPERT_CUBIN`.
+This mode encodes each activation representation once for routed and shared
+gate/up, using the CPU encoder. The two prepared projections complete before
+host SiLU and down encoding. Both resident and newly admitted rows use the
+same prepared entries. The image preserves the raw paths for the other options;
+no serving or CPU-only default changes.
+
+Expert caches in CUDA eval fill lazily. New keys prefer the parity card
+and spill into the peer's remaining capacity before evicting the local
+least recently used key. A hit keeps its original owner. No frequency
+profile or preloading is used.
+
+`DAFLASH_EXPERT_STORAGE=arena` reserves fixed expert backing on each
+selected device after the mixer's and FFN's fixed workspaces have been
+allocated. Setup checks at least 1 GiB of real Driver free memory remains.
+A hit or miss does not grow the arena; synchronous eval copies and
+completed projections bound when a byte range can be reused. The reports
+distinguish the root capacity from packed resident and uploaded bytes and
+show the setup-time free sample. This opt-in consumes VRAM at setup even
+for short runs. Use it only with exclusive use of the selected devices for
+the eval lifetime. The default `slabs` checks live Driver free memory on
+each new admission. Neither mode changes CPU-only eval or serving.
+
+### Batched prepared expert experiment
+
+For exclusive CUDA eval, set `DAFLASH_EXPERT_BATCH=1` with prepared
+projection, arena backing, and device misses. Build `expert_prepared.cu`
+with the same SM120 floating-point flags. An explicitly batched run requires
+both batch entry points; without the opt-in the serial prepared image and
+CPU defaults remain supported.
+
+Each selected card reserves a bounded pinned transfer workspace before its
+arena cap is measured. Gate/up and down are separate launches because the
+host still computes SiLU and encodes the down operand. On a mixed wave,
+resident gate/up can run while the DMA stream fills fresh cold ranges.
+Decode can stage disjoint gate/up and down pieces. The cold gate launch
+waits only for its gate/up prefix; the down plane follows on the same DMA
+stream and the down launch waits for its separate event. Both bursts cover
+the same bytes as the original whole-triple transfer. While servicing one
+card's copies the owner can launch the peer's down work if the peer's gate
+readback has finished. Grouped prefill still transfers whole triples.
+The final readback fence releases both arena and pinned staging ranges.
+If a rank needs an
+eviction, the prior wave completes before the ordinary LRU path can reuse
+its ranges. A failed wave produces no rows from the affected card; the
+original CPU fallback fills those slots. The other card is independent.
+
+### Grouped prepared prompt prefill
+
+The eval-only layer-major prompt route can supply up to 512 activations to
+one layer. An expert image with both prefill entries uses a bounded per-card
+workspace (384 MiB WC weight staging, 11 slots per requested activation with
+at least 352 and at most 5,632 slots) allocated before the expert arena. The grouped path leaves an additional 64 MiB per
+card outside the arena for deferred Driver bookkeeping during warm-up. An
+existing image without either prefill symbol retains the per-token prepared
+path. Decode and serving use the unchanged workspace and arena budget.
+
+Admission and eviction still visit the original token/rank order. The
+device jobs are grouped by resident expert only afterwards, and results
+return to the original slots, including the shared expert last per input.
+Within one resident interval the first cold rank supplies the packed triple;
+repeat activations reuse that device span. Each v1 descriptor has at most
+32 activation slots and each launch at most 704 descriptors. The grouped
+kernels process the slots in tiles of eight to limit register usage. Each
+slot retains its original accumulation order and output offset. A wide
+descriptor can reread its resident weights, but all bands for a cold triple
+wait for the same single upload. The IQ3_XXS gate/up entry uses a shared
+weight and activation tile for groups of 16–32; the ordered per-slot
+multiply and add are unchanged. A staging-full boundary settles before retrying
+the same rank. `DAFLASH_PREFILL_BATCH_PRESSURE=1` lets grouped prefill keep a
+cold rank in the paired upload wave if the exact LRU victim is not pending and
+releasing it would satisfy both the byte cap and contiguous arena fit. With the
+switch unset, or if those checks fail, the existing settle-and-project path
+remains in use. The CPU produces both Q8 representations, applies SiLU, and
+folds weighted outputs in original rank order.
+
+### Long prompt prefill, one upload per key
+
+`GpuExperts::open_cards_long` is the opt-in second shape of that route: one
+layer's whole prompt group is resolved before any weight moves, so
+`project_prefill_long` can bucket every route slot by expert and upload each
+key once. Each card opens two bounded windows instead of the stock 384 MiB
+workspace (at most 5,632 prepared slots and 96 MiB of write-combined staging
+each), and no stock batch is allocated in that session. A key belongs to one
+card, its slots keep their original `(row, rank)` order, and a key wider than
+one 32-slot subgroup keeps one device range across all of its subgroups. The
+schedule issues window `w+1` on the other window before it collects window `w`,
+so the next window's weight DMA and gate wave overlap the current window's
+down compute; the down launch and its collection are separate calls, so both
+cards submit before either waits. A refused key, a closed card or a failed
+window settles both windows of both cards and returns no row of that layer: the
+long path has no partial layer and no CPU retry. Admission stays in the
+resident cache, which reserves a whole key before its window opens. In the
+eval-only long route it releases the range after that window's outputs are copied.
+Off-by-default
+`DAFLASH_M24_PAR_PACK=1` fills one window's write-combined staging from up to
+three scoped CPU helpers that own disjoint spans and see no context, arena or
+lane; the owner thread still issues every enqueue, and the pieces are drained
+and the helpers joined before the call returns, error or not. Unset or `0` is the
+serial owner pack; any other value refuses the session. Reports:
+
+```text
+gpu_prefill_pack card=<i> helpers=<n>
+gpu_prefill_long card=<i> windows=2 slots=<n> bytes=<n>
+gpu_prefill_long layer=<l> keys=<n> unique_bytes=<n> windows=<n> subgroups=<n> requests=<n> overlapped=<n>
+```
+
+### Prompt handoff to tokenwise decode
+
+`GpuExperts::promote_experts` runs once, at the settled prompt boundary. A card
+whose batch was opened with the grouped layout first fences both of its streams
+— the record is queued on the upload stream after every split down copy and the
+compute stream waits for it — and frees the whole grouped workspace: the 384 MiB
+write-combined weight staging, the pinned descriptor, activation and readback
+window, the wide device spans, and the two streams and two events. Only a
+settled workspace may be released; a card with a pending wave or an unconfirmed
+fence keeps its workspace, puts it back, and retires through the existing
+quarantine path instead of freeing memory a DMA may still write.
+
+The card then opens the stock prepared batch pair — v2 when the image carries
+both of its symbols, else the original v1 pair — so the first decode token runs
+the decode kernels instead of the grouped ones with a single-slot descriptor.
+Admission, the arena cap, the resident LRU and every counter are untouched, so
+experts admitted during the prompt keep serving; only the workspace and the
+launch geometry change. Each promotion prints
+`gpu_expert_promote card=<n> released_pinned_bytes=<n> released_device_bytes=<n>
+kept_pinned_bytes=<n> kept_device_bytes=<n>` after the card's setup line, so the
+net bytes a handoff gave back are readable beside the staged bytes its grouped
+workspace was sized for.
+
+The configured layer-major handoff instead keeps the settled prompt triples
+in each card's existing arena. It holds back the staging bound for two
+unsettled windows and retains the most recent completed keys that fit, using
+their last original token, layer and rank rather than upload order. A
+contiguous-space shortage may evict only the oldest settled key; unpublished
+reservations are never victims. After prompt readback, both long workspaces on
+each card must pass the same two-stream fence before either is freed. The stock
+decode workspace opens in that context without opening another arena. Only
+after both cards promote do retained keys become decode hits in their original
+LRU order. A failed promotion returns no decode session.
+`gpu_expert_long_promote` reports seed keys, bytes, cap, evictions and workspace
+sizes per card.
 
 ## Q8_0 packed row compile-only candidate
 

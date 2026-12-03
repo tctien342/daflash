@@ -25,6 +25,26 @@ Run `cargo test --offline --locked --lib scheduler`. See the
 [SCH-03, SCH-06 and SLT-01 CPU scope](../../modules/scheduler/README.md) for
 accounting exclusions and the disconnect/drain fixture.
 
+## CPU ragged plan (SCH-01, SCH-05)
+
+[`ragged`](ragged.rs) takes snapshots of credit-granted slots and a typed
+step target. It selects mandatory decode rows, then prefill by admission
+age within estimated slack. A decode step ends after one joined wave;
+only prefill-only steps may add more waves. Each wave contains distinct
+slots; subsequent waves depend on the preceding frontier of each participating slot.
+Serving owns all credit, graph state, token IDs and row execution.
+
+Wave timing comes from the caller. The planner retains at most twenty
+wall-time samples per wave width and uses the nearest-rank p95 for that
+width. An unseen width pays one extra row per unmeasured lane. With
+no ready decode, one prompt row can run even if its estimate exceeds
+the target. After a prefill-only wave, leave a tail that cannot fit all
+remaining ready prompts for the next step rather than skewing their
+prefill frontiers. Serving also requests a one-wave plan while not all seats
+are bound, so new admissions can join the next wave. Run
+`cargo test --offline --locked --lib scheduler::ragged`
+for deterministic timing and row-selection fixtures.
+
 ## Test-only logical-budget observation (SCH-03/06, OPS-01/02)
 
 A unit-test budget can attach a two-fact observation buffer before its first

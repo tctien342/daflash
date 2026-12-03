@@ -99,8 +99,13 @@ impl Gdn {
     }
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "qsa_full_qualification.rs"]
+pub(super) mod qsa_full_qualification;
+
 pub(super) struct Qsa {
     params: QsaParams,
+    sections: [u64; 3],
     q: Packed,
     k: Packed,
     v: Packed,
@@ -161,6 +166,7 @@ impl Qsa {
             index_q_norm: load("indexer.q_norm", &[p.index_width])?.decode()?,
             index_k_norm: load("indexer.k_norm", &[p.index_width])?.decode()?,
             params: p,
+            sections: [c.rope_sections[0], c.rope_sections[1], c.rope_sections[2]],
         })
     }
 
@@ -173,17 +179,7 @@ impl Qsa {
             &mut crate::gpu_experts::QsaDevice,
         )>,
     ) -> Result<(Vec<f32>, QsaUpdate), CpuError> {
-        let inputs = QsaInput {
-            q_gate: self.q.mv(x)?,
-            key: self.k.mv(x)?,
-            value: self.v.mv(x)?,
-            index_query: self.index_q.mv(x)?,
-            index_key: self.index_k.mv(x)?,
-            q_norm: &self.q_norm,
-            k_norm: &self.k_norm,
-            index_q_norm: &self.index_q_norm,
-            index_k_norm: &self.index_k_norm,
-        };
+        let inputs = self.project(x)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let (y, delta) = match device {
             Some((layer, device)) => state.prepare_device(&self.params, inputs, layer, device),
@@ -192,5 +188,48 @@ impl Qsa {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let (y, delta) = state.prepare(&self.params, inputs).map_err(CpuError::Qsa)?;
         Ok((self.output.mv(&y)?, delta))
+    }
+
+    pub(super) fn prepare_media(
+        &self,
+        state: &mut QsaState,
+        x: &[f32],
+        axes: [u32; 3],
+    ) -> Result<(Vec<f32>, QsaUpdate), CpuError> {
+        let pairs = self.params.rotate as u64 / 2;
+        if self.sections != [pairs.div_ceil(3), (pairs + 1) / 3, pairs / 3] {
+            return Err(CpuError::Graph("unsupported image IMRoPE sections"));
+        }
+        let (y, delta) = state
+            .prepare_at(&self.params, self.project(x)?, Some((axes, self.sections)))
+            .map_err(CpuError::Qsa)?;
+        Ok((self.output.mv(&y)?, delta))
+    }
+
+    fn project(&self, x: &[f32]) -> Result<QsaInput<'_>, CpuError> {
+        Ok(self.projected_input([
+            self.q.mv(x)?,
+            self.k.mv(x)?,
+            self.v.mv(x)?,
+            self.index_q.mv(x)?,
+            self.index_k.mv(x)?,
+        ]))
+    }
+
+    pub(super) fn projected_input(
+        &self,
+        [q_gate, key, value, index_query, index_key]: [Vec<f32>; 5],
+    ) -> QsaInput<'_> {
+        QsaInput {
+            q_gate,
+            key,
+            value,
+            index_query,
+            index_key,
+            q_norm: &self.q_norm,
+            k_norm: &self.k_norm,
+            index_q_norm: &self.index_q_norm,
+            index_k_norm: &self.index_k_norm,
+        }
     }
 }

@@ -21,7 +21,6 @@
 //! request's clock, which is not part of the argument digest, so a replay after
 //! the clock moved keeps the exact time.
 
-use super::arguments::MAX_ARGUMENT_BYTES;
 use super::calculator::{self, CalcError, Rational};
 use super::datetime;
 use super::helpers::{self, HelperError, RequestSettings, Scratchpad};
@@ -36,7 +35,12 @@ use std::time::{Duration, Instant};
 
 /// AUX-01 allows at most eight calls per batch. A larger batch is refused whole
 /// before anything runs, so its items cannot leave partial effects behind.
-const MAX_BATCH_ITEMS: usize = 8;
+pub(super) const MAX_BATCH_ITEMS: usize = 8;
+
+/// One private call carries a bounded argument object. The private envelope
+/// checks its canonical bytes against this before the journal digests them, and
+/// the journal checks the same bound again for a direct caller.
+pub(super) const MAX_ARGUMENT_BYTES: usize = 4096;
 
 /// AUX-03 bounds one regex call by input size, cost and deadline. The pattern
 /// and text caps live in `helpers`; this is the time one item may spend.
@@ -219,6 +223,23 @@ impl From<LogError> for CallError {
 pub(super) struct Outcome {
     pub(super) id: u64,
     pub(super) result: Result<ToolResult, CallError>,
+}
+
+/// Why a batch stopped before it could publish every outcome. Cancellation is
+/// not an item failure: the caller lost the request, so nothing may be rendered.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum BatchStop {
+    /// The owner gave the request up between items. Records already stored stay
+    /// durable and a later generation reuses them.
+    Cancelled,
+    /// The journal or the batch itself refused to continue.
+    Refused(CallError),
+}
+
+impl From<CallError> for BatchStop {
+    fn from(error: CallError) -> Self {
+        Self::Refused(error)
+    }
 }
 
 /// A stored outcome and the exact value a later item may reference.
@@ -406,6 +427,30 @@ impl ExecutionJournal {
         capabilities: Capabilities,
     ) -> Result<Self, CallError> {
         let (log, payloads) = Log::open(directory, scope.session)?;
+        Self::from_log(log, payloads, scope, generation, capabilities)
+    }
+
+    /// Create a fresh session log that no other writer shares, then start this
+    /// request in it. The session ID comes from the engine, not from a client,
+    /// and the exclusive create is what keeps the file out of another owner's
+    /// reach.
+    pub(super) fn create(
+        directory: &Path,
+        scope: Scope,
+        generation: u64,
+        capabilities: Capabilities,
+    ) -> Result<Self, CallError> {
+        let (log, payloads) = Log::create(directory, scope.session)?;
+        Self::from_log(log, payloads, scope, generation, capabilities)
+    }
+
+    fn from_log(
+        log: Log,
+        payloads: Vec<Vec<u8>>,
+        scope: Scope,
+        generation: u64,
+        capabilities: Capabilities,
+    ) -> Result<Self, CallError> {
         let mut journal = Self {
             scope,
             generation,
@@ -420,6 +465,11 @@ impl ExecutionJournal {
 
     pub(super) fn scope(&self) -> Scope {
         self.scope
+    }
+
+    /// The generation this journal writes and replays against.
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The temperature and effort this request asked for.
@@ -476,17 +526,41 @@ impl ExecutionJournal {
         scratchpad: &mut SessionScratchpad,
         input: RequestInput,
     ) -> Result<Vec<Outcome>, CallError> {
+        match self.run_batch_gated(calls, scratchpad, input, &mut || true) {
+            Ok(outcomes) => Ok(outcomes),
+            Err(BatchStop::Cancelled) => unreachable!("an ungated batch is never cancelled"),
+            Err(BatchStop::Refused(error)) => Err(error),
+        }
+    }
+
+    /// Evaluate a batch while the owner still holds the request.
+    ///
+    /// `should_continue` is polled before the first item, before every later
+    /// item and after the last one. A refusal or cancellation returns no
+    /// outcomes at all, so a caller can never publish a partial batch; the
+    /// records already committed stay durable for a later generation to reuse.
+    pub(super) fn run_batch_gated(
+        &mut self,
+        calls: &[Call<'_>],
+        scratchpad: &mut SessionScratchpad,
+        input: RequestInput,
+        should_continue: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<Outcome>, BatchStop> {
         // A fenced log answers nothing, not even a replay of a stored outcome.
         self.check_healthy()?;
         if calls.len() > MAX_BATCH_ITEMS {
-            return Err(CallError::BatchTooLarge);
+            return Err(CallError::BatchTooLarge.into());
         }
         if scratchpad.session != self.scope.session {
-            return Err(CallError::SessionMismatch);
+            return Err(CallError::SessionMismatch.into());
         }
         let mut counts: BTreeMap<u64, usize> = BTreeMap::new();
         for call in calls {
             *counts.entry(call.id).or_default() += 1;
+        }
+        // Nothing has run yet: an owner that stopped here leaves no effect at all.
+        if !should_continue() {
+            return Err(BatchStop::Cancelled);
         }
         // Per-batch numeric references: an ID from an earlier batch is not visible.
         let mut batch = Batch {
@@ -496,6 +570,11 @@ impl ExecutionJournal {
         };
         let mut outcomes = Vec::with_capacity(calls.len());
         for call in calls {
+            // The owner is checked before each effect, so a request that was
+            // given up cannot reserve or run another item.
+            if !should_continue() {
+                return Err(BatchStop::Cancelled);
+            }
             let result = if counts[&call.id] > 1 {
                 Err(CallError::AmbiguousId(call.id))
             } else {
@@ -504,12 +583,17 @@ impl ExecutionJournal {
             // A failed or unusable log ends the batch: no later item may run and
             // no earlier outcome may look like a result that can be published.
             if result.as_ref().is_err_and(CallError::is_fatal) {
-                return Err(result.expect_err("a fatal item is an error"));
+                return Err(result.expect_err("a fatal item is an error").into());
             }
             outcomes.push(Outcome {
                 id: call.id,
                 result,
             });
+        }
+        // A batch whose last record is durable is still not published when the
+        // owner was lost before the caller could see it; a replay reuses it.
+        if !should_continue() {
+            return Err(BatchStop::Cancelled);
         }
         Ok(outcomes)
     }

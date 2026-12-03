@@ -9,6 +9,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 use super::{CancelToken, Embedding, Exec, Limits, Projector, VisionError, encode};
 
@@ -32,7 +33,7 @@ impl Default for PoolConfig {
 }
 
 impl PoolConfig {
-    fn validate(&self) -> Result<(), VisionError> {
+    pub(super) fn validate(&self) -> Result<(), VisionError> {
         if self.threads == 0 || self.threads != self.cores.len() || self.queue_depth == 0 {
             return Err(VisionError::Pool(
                 "one core per worker and a positive queue depth are required".into(),
@@ -192,9 +193,30 @@ impl Ticket {
         self.cancel.cancel();
     }
     pub(crate) fn wait(self) -> Result<Embedding, VisionError> {
-        self.result
-            .recv()
-            .map_err(|_| VisionError::Pool("vision worker stopped".into()))?
+        self.wait_until(None)
+    }
+
+    /// Expiry drops the ticket and cooperatively cancels queued or active work.
+    pub(crate) fn wait_until(self, deadline: Option<Instant>) -> Result<Embedding, VisionError> {
+        let result = match deadline {
+            None => self
+                .result
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+            Some(deadline) => {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .ok_or(VisionError::Cancelled)?;
+                self.result.recv_timeout(remaining)
+            }
+        };
+        match result {
+            Ok(output) if deadline.is_none_or(|end| Instant::now() < end) => output,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => Err(VisionError::Cancelled),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(VisionError::Pool("vision worker stopped".into()))
+            }
+        }
     }
 }
 
@@ -281,7 +303,7 @@ pub(super) struct Team {
 }
 
 impl Team {
-    fn start(cores: &[usize]) -> Result<Self, VisionError> {
+    pub(super) fn start(cores: &[usize]) -> Result<Self, VisionError> {
         let mut team = Self::default();
         for &core in cores {
             let (tx, rx) = mpsc::sync_channel::<Kernel>(0);
@@ -437,6 +459,24 @@ mod tests {
                 .filter(|&i| libc::CPU_ISSET(i, &set))
                 .collect()
         }
+    }
+
+    #[test]
+    fn expired_ticket_cancels_without_publishing_a_ready_result() {
+        let cancel = Arc::new(CancelToken::new());
+        let (reply, result) = mpsc::sync_channel(1);
+        reply
+            .send(Err(VisionError::Image("a ready result")))
+            .unwrap();
+        let ticket = Ticket {
+            cancel: Arc::clone(&cancel),
+            result,
+        };
+        assert!(matches!(
+            ticket.wait_until(Some(Instant::now())),
+            Err(VisionError::Cancelled)
+        ));
+        assert!(cancel.is_cancelled());
     }
 
     #[test]

@@ -1,25 +1,30 @@
-//! Private tool frames: the client call frame grammar (AUX-01) and the
-//! fixture-only mini-tool pipeline (AUX-01–04).
+//! Private tool frames: the client call frame grammar (AUX-01), the private
+//! mini-batch envelope and its orchestrator (AUX-01/04), and the fixture-only
+//! journal state that predates the durable one.
+
 mod frames;
+mod mini_batch;
 mod text;
 
 /// The XML frame grammar over one generation's bytes, for the serving caller.
 pub(crate) use frames::{BOUNDARY_TAGS, ToolCallFrame};
 
+/// The private batch surface serving binds after the slot commits a frame.
+#[cfg(test)]
+pub(crate) use mini_batch::ENGINE_MINI_BATCH;
+pub(crate) use mini_batch::{MiniBatchFrame, MiniBatchInput, MiniBatchRunner};
+
+// Execution, its durable journal and the helpers the orchestrator runs.
+mod calculator;
+mod datetime;
+mod execution;
+mod helpers;
+mod journal;
+
 #[cfg(test)]
 mod arguments;
 #[cfg(test)]
-mod calculator;
-#[cfg(test)]
-mod datetime;
-#[cfg(test)]
-mod execution;
-#[cfg(test)]
 mod execution_tests;
-#[cfg(test)]
-mod helpers;
-#[cfg(test)]
-mod journal;
 #[cfg(test)]
 mod tests;
 

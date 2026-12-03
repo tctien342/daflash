@@ -132,14 +132,10 @@ __device__ __forceinline__ double block_sum_double(double value, double* scratch
 // Tap 0 reads the OLDEST kept history column and the new input is tap
 // `kernel - 1`, as the reference's conv step does. The successor drops the oldest
 // column and appends the new input, so the history stays newest-last.
-extern "C" __global__ void daflash_gdn_conv_v1(const float* qkv, const float* history,
-                                               const float* filter, float* next_history,
-                                               float* activated, uint32_t* bad) {
+static __device__ __forceinline__ float gdn_conv_channel(const float* qkv, const float* history,
+                                                         const float* filter, float* next_history,
+                                                         uint32_t* bad) {
     using namespace gdn_rec;
-    if (!pinned(kConvCtas)) {
-        incomplete(bad);
-        return;
-    }
     const uint32_t channel = blockIdx.x * kThreads + threadIdx.x;
     const float* const weights = filter + channel * kKernel;
     const float* const kept = history + channel * kTaps;
@@ -165,8 +161,20 @@ extern "C" __global__ void daflash_gdn_conv_v1(const float* qkv, const float* hi
         ok = ok && finite(successor[tap]);
         next_history[channel * kTaps + tap] = successor[tap];
     }
-    activated[channel] = activated_value;
     if (!ok || !finite(activated_value)) flag_non_finite(bad);
+    return activated_value;
+}
+
+extern "C" __global__ void daflash_gdn_conv_v1(const float* qkv, const float* history,
+                                               const float* filter, float* next_history,
+                                               float* activated, uint32_t* bad) {
+    using namespace gdn_rec;
+    if (!pinned(kConvCtas)) {
+        incomplete(bad);
+        return;
+    }
+    activated[blockIdx.x * kThreads + threadIdx.x] =
+        gdn_conv_channel(qkv, history, filter, next_history, bad);
 }
 
 // `build_gdn_l2_norm` in place over the q and k heads: `rms_norm(x, eps/n) *
@@ -175,15 +183,8 @@ extern "C" __global__ void daflash_gdn_conv_v1(const float* qkv, const float* hi
 // The eps is absolute on the SQUARED norm, never on the mean, and the two scalings
 // stay separate because the reference rounds twice. v follows k in `activated` and
 // is left untouched.
-extern "C" __global__ void daflash_gdn_l2_v1(float* activated, float eps, uint32_t* bad) {
+static __device__ __forceinline__ float gdn_normalise(float x, float eps, uint32_t* bad) {
     using namespace gdn_rec;
-    if (!pinned(kNormCtas)) {
-        incomplete(bad);
-        return;
-    }
-    float* const values = activated + blockIdx.x * kWidth;
-    const float x = values[threadIdx.x];
-
     __shared__ double squares[kThreads];
     const double total = block_sum_double(static_cast<double>(__fmul_rn(x, x)), squares);
     const float mean = static_cast<float>(total / static_cast<double>(kWidth));
@@ -192,8 +193,34 @@ extern "C" __global__ void daflash_gdn_l2_v1(float* activated, float eps, uint32
     const float normalised =
         __fmul_rn(__fmul_rn(x, scale), inverse_root(kWidth));
 
-    values[threadIdx.x] = normalised;
     if (!finite(x) || !finite(mean) || !finite(normalised)) flag_non_finite(bad);
+    return normalised;
+}
+
+extern "C" __global__ void daflash_gdn_l2_v1(float* activated, float eps, uint32_t* bad) {
+    using namespace gdn_rec;
+    if (!pinned(kNormCtas)) {
+        incomplete(bad);
+        return;
+    }
+    float* const values = activated + blockIdx.x * kWidth;
+    values[threadIdx.x] = gdn_normalise(values[threadIdx.x], eps, bad);
+}
+
+// Each of the first 32 convolution CTAs already owns one full q/k head.
+// Reuse the same block reduction before writing it. The value CTAs skip it.
+extern "C" __global__ void daflash_gdn_conv_l2_v1(const float* qkv, const float* history,
+                                                  const float* filter, float* next_history,
+                                                  float* activated, float eps, uint32_t* bad) {
+    using namespace gdn_rec;
+    static_assert(kWidth == kThreads, "one convolution CTA per head row");
+    if (!pinned(kConvCtas)) {
+        incomplete(bad);
+        return;
+    }
+    float x = gdn_conv_channel(qkv, history, filter, next_history, bad);
+    if (blockIdx.x < kNormCtas) x = gdn_normalise(x, eps, bad);
+    activated[blockIdx.x * kThreads + threadIdx.x] = x;
 }
 
 // The delta rule: decay the head's matrix, write `k (x) (v - S^T k) * beta` into

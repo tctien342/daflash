@@ -6,7 +6,14 @@ use super::*;
 use crate::kernels::prepare_projection_input;
 use std::hint::black_box;
 
-/// Widths of the four Q6_K operator cases replayed in `/tmp/dev02-opcoverage`.
+fn operator_fixture_root() -> std::path::PathBuf {
+    std::env::var_os("DAFLASH_Q6K_CASES")
+        .filter(|root| !root.is_empty())
+        .expect("set DAFLASH_Q6K_CASES to the operator-case directory")
+        .into()
+}
+
+/// Widths of the four captured Q6_K operator cases.
 const CASES: [(&str, usize, usize); 4] = [
     ("L3_attn_k", 2560, 512),
     ("L3_attn_v", 2560, 512),
@@ -149,12 +156,10 @@ fn rejects_partial_blocks_and_mismatched_input() {
 }
 
 #[test]
-#[ignore = "requires the pinned package operator cases in /tmp/dev02-opcoverage"]
+#[ignore = "requires DAFLASH_Q6K_CASES and the pinned operator fixture"]
 fn matches_the_pinned_reference_on_packed_qsa_rows() {
     assert!(super::super::select(DType::Q6K).is_some(), "requires AVX2+FMA");
-    let root = std::env::var_os("DAFLASH_Q6K_CASES")
-        .expect("set DAFLASH_Q6K_CASES to the operator-case directory");
-    let root = std::path::PathBuf::from(root);
+    let root = operator_fixture_root();
     for (label, width, rows) in CASES {
         let read = |suffix: &str| {
             std::fs::read(root.join(format!("{label}.{suffix}.bin")))
@@ -216,10 +221,7 @@ fn alternating_scalar_and_simd_over_real_rows() {
         .and_then(|cpu| cpu.parse().ok())
         .unwrap_or(4usize);
     assert_eq!(singleton_cpu(), Some(cpu), "bind to CPU {cpu}");
-    let root = std::path::PathBuf::from(
-        std::env::var_os("DAFLASH_Q6K_CASES")
-            .expect("set DAFLASH_Q6K_CASES to the operator-case directory"),
-    );
+    let root = operator_fixture_root();
     let label = std::env::var("DAFLASH_Q6K_BENCH_CASE").unwrap_or_else(|_| "L3_attn_k".into());
     let (width, rows) = CASES
         .iter()

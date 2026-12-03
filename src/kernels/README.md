@@ -59,6 +59,12 @@ graph chooses prepared operands for supported packed projections; the raw
 can select ISA-specific prepared dots; the same activation representation is
 used for all leaves and the portable fallback.
 
+`PreparedInput::q8_blocks` gives internal device code a typed borrow of the
+same checked Q8_0 or Q8_K blocks and their logical width. It neither encodes nor
+copies. The caller retains the operand for the lifetime of the borrow and
+selects the device dot by the original weight dtype. F32 and BF16 have no Q8
+view.
+
 | Stored weight types | Prepared type | Conversion |
 |---|---|---|
 | F32 | F32 | Borrow unchanged |

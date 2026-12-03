@@ -1,5 +1,7 @@
 # Startup configuration codec and apply store (API-07)
 
+**Contracts:** [protocols](../../modules/protocols/README.md) (API-07 Panel configuration) and [profiles](../../modules/profiles/README.md) (PRO-07 adapters). This page describes the implementation; the contracts above are the specification.
+
 Purpose: turn the operator-selected YAML file into the typed startup settings the
 release reads, fail closed on anything it cannot represent exactly, and persist
 the two values the Panel may change. The
@@ -11,6 +13,14 @@ Entry points: `StartupOptions::from_bytes` parses and validates one document;
 default completion budget (`wire.default_max_tokens`, bounded `1..=4096`, default
 `DEFAULT_MAX_TOKENS = 256`), its byte conversion and the optional credential
 reference. `AuthRef` exposes only `env_name()` and a redacted `Debug`.
+`StartupOptions::looped_adapter()` returns optional validated [startup metadata](../../docs/panel-config.md#looped-adapter-metadata).
+`LoopedAdapterConfig::policy()` exposes the typed digest and pass eligibility.
+It never opens an adapter path, and its `Debug` redacts all metadata.
+`StartupOptions::hybrid_cubin_dir()` returns the optional absolute directory
+from the block `gpu.hybrid.cubin_dir`. Parsing touches no GPU files or devices;
+with a preset and no `slots.limit`, the slot default is one. See the
+[hybrid serving route](../serving/README.md) for startup behavior. The
+fixtures check typed validation, redaction, bounds and preservation through apply.
 
 An options value read by `load` also keeps the resolved location, the exact
 validated bytes, the identity of the regular file that produced them and its

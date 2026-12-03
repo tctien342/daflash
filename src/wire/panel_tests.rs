@@ -5,7 +5,8 @@ use super::boot::{Boot, CliSettings, EffectiveSettings};
 use super::panel::PanelConfig;
 use crate::config::StartupOptions;
 use crate::request::{
-    ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Generation, StartError,
+    ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Generation, Preflight, PromptRequest,
+    StartError, ToolChat,
 };
 use crate::slots::{SlotPool, SlotWriter, SubmitError};
 use crate::telemetry::stats;
@@ -53,6 +54,9 @@ struct BootEngine {
     /// Every `engine_stats` call the Panel path made.
     stats_reads: AtomicUsize,
     last_output_cap: AtomicUsize,
+    startup_waits: AtomicUsize,
+    starts: AtomicUsize,
+    counts: AtomicUsize,
 }
 
 impl BootEngine {
@@ -65,6 +69,9 @@ impl BootEngine {
             stats: Mutex::new(stats::unavailable()),
             stats_reads: AtomicUsize::new(0),
             last_output_cap: AtomicUsize::new(0),
+            startup_waits: AtomicUsize::new(0),
+            starts: AtomicUsize::new(0),
+            counts: AtomicUsize::new(0),
         }
     }
 
@@ -83,7 +90,23 @@ impl BootEngine {
 }
 
 impl ChatEngine for BootEngine {
+    fn wait_for_startup(&self, _: &dyn Fn() -> bool) -> Result<Duration, StartError> {
+        self.startup_waits.fetch_add(1, Ordering::Relaxed);
+        Ok(Duration::ZERO)
+    }
+
+    fn count_tokens(&self, _: PromptRequest) -> Result<usize, StartError> {
+        self.counts.fetch_add(1, Ordering::Relaxed);
+        Err(StartError::Unavailable("fixture does not count".into()))
+    }
+
+    fn start_tool_chat_with(&self, _: ToolChat, _: Preflight) -> Result<Generation, StartError> {
+        self.starts.fetch_add(1, Ordering::Relaxed);
+        Err(StartError::Unavailable("fixture does not run tools".into()))
+    }
+
     fn start(&self, request: ChatRequest) -> Result<Generation, StartError> {
+        self.starts.fetch_add(1, Ordering::Relaxed);
         // A byte count is a deterministic stand-in for the renderer's token
         // count; the fixture only checks which context reached the factory.
         let prompt_tokens: usize = request
@@ -293,6 +316,245 @@ fn post(addr: SocketAddr, path: &str, headers: &str, body: &str) -> Response {
             body.len()
         ),
     )
+}
+
+fn adapter_config(configured: bool, default: u32) -> StartupOptions {
+    let mut yaml =
+        format!("profiles:\n  context_limit: 64\npanel:\n  operator_token_ref: env:{TOKEN_ENV}\n");
+    if configured {
+        yaml.push_str(&format!(
+            "looped_adapter:\n  path: /private/nonexistent-overlay.safetensors\n  sha256: {}\n  base_revision: private-revision\n  default_passes: {default}\n  max_passes: 3\n  qualified_passes:\n    - 1\n    - 3\n",
+            "ab".repeat(32),
+        ));
+    }
+    StartupOptions::from_bytes(yaml.as_bytes()).unwrap()
+}
+
+#[test]
+fn models_discovery_excludes_unloaded_adapters_but_panel_shows_qualified_selectors() {
+    let model = crate::serving::MODEL;
+    for (configured, default) in [(false, 2), (true, 2), (true, 3)] {
+        let mut h = Harness::prepare(
+            &adapter_config(configured, default),
+            CliSettings::default(),
+            Some(loopback()),
+            Some(TOKEN),
+        );
+        let models = panel_get(h.inference, "/v1/models", "");
+        assert!(models.head.starts_with("HTTP/1.1 200 "));
+        assert!(models.header("x-request-id").is_none());
+        assert_eq!(
+            models.json(),
+            json!({"object":"list", "data":[{"id":model,"object":"model","created":0,"owned_by":"local"}]})
+        );
+        let denied = status(h.panel(), None);
+        assert!(denied.head.starts_with("HTTP/1.1 401 "));
+        assert!(denied.json().get("looped_adapters").is_none());
+        let panel = status(h.panel(), Some(TOKEN));
+        let status = panel.json();
+        if configured {
+            let mut aliases = vec![format!("{model}:looped:t1"), format!("{model}:looped:t3")];
+            if default == 3 {
+                aliases.insert(0, format!("{model}:looped"));
+            }
+            assert_eq!(
+                status["looped_adapters"],
+                json!([{
+                    "model":model, "configured":true, "loaded":false, "default_passes":default,
+                    "max_passes":3, "qualified_passes":[1,3], "aliases":aliases,
+                }])
+            );
+        } else {
+            assert_eq!(status["looped_adapters"], json!([]));
+        }
+        for private in ["nonexistent-overlay", "private-revision", &"ab".repeat(32)] {
+            assert!(!panel.body.contains(private));
+            assert!(!models.body.contains(private));
+        }
+        assert_eq!(h.engine.startup_waits.load(Ordering::Relaxed), 0);
+        assert_eq!(h.engine.starts.load(Ordering::Relaxed), 0);
+        assert_eq!(h.engine.counts.load(Ordering::Relaxed), 0);
+        h.stop().unwrap();
+    }
+}
+
+#[test]
+fn models_is_an_exact_body_free_inference_route() {
+    let mut h = Harness::prepare(
+        &adapter_config(false, 2),
+        CliSettings::default(),
+        Some(loopback()),
+        Some(TOKEN),
+    );
+    let method = post(h.inference, "/v1/models", "", "{}");
+    assert!(method.head.starts_with("HTTP/1.1 405 "));
+    assert_eq!(method.header("allow"), Some("GET"));
+    for (path, headers, code) in [
+        ("/v1/models/", "", 404),
+        ("/v1/models?x=y", "", 404),
+        ("/v1/models", "Content-Length: 1\r\n", 400),
+        ("/v1/models", "Origin: http://localhost\r\n", 403),
+    ] {
+        let response = panel_get(h.inference, path, headers);
+        assert!(
+            response.head.starts_with(&format!("HTTP/1.1 {code} ")),
+            "{}",
+            response.head
+        );
+    }
+    assert!(
+        panel_get(
+            h.panel(),
+            "/v1/models",
+            &format!("Authorization: Bearer {TOKEN}\r\n")
+        )
+        .head
+        .starts_with("HTTP/1.1 404 ")
+    );
+    h.stop().unwrap();
+}
+
+#[test]
+fn looped_selector_errors_are_binding_shaped_and_bypass_queue_and_engine() {
+    let mut h = Harness::prepare(&adapter_config(true, 3), CliSettings::default(), None, None);
+    let model = crate::serving::MODEL;
+    let cases = [
+        (
+            "/v1/chat/completions",
+            "",
+            json!({"messages":[{"role":"user","content":"x"}],"max_tokens":3,"stream":true}),
+        ),
+        (
+            "/v1/messages",
+            "anthropic-version: 2023-06-01\r\n",
+            json!({"messages":[{"role":"user","content":"x"}],"max_tokens":3,"stream":true}),
+        ),
+        (
+            "/v1/messages/count_tokens",
+            "anthropic-version: 2026-10-21\r\n",
+            json!({"messages":[{"role":"user","content":"x"}]}),
+        ),
+        (
+            "/v1/responses",
+            "",
+            json!({"input":"x","max_output_tokens":3,"stream":true}),
+        ),
+        ("/v1/responses/input_tokens", "", json!({"input":"x"})),
+    ];
+    for (path, headers, original) in &cases {
+        for (suffix, status, code, message) in [
+            (":looped", 503, "adapter_not_loaded", "adapter not loaded"),
+            (
+                ":looped:t1",
+                503,
+                "adapter_not_loaded",
+                "adapter not loaded",
+            ),
+            (":other", 404, "unknown_adapter", "unknown adapter"),
+            (
+                ":looped:t4294967296",
+                400,
+                "adapter_passes_out_of_range",
+                "adapter passes out of range",
+            ),
+            (
+                ":looped:t4",
+                400,
+                "adapter_passes_out_of_range",
+                "adapter passes out of range",
+            ),
+            (
+                ":looped:t2",
+                400,
+                "adapter_passes_unqualified",
+                "adapter passes not qualified",
+            ),
+            (
+                ":looped:t01",
+                400,
+                "invalid_adapter_selector",
+                "invalid adapter selector",
+            ),
+            ("-256k:looped:t1", 404, "model_not_found", "unknown model"),
+        ] {
+            let mut body = original.clone();
+            body["model"] = json!(format!("{model}{suffix}"));
+            let response = post(h.inference, path, headers, &body.to_string());
+            assert!(
+                response.head.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{path} {suffix}: {} {}",
+                response.head,
+                response.body
+            );
+            assert_eq!(response.header("content-type"), Some("application/json"));
+            let payload = response.json();
+            if path.starts_with("/v1/messages") {
+                let kind = match status {
+                    503 => "api_error",
+                    404 => "not_found_error",
+                    _ => "invalid_request_error",
+                };
+                let id = response.header("request-id").unwrap();
+                assert!(id.starts_with("req_df_"));
+                assert_eq!(
+                    payload,
+                    json!({"type":"error","error":{"type":kind,"message":message},"request_id":id})
+                );
+            } else {
+                let kind = if status == 503 {
+                    "server_error"
+                } else {
+                    "invalid_request_error"
+                };
+                assert!(
+                    response
+                        .header("x-request-id")
+                        .unwrap()
+                        .starts_with("req_df_")
+                );
+                assert_eq!(
+                    payload,
+                    json!({"error":{"type":kind,"code":code,"message":message}})
+                );
+            }
+        }
+    }
+    let response = post(
+        h.inference,
+        "/v1/chat/completions",
+        "",
+        &json!({
+            "model":format!("{model}:looped"), "messages":[{"role":"user","content":"x"}],
+            "tools":[{"type":"function","function":{"name":"weather"}}], "max_tokens":3,
+        })
+        .to_string(),
+    );
+    assert_eq!(response.json()["error"]["code"], "adapter_not_loaded");
+    assert_eq!(h.engine.startup_waits.load(Ordering::Relaxed), 0);
+    assert_eq!(h.engine.starts.load(Ordering::Relaxed), 0);
+    assert_eq!(h.engine.counts.load(Ordering::Relaxed), 0);
+    let text = exchange(h.inference, &chat_request(3, false));
+    assert!(text.head.starts_with("HTTP/1.1 200 "));
+    assert_eq!(h.engine.startup_waits.load(Ordering::Relaxed), 1);
+    assert_eq!(h.engine.starts.load(Ordering::Relaxed), 1);
+    h.stop().unwrap();
+
+    let mut h = Harness::prepare(
+        &adapter_config(false, 2),
+        CliSettings::default(),
+        None,
+        None,
+    );
+    let response = post(
+        h.inference,
+        "/v1/responses/input_tokens",
+        "",
+        &json!({"model":format!("{model}:looped"),"input":"x"}).to_string(),
+    );
+    assert!(response.head.starts_with("HTTP/1.1 404 "));
+    assert_eq!(response.json()["error"]["code"], "unknown_adapter");
+    assert_eq!(h.engine.counts.load(Ordering::Relaxed), 0);
+    h.stop().unwrap();
 }
 
 fn apply_body(api: &str, epoch: &str, base: &str, value: usize) -> String {
@@ -556,7 +818,7 @@ fn read_sse_head(client: &mut TcpStream) -> String {
 const STYLE_HASH: &str = "'sha256-p1W8FXvJBWBHP1kbQNx6YAk5KXlxmrmbOI0N4cC6qPM='";
 /// The read model and the page wiring, in document order.
 const SCRIPT_HASHES: [&str; 2] = [
-    "'sha256-1XE8b2SepwqWp8uPFiYv/nIG5X9VgC+1qmbW9Wv7sIE='",
+    "'sha256-aR6JSjubokLSaafrn1hZCcxEPm1LjR5+F43a9jQvD5A='",
     "'sha256-qy20X0etitYANIMAtfGQFnpcwbrtjr9jrp0TR4l7DL0='",
 ];
 

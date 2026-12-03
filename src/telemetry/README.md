@@ -79,7 +79,7 @@ is dropped the lane disconnects and the thread returns.
 | `generation` | This collector's process-lifetime ID, taken at `Stats::spawn` and never reused inside one process. A phase change never advances it; a replacement collector takes a higher one. |
 | `uptime_ms` | Since the collector started. |
 | `startup` | `live`, `count_ready`, `text_ready`, `queue_depth`, `warmup`. |
-| `scheduler` | `active_slots`, `queued_slots`. |
+| `scheduler` | `active_slots`, `queued_slots`, `cpu_step`. |
 | `requests` | `begun`, `ended`, the live list and the retired list. |
 | `devices` | `cpu`: `state_budget_bytes`, `memory_used_bytes`, `execution`. |
 | `windows` | The named trailing windows. |
@@ -97,6 +97,14 @@ immediately because the serving route admits Q=0 requests today, so
 `queued_slots` is `0`, and a request waiting for startup is counted in
 `startup.queue_depth` instead, never in both.
 
+`scheduler.cpu_step` is null until a CPU dispatcher has retired a step. It
+keeps only the latest step: `sequence`, `decode_rows`, `prefill_rows`,
+`retired_decode_rows`, `retired_prefill_rows`, `waves`, `estimate_ms`,
+`elapsed_ms`, `target_ms` and cumulative `overruns`. Selected and retired
+row counts can differ on cancellation or failure. Steps that complete
+between publications may not be observed, and the sequence can skip in a
+reader's samples without implying collector event loss.
+
 `devices.cpu` is `{"state_budget_bytes": <configured logical bytes> | null,
 "memory_used_bytes": null, "execution": <report> | null}` — the budget is the
 configured logical figure, and nothing here measures physical usage, so that
@@ -113,8 +121,8 @@ producer's `Decode` event, the only writer of that field; an output token does
 not move it), `prompt_tokens`, `age_ms`, `fresh_prefill_tokens`,
 `reused_prefill_tokens`, `output_tokens`, `ttft_ms`, `itl_ms` and
 `truncated`. IDs come from the producer: they stay distinct when a slot is
-reused, and this module never derives identity from a slot index, which the
-slot writer does not expose. Request state is bounded by the slots the route
+reused, and this module never derives identity from the dispatcher's slot
+key. Request state is bounded by the slots the route
 admits.
 
 `requests.recent_ended` keeps the last 16 completed requests, most recently

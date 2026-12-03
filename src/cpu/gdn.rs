@@ -136,6 +136,22 @@ pub(super) struct GdnState {
 }
 
 impl GdnState {
+    pub(super) fn slice_parts(&self) -> [&[f32]; 2] {
+        [&self.state, &self.conv]
+    }
+
+    pub(super) fn set_slice_parts(
+        &mut self,
+        [state, conv]: [Vec<f32>; 2],
+    ) -> Result<(), &'static str> {
+        if state.len() != self.geometry.state_len() || conv.len() != self.geometry.conv_len() {
+            return Err("invalid GDN slice state geometry");
+        }
+        self.state = state;
+        self.conv = conv;
+        Ok(())
+    }
+
     pub(super) fn logical_f32_len(&self) -> usize {
         self.state.len() + self.conv.len()
     }

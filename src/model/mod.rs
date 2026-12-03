@@ -12,6 +12,9 @@ mod tokenizer;
 pub use bpe::QfnTokenizer;
 #[cfg(test)]
 pub(crate) use bpe::test_fixture::text_chat_tokenizer;
+pub(crate) use chat::{
+    ImagePart, ImagePrompt, render_image_chat, render_mini_chat, render_mini_continuation,
+};
 pub use chat::{render_text_chat, render_tool_chat};
 pub use config::{Attention, GdnConfig, MoeConfig, PleConfig, QfnConfig, QsaConfig};
 #[cfg(test)]

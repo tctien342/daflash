@@ -1,12 +1,13 @@
 //! API-01/API-04: normalize the Chat subset and deliver committed engine events.
 use super::body::{reject_extra, take_bool, take_string};
 use super::http::{Connection, HttpError, start_error};
+use super::image::{self, Format};
 use super::pump::{self, Delivery};
 #[cfg(test)]
 use crate::request::{ChatEnd, Generation, Preflight, StartError};
 use crate::request::{
-    ChatEngine, ChatRequest, Delta, FinishReason, Message, Role, ToolCall, ToolChat, ToolChoice,
-    ToolDefinition, ToolTurn,
+    ChatEngine, ChatRequest, Delta, FinishReason, ImageChat, ImagePrompt, Message, Role, ToolCall,
+    ToolChat, ToolChoice, ToolDefinition, ToolTurn,
 };
 use serde_json::{Map, Value, json};
 use std::io;
@@ -26,11 +27,22 @@ pub(super) struct Chat {
     include_usage: bool,
 }
 
+impl Chat {
+    pub(super) fn model_selector(&self) -> (&str, Option<usize>) {
+        match &self.prompt {
+            Prompt::Text(req) => (&req.model, req.context_limit),
+            Prompt::Tools(req) => (&req.model, req.context_limit),
+            Prompt::Image(req) => (&req.prompt.model, req.context_limit),
+        }
+    }
+}
+
 /// A tools request keeps its own shape: `ChatRequest` stays text-only, so this
 /// is the one place that decides which engine entry point answers it.
 enum Prompt {
     Text(ChatRequest),
     Tools(ToolChat),
+    Image(ImageChat),
 }
 
 pub(super) fn decode(body: &[u8], default_max_tokens: usize) -> Result<Chat, HttpError> {
@@ -98,7 +110,20 @@ pub(super) fn decode(body: &[u8], default_max_tokens: usize) -> Result<Chat, Htt
             ));
         }
     };
-    let prompt = if tools_request(&body, &messages) {
+    let has_image = messages.iter().any(|message| {
+        message
+            .get("content")
+            .is_some_and(|content| image::has_image(content, Format::Chat))
+    });
+    let wants_tools = tools_request(&body, &messages);
+    let prompt = if has_image {
+        if wants_tools {
+            return Err(HttpError::invalid(
+                "image input does not support tools or conversation history",
+            ));
+        }
+        Prompt::Image(decode_image(model, messages, max_tokens, context_limit)?)
+    } else if wants_tools {
         Prompt::Tools(decode_tools(
             &mut body,
             model,
@@ -134,6 +159,45 @@ fn tools_request(body: &Map<String, Value>, messages: &[Value]) -> bool {
                 Some("tool" | "assistant")
             )
         })
+}
+
+fn decode_image(
+    model: String,
+    messages: Vec<Value>,
+    max_tokens: usize,
+    context_limit: Option<usize>,
+) -> Result<ImageChat, HttpError> {
+    let (system, user) = match <[_; 2]>::try_from(messages) {
+        Ok([system, user]) => (Some(system), user),
+        Err(mut messages) if messages.len() == 1 => (None, messages.pop().unwrap()),
+        Err(_) => {
+            return Err(HttpError::invalid(
+                "only [user] or [system, user] is supported",
+            ));
+        }
+    };
+    let system = system
+        .map(|message| {
+            let mut message = image::message(message, "system")?;
+            let content = take_string(&mut message, "content")?;
+            reject_extra(&message, "message")?;
+            Ok(content)
+        })
+        .transpose()?;
+    let mut message = image::message(user, "user")?;
+    let content = message
+        .remove("content")
+        .ok_or_else(|| HttpError::invalid("content is required"))?;
+    reject_extra(&message, "message")?;
+    Ok(ImageChat {
+        prompt: ImagePrompt {
+            model,
+            system,
+            user: image::parts(content, Format::Chat)?,
+        },
+        max_tokens,
+        context_limit,
+    })
 }
 
 fn decode_text(
@@ -416,7 +480,16 @@ pub(super) fn complete(
             let model = request.model.clone();
             let max_tokens = request.max_tokens;
             (
-                engine.start_with(request, conn.preflight()),
+                engine.start_plain_chat_with(request, conn.preflight()),
+                model,
+                max_tokens,
+            )
+        }
+        Prompt::Image(request) => {
+            let model = request.prompt.model.clone();
+            let max_tokens = request.max_tokens;
+            (
+                engine.start_image_chat_with(request, conn.preflight()),
                 model,
                 max_tokens,
             )
@@ -565,7 +638,7 @@ impl Delivery for Output {
         completion_tokens: usize,
     ) -> io::Result<()> {
         let Some(usage) = self.meta.usage(completion_tokens) else {
-            return self.fail(conn, &pump::invalid_usage());
+            return self.fail(conn, &pump::invalid_usage(), None);
         };
         // A turn that called functions ends with `tool_calls` unless the output
         // allowance cut it short.
@@ -612,11 +685,20 @@ impl Delivery for Output {
         }
     }
 
-    fn fail(self, conn: &mut Connection<'_>, error: &HttpError) -> io::Result<()> {
-        match self.buffered {
-            None => frame(conn, &error.value()),
-            Some(_) => conn.error(error),
+    fn fail(
+        self,
+        conn: &mut Connection<'_>,
+        error: &HttpError,
+        completion_tokens: Option<usize>,
+    ) -> io::Result<()> {
+        if self.buffered.is_some() {
+            return conn.error(error);
         }
+        let mut terminal = error.value();
+        if let Some(usage) = completion_tokens.and_then(|count| self.meta.usage(count)) {
+            terminal["usage"] = usage;
+        }
+        frame(conn, &terminal)
     }
 }
 

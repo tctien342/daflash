@@ -177,6 +177,19 @@ pub(crate) struct LifecycleReport {
     pub cpu_execution: Option<Arc<ExecutionReport>>,
 }
 
+/// The retired dispatcher step; only counts and timings, never row IDs.
+#[derive(Clone, Debug)]
+pub(crate) struct StepReport {
+    pub decode_rows: usize,
+    pub prefill_rows: usize,
+    pub retired_decode_rows: usize,
+    pub retired_prefill_rows: usize,
+    pub waves: usize,
+    pub estimate: Duration,
+    pub elapsed: Duration,
+    pub target: Duration,
+}
+
 /// One observation a producer offers. Nothing here waits for a reader.
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
@@ -202,6 +215,8 @@ pub(crate) enum Event {
     Decode { request_id: u64 },
     /// The request stopped being live. It is not a terminal outcome.
     End { request_id: u64 },
+    /// The CPU dispatcher joined and retired this logical step.
+    Step(StepReport),
 }
 
 /// The producer handle. Cloning it shares one lane and one collector.
@@ -460,6 +475,9 @@ struct Acc {
     samples: VecDeque<Sample>,
     samples_dropped: usize,
     cap_hit: Option<Instant>,
+    step: Option<StepReport>,
+    steps: u64,
+    step_overruns: u64,
 }
 
 impl Acc {
@@ -480,6 +498,9 @@ impl Acc {
             samples: VecDeque::new(),
             samples_dropped: 0,
             cap_hit: None,
+            step: None,
+            steps: 0,
+            step_overruns: 0,
         }
     }
 
@@ -567,6 +588,11 @@ impl Acc {
                     last_output: request.last_output,
                 });
                 self.recent.truncate(RECENT_ENDED);
+            }
+            Event::Step(step) => {
+                self.steps += 1;
+                self.step_overruns += u64::from(step.elapsed > step.target);
+                self.step = Some(step);
             }
         }
     }
@@ -675,6 +701,18 @@ impl Acc {
                 // `startup.queue_depth`.
                 "active_slots": live.len(),
                 "queued_slots": 0,
+                "cpu_step": self.step.as_ref().map(|step| json!({
+                    "sequence": self.steps,
+                    "decode_rows": step.decode_rows,
+                    "prefill_rows": step.prefill_rows,
+                    "retired_decode_rows": step.retired_decode_rows,
+                    "retired_prefill_rows": step.retired_prefill_rows,
+                    "waves": step.waves,
+                    "estimate_ms": millis_f64(step.estimate),
+                    "elapsed_ms": millis_f64(step.elapsed),
+                    "target_ms": millis_f64(step.target),
+                    "overruns": self.step_overruns,
+                })),
             },
             "requests": {
                 "begun": self.begun,
@@ -964,6 +1002,50 @@ mod tests {
     }
 
     #[test]
+    fn cpu_step_keeps_latest_counts_and_cumulative_overruns() {
+        let base = Instant::now();
+        let mut acc = Acc::new(base, 1);
+        acc.ingest(startup(true, true, 0, Warmup::Pending), base);
+        let step = StepReport {
+            decode_rows: 3,
+            prefill_rows: 4,
+            retired_decode_rows: 3,
+            retired_prefill_rows: 2,
+            waves: 2,
+            estimate: Duration::from_millis(5999),
+            elapsed: Duration::from_millis(6001),
+            target: Duration::from_secs(6),
+        };
+        assert_eq!(
+            acc.image(base).unwrap()["scheduler"]["cpu_step"],
+            Value::Null
+        );
+        acc.ingest(Event::Step(step.clone()), base);
+        acc.ingest(
+            Event::Step(StepReport {
+                elapsed: Duration::from_secs(6),
+                ..step
+            }),
+            base,
+        );
+        assert_eq!(
+            acc.image(base).unwrap()["scheduler"]["cpu_step"],
+            json!({
+                "sequence": 2,
+                "decode_rows": 3,
+                "prefill_rows": 4,
+                "retired_decode_rows": 3,
+                "retired_prefill_rows": 2,
+                "waves": 2,
+                "estimate_ms": 5999.0,
+                "elapsed_ms": 6000.0,
+                "target_ms": 6000.0,
+                "overruns": 1,
+            })
+        );
+    }
+
+    #[test]
     fn execution_reports_the_configured_pools_and_stays_null_until_known() {
         let base = Instant::now();
         let mut acc = Acc::new(base, 1);
@@ -1090,7 +1172,7 @@ mod tests {
         assert_eq!(image["sequence"], 2);
         assert_eq!(
             image["scheduler"],
-            json!({"active_slots": 2, "queued_slots": 0})
+            json!({"active_slots": 2, "queued_slots": 0, "cpu_step": null})
         );
         let ten = &image["windows"][0];
         assert_eq!(ten["name"], "10s");
@@ -1239,7 +1321,7 @@ mod tests {
         assert!(image["requests"]["live"].as_array().unwrap().is_empty());
         assert_eq!(
             image["scheduler"],
-            json!({"active_slots": 0, "queued_slots": 0})
+            json!({"active_slots": 0, "queued_slots": 0, "cpu_step": null})
         );
     }
 

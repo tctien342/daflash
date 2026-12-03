@@ -27,6 +27,9 @@ const PRE: &str = "qwen35";
 pub(super) const EOS_ID: u64 = 248_046;
 pub(super) const BOS_ID: u64 = 248_044;
 pub(super) const PAD_ID: u64 = 248_044;
+pub(super) const VISION_START_ID: u32 = 248_053;
+pub(super) const VISION_END_ID: u32 = 248_054;
+pub(super) const IMAGE_PAD_ID: u32 = 248_056;
 
 /// GGUF `tokenizer.ggml.token_type` wire roles, stored as INT32.
 pub(super) const NORMAL: i64 = 1;
@@ -67,12 +70,12 @@ const PINNED_TOKENS: &[PinnedToken] = &[
         role: CONTROL,
     },
     PinnedToken {
-        id: 248_053,
+        id: VISION_START_ID as u64,
         text: "<|vision_start|>",
         role: CONTROL,
     },
     PinnedToken {
-        id: 248_054,
+        id: VISION_END_ID as u64,
         text: "<|vision_end|>",
         role: CONTROL,
     },
@@ -82,7 +85,7 @@ const PINNED_TOKENS: &[PinnedToken] = &[
         role: CONTROL,
     },
     PinnedToken {
-        id: 248_056,
+        id: IMAGE_PAD_ID as u64,
         text: "<|image_pad|>",
         role: CONTROL,
     },

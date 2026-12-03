@@ -1,5 +1,7 @@
 # Vision encoder (AUX-05)
 
+**Contracts:** [tools-media](../../modules/tools-media/README.md) (AUX-05). This page describes the implementation; the contracts above are the specification.
+
 Private CPU encoder for the image tower of Qwen3.8-Flash-Next: the
 `qwen3vl_merger` mmproj of `unsloth/Qwen3.8-Flash-Next-GGUF` at revision
 `f5d175de2cf7f720d45d6064019a81fcf056e986`, file `mmproj-F16.gguf`
@@ -10,15 +12,29 @@ Vision opens in operator-trust mode: it checks size, header, tensor ranges and
 required geometry, but does not hash the projector. The operator must supply
 the exact release bytes.
 
-There is no serving caller, GPU path, video path or public API in this slice.
-`src/lib.rs` declares `mod vision;` so the encoder stays compiled and checked.
-Vision has a persistent worker pool, independent of decode.
+The opt-in CPU image route uses a persistent worker pool on cores disjoint
+from text decode. There is no GPU path, video path, or image embedding cache.
+Chat and Messages adapters carry inline PNG in a single user turn with optional
+system text. They do not combine images with tools or conversation history.
+Messages counting decodes and plans the same prompt as generation but does not
+run the projector or admit a text slot. Responses remains text-only.
+
+Enable the CPU route at startup with `--vision-projector PATH --vision-cores
+ID[,ID...]`. Both flags are required; without them the process does not inspect
+or change CPU affinity for Vision. The listed Linux CPUs must be in the initial
+task affinity and leave at least one CPU for text. The serving and startup
+threads inherit the remaining mask, and the image pool alone uses the named
+cores. SMT sibling overlap is refused. CPU thread-count flags apply to the
+remaining text affinity. Vision is incompatible with hybrid serving selected
+by either `--gpu-experts` or the `gpu.hybrid` startup preset. The CLI uses an
+aggregate cap of 88 image cells.
 
 ## Entry points
 
 | Item | Purpose |
 | --- | --- |
 | `Pool::open(path, config)` | Start the pinned workers and validate and pack the operator-trusted projector once on the lead worker. |
+| `png_input::decode(bytes, max_pixels)` | Decode one bounded still PNG into an owned RGB8 buffer; refuse what the policy does not name instead of guessing a conversion. |
 | `budget::select(table, budget, floor, team)` | Choose request limits from measured warm-encode costs for the same worker placement. Returns an error if no measured tier fits. |
 | `plan(image, width, height, limits)` | Resolve the pixel grid and the cache key without preprocessing, for a cache lookup. |
 | `pool.submit(rgb8, width, height, limits)` | Transfer the owned RGB8 buffer to the bounded queue without blocking. |
@@ -30,6 +46,10 @@ tensor.
 
 ## Data flow
 
+0. `png_input`: check the signature, IHDR, bit depth and color type, the pixel
+   count against the caller's cap and then the whole chunk stream, and decode
+   into an owned RGB8 buffer. The decoded pixel limit and the projected image
+   token limit are independent: resize happens after bounded PNG decoding.
 1. `image`: validate the RGB8 buffer and the token budget, `smart_resize` to a
    multiple of 32 pixels inside the budget, Pillow-compatible bicubic resize,
    then `(pixel / 255 - 0.5) / 0.5` in the pinned `inp_raw` order (`x` fastest,
@@ -45,6 +65,39 @@ tensor.
 
 Output is `Embedding { key, grid, values }` with `PROJ_DIM = 2560` values per
 image token, in the token order of the reference (merge-group order).
+
+## PNG input
+
+Requests are bounded to four images, 768 KiB combined compressed PNG bytes,
+and 1,048,576 combined decoded pixels. The configured aggregate image-cell
+budget is 1–256 cells. Count and create apply the same limits; projected cells
+and vision wrappers both count against context.
+
+Client media arrives as PNG bytes; the encoder takes one owned row-major RGB8
+buffer `width * 3` bytes wide. `decode` is the only step between them.
+
+Only 8-bit RGB and 8-bit RGBA still images decode. Grayscale, palette, 16-bit,
+other depths and APNG are refused with a static message, and a translucent pixel
+is refused rather than dropped: the pinned `mtmd` loader hands `stb_image` three
+channels, which discards alpha and changes what the remaining pixels mean. A
+later slice that needs those inputs widens the policy explicitly.
+
+Bounds apply in this order and the first four need no decode work: signature and
+IHDR layout, unknown compression/filter/interlace methods, bit depth and color
+type, `width * height` against the caller's cap, then the decoder's own budget.
+The decoder never allocates the image: this module allocates exactly
+`width * height * channels` bytes after the cap check and the library fills it.
+Its auxiliary allocations are capped by one fixed 8 MiB budget per image —
+metadata chunks, inflate windows and unfilter rows — independent of the image,
+so a hostile header cannot raise it. `Reader::finish` then walks the remaining
+chunks to a complete `IEND`; a stream truncated after its pixel data is refused
+instead of returned. Every decoder failure collapses to the single message
+`PNG data is truncated or corrupt`, so no error text carries attacker bytes.
+
+RGBA is compacted in place after every alpha byte is checked, so a translucent
+frame allocates nothing beyond the honest 4-byte-per-pixel buffer and the result
+is exactly `width * height * 3` bytes. The caller feeds `decoded.rgb`,
+`decoded.width` and `decoded.height` to `plan` or `pool.submit` unchanged.
 
 ## Kernels
 
@@ -114,13 +167,18 @@ materialized form, which is only used at fixture sizes.
 ## Errors
 
 `VisionError::Asset` (identity, metadata, tensor geometry), `Tensor` (operand
-decode), `Image` (dimensions, buffer length, token budget), `Pool` (startup or
-worker failure), `QueueFull` (no waiting slot) and `Cancelled`.
+decode), `Image` (dimensions, buffer length, token budget, PNG policy and decode
+failures), `Pool` (startup or worker failure), `QueueFull` (no waiting slot) and
+`Cancelled`. PNG failures use `Image` with one of a fixed set of static
+messages; they never echo the file's own bytes.
 
 ## Verification
 
 `cargo test --offline --locked --lib vision` covers the preprocessing, key,
-geometry and operator fixtures without any asset: the Pillow-compatible resize
+geometry and operator fixtures without any asset: the PNG policy cases (exact
+RGB bytes, opaque RGBA compaction, translucent alpha, 16-bit, grayscale, APNG,
+the pixel cap including a zero cap, an oversized header alone and truncation
+inside IDAT, between IDAT and IEND and inside IEND's CRC), the Pillow-compatible resize
 against the pinned C++ implementation (digest fixtures), the smart resize of the
 project fixture (397x277 -> 352x256, 88 tokens), the merge permutation, the
 position resize, the F16-table GELU, RoPE, softmax, attention, the cache-key
@@ -147,3 +205,13 @@ embedding gate, not by the materialized replay.
 
 See [the reference fixture](../../tools/vision-reference/README.md) for the
 pinned CPU comparison and cross-build control.
+
+## Dependencies
+
+`png` is pinned to one patch, `=0.18.1`, with default features and its pure-Rust
+inflate backend; there is no C zlib and no second image codec. Resolved added
+versions and licences: `png` 0.18.1, `bitflags` 2.13.2, `crc32fast` 1.5.6,
+`fdeflate` 0.3.7, `flate2` 1.1.11 and `miniz_oxide` 0.8.9 plus 0.9.1 (MIT OR
+Apache-2.0, with `miniz_oxide` also MIT OR Zlib OR Apache-2.0), `adler2` 2.0.1
+(0BSD OR MIT OR Apache-2.0) and `simd-adler32` 0.3.10 (MIT). `zlib-rs` 0.6.9 is
+flate2's optional backend: it is in the lockfile but not built or linked.

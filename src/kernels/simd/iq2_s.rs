@@ -40,6 +40,31 @@ const MASK2: [u8; 32] = [
     8, 16, 32, 64, 128,
 ];
 
+/// `1 + 2 * nibble` per group, as the `i16` pair `vpmaddwd` consumes: lanes
+/// 0..8 take the low nibble of the group's byte (slots 0, 1) and lanes 8..16
+/// the high nibble (slots 2, 3). One entry replaces a build of both lanes.
+static NIBBLE_SCALE: [[i16; 16]; 256] = nibble_scale();
+
+const fn nibble_scale() -> [[i16; 16]; 256] {
+    let mut table = [[0i16; 16]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let low = 1 + 2 * ((byte & 15) as i16);
+        let high = 1 + 2 * ((byte >> 4) as i16);
+        let mut lane = 0;
+        while lane < 8 {
+            table[byte][lane] = low;
+            lane += 1;
+        }
+        while lane < 16 {
+            table[byte][lane] = high;
+            lane += 1;
+        }
+        byte += 1;
+    }
+    table
+}
+
 /// Dot one complete IQ2_S row with its prepared Q8_K activation, in the scalar
 /// prepared projection's arithmetic and row order.
 ///
@@ -136,20 +161,34 @@ pub(super) unsafe fn iq2_s(weights: &[u8], input: &[u8]) -> f32 {
     acc
 }
 
-/// Dot one complete IQ2_S row in the pinned x86 lane tree (comparison only).
+/// Dot a routed IQ2_S row in the pinned x86 lane tree, not scalar row order.
 ///
-/// This is the whole-point form of `ggml_vec_dot_iq2_s_q8_K` from the `__AVX2__`
-/// branch of `ggml-cpu/arch/x86/quants.c` at `918fe468`: eight i32 partials per
-/// block, one fused `d * partial` per block into eight f32 lanes, `hsum_float_8`
-/// and the trailing `0.125`. Its integer partials are exact, so it is the pinned
-/// reference's f32 result; it is deliberately not the scalar prepared dot.
+/// This follows `ggml_vec_dot_iq2_s_q8_K` in `ggml-cpu/arch/x86/quants.c`
+/// at `918fe468`: eight exact i32 partials per block, an FMA into eight f32
+/// lanes, then `hsum_float_8` and the final `0.125`. The sign trick here also
+/// accepts a full signed byte, including -128, as a prepared quant.
 ///
 /// # Safety
 ///
 /// `avx2` and `fma` are present, and the geometry contract is [`iq2_s`]'s.
-#[cfg(test)]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn iq2_s_pinned(weights: &[u8], input: &[u8]) -> f32 {
+pub(super) unsafe fn iq2_s_expert(weights: &[u8], input: &[u8]) -> f32 {
+    // SAFETY: the caller proved AVX2/FMA and the packed extents.
+    unsafe { iq2_s_grouped::<false>(weights, input) }
+}
+
+/// The same lane tree with a BMI2 grid-index expansion and F16C scale decode.
+///
+/// # Safety
+/// AVX2, FMA, F16C and BMI2 are present, with the same extents as `iq2_s`.
+#[target_feature(enable = "avx2,fma,f16c,bmi2")]
+pub(super) unsafe fn iq2_s_expert_bmi2(weights: &[u8], input: &[u8]) -> f32 {
+    // SAFETY: the caller proved the complete ISA and packed extents.
+    unsafe { iq2_s_grouped::<true>(weights, input) }
+}
+
+#[inline(always)]
+unsafe fn iq2_s_grouped<const BMI2_F16C: bool>(weights: &[u8], input: &[u8]) -> f32 {
     use std::arch::x86_64::*;
 
     debug_assert!(weights.len().is_multiple_of(WEIGHT_BLOCK));
@@ -170,13 +209,31 @@ unsafe fn iq2_s_pinned(weights: &[u8], input: &[u8]) -> f32 {
             .zip(input.chunks_exact(PREPARED_BLOCK))
         {
             // Pinned AVX2 computes `fp16(x.d) * y.d` once per block, in f32.
-            let d = _mm256_set1_ps(half(w) * f32::from_bits(le_u32(x)));
+            let scale = if BMI2_F16C {
+                super::expert::half_f16c(w)
+            } else {
+                half(w)
+            };
+            let d = _mm256_set1_ps(scale * f32::from_bits(le_u32(x)));
             let mut sumi = _mm256_setzero_si256();
             for group in 0..GROUPS {
                 let high = w[66 + group];
+                let index = if BMI2_F16C {
+                    // Deposit four low bytes and their two-bit high fields
+                    // into independent u16s. Each index is at most 1023.
+                    let lo = w.as_ptr().add(2 + 4 * group).cast::<u32>().read_unaligned();
+                    _pdep_u64(u64::from(lo), 0x00ff_00ff_00ff_00ff)
+                        | _pdep_u64(u64::from(high), 0x0300_0300_0300_0300)
+                } else {
+                    0
+                };
                 let index = |slot: usize| {
-                    usize::from(w[2 + 4 * group + slot])
-                        | (usize::from((high >> (2 * slot)) & 3) << 8)
+                    if BMI2_F16C {
+                        ((index >> (16 * slot)) & 1023) as usize
+                    } else {
+                        usize::from(w[2 + 4 * group + slot])
+                            | (usize::from((high >> (2 * slot)) & 3) << 8)
+                    }
                 };
                 // Four 8-lane grid words in lane order: slot 0 occupies lanes 0..8.
                 let grid = _mm256_set_epi64x(
@@ -190,18 +247,24 @@ unsafe fn iq2_s_pinned(weights: &[u8], input: &[u8]) -> f32 {
                 let bits = _mm256_and_si256(_mm256_shuffle_epi8(signs, mask1), mask2);
                 let negative = _mm256_cmpeq_epi8(bits, mask2);
                 let q8 = _mm256_loadu_si256(x.as_ptr().add(4 + 32 * group).cast());
-                let q8s = _mm256_sub_epi8(_mm256_xor_si256(negative, q8), negative);
-                // Grid bytes are 8..=43, so `maddubs` pairs cannot saturate i16.
-                let dot = _mm256_maddubs_epi16(grid, q8s);
+                let q8_negative = _mm256_cmpgt_epi8(_mm256_setzero_si256(), q8);
+                let sign = _mm256_xor_si256(negative, q8_negative);
+                let signed_grid = if BMI2_F16C {
+                    _mm256_sign_epi8(grid, _mm256_or_si256(sign, _mm256_set1_epi8(1)))
+                } else {
+                    _mm256_sub_epi8(_mm256_xor_si256(sign, grid), sign)
+                };
+                // abs(-128) is 128 in the unsigned operand. A pair is bounded
+                // by 2 * 128 * 43; an i32 partial has at most 32 terms, each
+                // further scaled by <=31, and is still exact as f32.
+                let dot = _mm256_maddubs_epi16(_mm256_abs_epi8(q8), signed_grid);
                 // Scale slots: `1 + 2 * low nibble` over lanes 0..16 (slots 0,1)
-                // and `1 + 2 * high nibble` over lanes 16..32 (slots 2,3).
-                let nibbles = w[74 + group];
-                let low = _mm256_set1_epi16(1 + 2 * i16::from(nibbles & 15));
-                let high = _mm256_set1_epi16(1 + 2 * i16::from(nibbles >> 4));
-                sumi = _mm256_add_epi32(
-                    sumi,
-                    _mm256_madd_epi16(dot, _mm256_blend_epi32::<0b1111_0000>(low, high)),
-                );
+                // and `1 + 2 * high nibble` over lanes 16..32 (slots 2,3), held
+                // as the exact `i16` pair per nibble byte.
+                // This unaligned read covers one complete 32-byte table entry.
+                let scale =
+                    _mm256_loadu_si256(NIBBLE_SCALE[usize::from(w[74 + group])].as_ptr().cast());
+                sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(dot, scale));
             }
             // Pinned per-block fused scale multiply-add; integer partials are exact.
             acc = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(sumi), acc);
@@ -238,7 +301,7 @@ mod tests {
 
     fn pinned(prepared: &PreparedInput<'_>, weights: &[u8]) -> f32 {
         // Safety: as `ordered`, plus FMA.
-        unsafe { iq2_s_pinned(weights, prepared_bytes(prepared)) }
+        unsafe { iq2_s_expert(weights, prepared_bytes(prepared)) }
     }
 
     fn has_avx2() -> bool {
@@ -325,6 +388,74 @@ mod tests {
     }
 
     #[test]
+    fn expert_integer_dot_preserves_negative_128_with_weight_signs() {
+        if !has_pinned_isa() {
+            return;
+        }
+        let mut row = packed(LANES, 1);
+        row[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // weight scale 1
+        let stride = 4 + LANES + 32;
+        let mut input = vec![0u8; stride + 1];
+        let prepared = &mut input[1..]; // unaligned Q8 block
+        prepared[..4].copy_from_slice(&1.0f32.to_le_bytes());
+        for lane in [0, 7, 8, 15, 16, 31, 254, 255] {
+            prepared[4 + lane] = 128;
+            let slot = lane / 8;
+            let group = slot / 4;
+            let index = usize::from(row[2 + slot])
+                | (usize::from((row[66 + group] >> (2 * (slot % 4))) & 3) << 8);
+            let code = IQ2S_GRID[index].to_le_bytes()[lane % 8];
+            let negative = row[34 + slot] & (1 << (lane % 8)) != 0;
+            let nibble = (row[74 + group] >> (4 * ((slot % 4) / 2))) & 15;
+            let want =
+                f32::from(code) * f32::from(1 + 2 * nibble) * if negative { 16.0 } else { -16.0 };
+            // SAFETY: detected ISA and exactly one complete pair of blocks.
+            assert_eq!(unsafe { iq2_s_expert(&row, prepared) }, want, "lane {lane}");
+            prepared[4 + lane] = 0;
+        }
+    }
+
+    #[test]
+    fn nibble_scale_table_keeps_low_and_high_lane_halves() {
+        for (byte, lanes) in NIBBLE_SCALE.iter().enumerate() {
+            assert_eq!(lanes[..8], [1 + 2 * (byte as i16 & 15); 8]);
+            assert_eq!(lanes[8..], [1 + 2 * (byte as i16 >> 4); 8]);
+        }
+    }
+
+    #[test]
+    fn bmi2_grid_expansion_keeps_the_v5_row_bits() {
+        if !has_pinned_isa()
+            || !std::arch::is_x86_feature_detected!("f16c")
+            || !std::arch::is_x86_feature_detected!("bmi2")
+        {
+            return;
+        }
+        for width in [LANES, 3 * LANES, 2560] {
+            let mut weights = vec![0];
+            weights.extend(packed(width, 128));
+            let mut input = vec![0];
+            let values = activation(width);
+            let prepared = prepare_projection_input(DType::IQ2S, &values).unwrap();
+            input.extend(prepared_bytes(&prepared));
+            for block in input[1..].chunks_exact_mut(PREPARED_BLOCK) {
+                block[4] = 128;
+                block[31] = 128;
+            }
+            for row in weights[1..].chunks_exact(width / LANES * WEIGHT_BLOCK) {
+                // SAFETY: detected ISA and complete, unaligned row blocks.
+                let (want, got) = unsafe {
+                    (
+                        iq2_s_expert(row, &input[1..]),
+                        iq2_s_expert_bmi2(row, &input[1..]),
+                    )
+                };
+                assert_eq!(want.to_bits(), got.to_bits(), "width {width}");
+            }
+        }
+    }
+
+    #[test]
     fn zero_scale_and_zero_activation_are_exact_zero() {
         if !has_avx2() {
             return;
@@ -380,8 +511,15 @@ mod tests {
         }
     }
 
+    fn operator_fixture_root() -> std::path::PathBuf {
+        std::env::var_os("DAFLASH_OPCOVERAGE_ROOT")
+            .filter(|root| !root.is_empty())
+            .expect("set DAFLASH_OPCOVERAGE_ROOT to the operator-case directory")
+            .into()
+    }
+
     /// Bounded original-pack check against the pinned operator: the IQ2_S routes
-    /// that `/tmp/dev02-opcoverage` already captured (L8 routed gate and up, ten
+    /// that the operator coverage fixture captured (L8 routed gate and up, ten
     /// planes of 640 real rows) are replayed with the same activation. The
     /// ordered leaf must be bit-identical to the scalar prepared dot on every
     /// row and stay within `1e-5` relative L2 of the pinned GCC result; the
@@ -389,16 +527,13 @@ mod tests {
     /// Ignored by default because it reads that bounded fixture; a missing
     /// fixture fails instead of reporting a pass.
     #[test]
-    #[ignore = "reads the bounded /tmp/dev02-opcoverage operator fixture"]
+    #[ignore = "requires DAFLASH_OPCOVERAGE_ROOT and the bounded operator fixture"]
     fn matches_pinned_reference_rows() {
-        use std::path::PathBuf;
         assert!(has_avx2(), "IQ2_S fixture requires AVX2");
         let compare_pinned = has_pinned_isa();
         let entries_before = simd_entries();
         let mut cases_seen = [false; 2];
-        let root = PathBuf::from(
-            std::env::var("DAFLASH_OPCOVERAGE_ROOT").unwrap_or("/tmp/dev02-opcoverage".into()),
-        );
+        let root = operator_fixture_root();
         let cases = std::fs::read_to_string(root.join("cases.tsv"))
             .unwrap_or_else(|error| panic!("{}: {error}", root.display()));
         let floats = |name: String| -> Vec<f32> {
@@ -494,9 +629,7 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
         assert!(has_avx2(), "IQ2_S timing requires AVX2");
-        let root = std::path::PathBuf::from(
-            std::env::var("DAFLASH_OPCOVERAGE_ROOT").unwrap_or("/tmp/dev02-opcoverage".into()),
-        );
+        let root = operator_fixture_root();
         let mut status: libc::cpu_set_t = unsafe { std::mem::zeroed() };
         // Safety: `status` is a valid, writable cpu_set_t.
         assert_eq!(

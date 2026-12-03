@@ -7,8 +7,10 @@
 //! one committed default output allowance.
 
 use super::BoundChat;
+use super::models::ModelRoutes;
 use super::panel::{PanelConfig, PanelServer, PanelStatus};
 use crate::config::{ApplyStore, DEFAULT_MAX_TOKENS, MAX_CONTEXT, StartupOptions};
+use crate::profiles::LoopedAdapterPolicy;
 use crate::request::ChatEngine;
 use crate::serving::DEFAULT_STATE_BUDGET_MIB;
 use crate::slots::DEFAULT_SLOT_CAP;
@@ -30,13 +32,14 @@ pub struct CliSettings {
 
 /// The merged, validated startup values one boot uses. Context has no default:
 /// a release has no model identity that would justify one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveSettings {
     context_limit: usize,
     slot_limit: usize,
     state_budget_mib: usize,
     revision: u64,
     default_max_tokens: usize,
+    looped: Option<LoopedAdapterPolicy>,
 }
 
 impl EffectiveSettings {
@@ -72,6 +75,9 @@ impl EffectiveSettings {
             revision: config.map_or(0, StartupOptions::revision),
             default_max_tokens: config
                 .map_or(DEFAULT_MAX_TOKENS, StartupOptions::default_max_tokens),
+            looped: config
+                .and_then(StartupOptions::looped_adapter)
+                .map(|config| config.policy().clone()),
         })
     }
 
@@ -102,6 +108,7 @@ impl EffectiveSettings {
 pub(super) struct WireDefaults {
     startup_cap: usize,
     store: Option<ApplyStore>,
+    pub(super) models: Arc<ModelRoutes>,
 }
 
 impl Default for WireDefaults {
@@ -109,6 +116,7 @@ impl Default for WireDefaults {
         Self {
             startup_cap: DEFAULT_MAX_TOKENS,
             store: None,
+            models: Arc::new(ModelRoutes::new(MAX_CONTEXT, None)),
         }
     }
 }
@@ -146,6 +154,10 @@ impl Boot {
         let mut defaults = WireDefaults {
             startup_cap: settings.default_max_tokens,
             store: None,
+            models: Arc::new(ModelRoutes::new(
+                settings.context_limit(),
+                settings.looped.clone(),
+            )),
         };
         let panel = match panel {
             Some(panel) => {
@@ -161,6 +173,7 @@ impl Boot {
                             slot_limit: settings.slot_limit(),
                             state_budget_mib: settings.state_budget_mib(),
                             default_max_tokens: settings.default_max_tokens,
+                            models: Arc::clone(&defaults.models),
                         },
                         defaults.store.clone(),
                         Arc::clone(&engine),

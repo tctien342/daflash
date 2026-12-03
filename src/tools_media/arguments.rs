@@ -1,9 +1,8 @@
 //! The fixture's strict JSON-object argument grammar.
 use super::Rejection;
+use super::execution::MAX_ARGUMENT_BYTES;
 use super::text::{Bounds, Collector};
 use sha2::{Digest, Sha256};
-
-pub(super) const MAX_ARGUMENT_BYTES: usize = 4096;
 
 pub(super) struct Arguments {
     text: Collector,

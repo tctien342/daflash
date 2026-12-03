@@ -38,6 +38,7 @@ impl QsaState {
             values: copy.buffer(&self.values)?,
             pooled: copy.buffer(&self.pooled)?,
             tail: copy.buffer(&self.tail)?,
+            tail_first: None,
         })
     }
 }

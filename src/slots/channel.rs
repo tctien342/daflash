@@ -2,10 +2,10 @@
 use std::collections::VecDeque;
 use std::mem;
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
-use super::{SlotCancelled, SlotEvent};
+use super::{SlotCancelled, SlotEvent, SlotWake, TryPublishError};
 
 #[cfg(test)]
 #[path = "grant_witness.rs"]
@@ -14,7 +14,7 @@ mod grant_witness;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Owner {
     pub slot: usize,
-    epoch: u64,
+    pub(super) epoch: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -36,13 +36,29 @@ struct State<D, E> {
     done: bool,
     step_sequence: u64,
     in_flight: Option<u64>,
+    /// The ticket in flight belongs to a `SlotGrant`, which alone may retire it.
+    granted: bool,
+    /// The wake of the claim that installed it; a drained slot keeps none.
+    wake: Option<Arc<SlotWake>>,
     queue: VecDeque<SlotEvent<D, E>>,
     delivery: Option<Delivery>,
 }
 
 impl<D, E> State<D, E> {
     fn occupied(&self) -> bool {
-        self.attached || !self.done
+        // A grant outlives the writer that requested it, so an admitted epoch
+        // cannot be reclaimed while its granted CPU graph is still running.
+        self.attached || !self.done || self.granted
+    }
+
+    /// Detach this epoch's wake once the channel drains, so the next claim
+    /// installs its own. The returned wake is notified after the guard drops.
+    fn drain_wake(&mut self) -> Option<Arc<SlotWake>> {
+        let wake = self.wake.clone();
+        if !self.occupied() {
+            self.wake = None;
+        }
+        wake
     }
 
     fn active(&self, owner: Owner) -> bool {
@@ -72,6 +88,8 @@ impl<D, E> Channel<D, E> {
                 done: true,
                 step_sequence: 0,
                 in_flight: None,
+                granted: false,
+                wake: None,
                 queue: VecDeque::new(),
                 delivery: None,
             }),
@@ -115,6 +133,25 @@ impl<D, E> Channel<D, E> {
         Some(s.owner)
     }
 
+    /// Bind one claim epoch to its claimant's wake. Only the epoch that owns
+    /// the channel can be armed, and a later claim replaces the binding.
+    pub(super) fn arm_wake(&self, owner: Owner, wake: Arc<SlotWake>) {
+        let mut s = self.state.lock().unwrap();
+        if s.active(owner) {
+            s.wake = Some(wake);
+        }
+    }
+
+    pub(super) fn is_active(&self, owner: Owner) -> bool {
+        self.state.lock().unwrap().active(owner)
+    }
+
+    /// The granted ticket is still the reservation in flight under its epoch.
+    pub(super) fn step_active(&self, step: Step) -> bool {
+        let s = self.state.lock().unwrap();
+        s.owner == step.owner && s.in_flight == Some(step.sequence) && s.active(step.owner)
+    }
+
     fn wait_for_credit(&self, owner: Owner) -> Result<MutexGuard<'_, State<D, E>>, SlotCancelled> {
         let s = self
             .changed
@@ -138,7 +175,92 @@ impl<D, E> Channel<D, E> {
         s.step_sequence = s.step_sequence.checked_add(1).ok_or(SlotCancelled)?;
         let sequence = s.step_sequence;
         s.in_flight = Some(sequence);
+        s.granted = false;
         Ok(Step { owner, sequence })
+    }
+
+    /// Reserve one checked ticket without waiting for credit. `None` means the
+    /// channel has no free credit or already has a ticket in flight; the caller
+    /// leaves the slot untouched and rechecks after its own wake.
+    pub(super) fn try_reserve(&self, owner: Owner) -> Result<Option<Step>, SlotCancelled> {
+        let mut s = self.state.lock().unwrap();
+        if !s.active(owner) {
+            return Err(SlotCancelled);
+        }
+        if s.used_credit() == self.cap || s.in_flight.is_some() {
+            return Ok(None);
+        }
+        s.step_sequence = s.step_sequence.checked_add(1).ok_or(SlotCancelled)?;
+        let sequence = s.step_sequence;
+        s.in_flight = Some(sequence);
+        s.granted = true;
+        Ok(Some(Step { owner, sequence }))
+    }
+
+    /// Retire a granted ticket and, when `delta` is given, queue it under the
+    /// same lock so no other publication can interleave. Never waits for credit:
+    /// the ticket retires even when the delta comes back to the caller.
+    pub(super) fn finish(&self, step: Step, delta: Option<D>) -> Result<(), TryPublishError<D, E>> {
+        let mut s = self.state.lock().unwrap();
+        // A reused slot belongs to another epoch: retire nothing here.
+        if s.owner != step.owner || !s.granted || s.in_flight != Some(step.sequence) {
+            return Err(TryPublishError::Closed);
+        }
+        s.in_flight = None;
+        s.granted = false;
+        // Cancellation already discarded queued output; the ticket still retires
+        // and this late delta stays the caller's.
+        let outcome = if !s.active(step.owner) {
+            Err(TryPublishError::Closed)
+        } else {
+            match delta {
+                Some(delta) if s.used_credit() < self.cap => {
+                    s.queue.push_back(SlotEvent::Delta(delta));
+                    Ok(())
+                }
+                Some(delta) => Err(TryPublishError::NoCredit(SlotEvent::Delta(delta))),
+                None => Ok(()),
+            }
+        };
+        let wake = s.drain_wake();
+        #[cfg(test)]
+        let reusable = !s.occupied();
+        drop(s);
+        self.changed.notify_all();
+        if let Some(wake) = wake {
+            wake.notify();
+        }
+        #[cfg(test)]
+        self.publish_reusable(reusable);
+        outcome
+    }
+
+    /// Publish one already-decided event without waiting for credit. The error
+    /// keeps the event, so a full channel can be retried after its wake.
+    pub(super) fn try_publish(
+        &self,
+        owner: Owner,
+        event: SlotEvent<D, E>,
+    ) -> Result<(), TryPublishError<D, E>> {
+        let mut s = self.state.lock().unwrap();
+        if !s.active(owner) || s.in_flight.is_some() {
+            return Err(TryPublishError::Closed);
+        }
+        if s.used_credit() == self.cap {
+            return Err(TryPublishError::NoCredit(event));
+        }
+        if matches!(event, SlotEvent::End(_)) {
+            // The job has returned and no more CPU work can be issued.
+            s.done = true;
+        }
+        s.queue.push_back(event);
+        let wake = s.drain_wake();
+        drop(s);
+        self.changed.notify_all();
+        if let Some(wake) = wake {
+            wake.notify();
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -167,7 +289,8 @@ impl<D, E> Channel<D, E> {
 
     pub(super) fn complete(&self, step: Step) -> Result<(), SlotCancelled> {
         let mut s = self.state.lock().unwrap();
-        if s.owner != step.owner || s.in_flight != Some(step.sequence) {
+        // A granted ticket is retired only by its own `SlotGrant`.
+        if s.owner != step.owner || s.granted || s.in_flight != Some(step.sequence) {
             return Err(SlotCancelled);
         }
         // Even a canceled completion retires its own reservation. It must
@@ -202,15 +325,24 @@ impl<D, E> Channel<D, E> {
     pub(super) fn worker_done(&self, owner: Owner) {
         let mut s = self.state.lock().unwrap();
         if s.owner == owner {
-            // On unwind the synchronous operation is no longer executing.
             #[cfg(test)]
             let was_occupied = s.occupied();
-            s.in_flight = None;
+            // On unwind the synchronous operation is no longer executing. A
+            // granted ticket still belongs to its `SlotGrant`: the epoch stays
+            // occupied until that guard retires it, even though this writer can
+            // issue no further work.
+            if !s.granted {
+                s.in_flight = None;
+            }
             s.done = true;
             #[cfg(test)]
             let reusable = was_occupied && !s.occupied();
+            let wake = s.drain_wake();
             drop(s);
             self.changed.notify_all();
+            if let Some(wake) = wake {
+                wake.notify();
+            }
             #[cfg(test)]
             self.publish_reusable(reusable);
         }
@@ -244,10 +376,14 @@ impl<D, E> Channel<D, E> {
                 // Panic or early exit: no terminal receipt to acknowledge.
                 s.attached = false;
                 #[cfg(test)]
-                {
-                    drop(s);
-                    self.publish_reusable(true);
+                let reusable = !s.occupied();
+                let wake = s.drain_wake();
+                drop(s);
+                if let Some(wake) = wake {
+                    wake.notify();
                 }
+                #[cfg(test)]
+                self.publish_reusable(reusable);
                 return Err(RecvTimeoutError::Disconnected);
             }
         }
@@ -267,8 +403,12 @@ impl<D, E> Channel<D, E> {
         }
         #[cfg(test)]
         let reusable = !s.occupied();
+        let wake = s.drain_wake();
         drop(s);
         self.changed.notify_all();
+        if let Some(wake) = wake {
+            wake.notify();
+        }
         #[cfg(test)]
         self.publish_reusable(reusable);
     }
@@ -281,10 +421,14 @@ impl<D, E> Channel<D, E> {
             let discarded = mem::take(&mut s.queue);
             #[cfg(test)]
             let reusable = !s.occupied();
+            let wake = s.drain_wake();
             // Wake and drop payloads outside the lock.
             drop(s);
             self.changed.notify_all();
             drop(discarded);
+            if let Some(wake) = wake {
+                wake.notify();
+            }
             #[cfg(test)]
             self.publish_reusable(reusable);
         }

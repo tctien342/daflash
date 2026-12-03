@@ -23,8 +23,13 @@ pub(super) trait Delivery {
         reason: FinishReason,
         completion_tokens: usize,
     ) -> io::Result<()>;
-    /// Publish a failure. After SSE headers this is the binding's error frame.
-    fn fail(self, conn: &mut Connection<'_>, error: &HttpError) -> io::Result<()>;
+    /// Publish a failure, with usage only when the engine has a validated count.
+    fn fail(
+        self,
+        conn: &mut Connection<'_>,
+        error: &HttpError,
+        completion_tokens: Option<usize>,
+    ) -> io::Result<()>;
 }
 
 /// Receive committed events until one terminal, enforcing the shared text bound,
@@ -52,6 +57,7 @@ pub(super) fn pump(
                     "engine did not finish within the generation deadline",
                     "generation_timeout",
                 ),
+                None,
             );
         }
         let event = match events.recv_timeout(time_left.min(POLL)) {
@@ -66,6 +72,7 @@ pub(super) fn pump(
                         "engine closed without a terminal event",
                         "missing_terminal",
                     ),
+                    None,
                 );
             }
         };
@@ -84,13 +91,34 @@ pub(super) fn pump(
                             "engine output exceeds the 8 MiB wire limit",
                             "output_too_large",
                         ),
+                        None,
                     );
                 }
                 delivery.delta(conn, delta)?;
                 events.ack();
             }
             SlotEvent::End(ChatEnd::Failed(message)) => {
-                delivery.fail(conn, &HttpError::new(500, message, "generation_failed"))?;
+                delivery.fail(
+                    conn,
+                    &HttpError::new(500, message, "generation_failed"),
+                    None,
+                )?;
+                events.ack();
+                return Ok(());
+            }
+            SlotEvent::End(ChatEnd::FailedWithUsage {
+                message,
+                completion_tokens,
+            }) => {
+                if completion_tokens > max_tokens || (bytes > 0 && completion_tokens == 0) {
+                    delivery.fail(conn, &invalid_usage(), None)?;
+                } else {
+                    delivery.fail(
+                        conn,
+                        &HttpError::new(500, message, "generation_failed"),
+                        Some(completion_tokens),
+                    )?;
+                }
                 events.ack();
                 return Ok(());
             }
@@ -104,7 +132,7 @@ pub(super) fn pump(
                 };
                 if !count_matches_finish || (bytes > 0 && completion_tokens == 0) {
                     drop(events);
-                    return delivery.fail(conn, &invalid_usage());
+                    return delivery.fail(conn, &invalid_usage(), None);
                 }
                 // Hold the slot through the terminal frame: a reused slot must
                 // not publish anything this client could still see.

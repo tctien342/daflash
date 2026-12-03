@@ -256,6 +256,15 @@ test("the status line names the redacted effective configuration", () => {
   assert.equal(model.describe({}), "");
 });
 
+test("the operator view distinguishes configured passes from loaded models", () => {
+  assert.match(model.describe({ looped_adapters: [] }), /none configured/);
+  assert.equal(model.describe({ looped_adapters: [{
+    model: "local-test", configured: true, loaded: false,
+    qualified_passes: [1, 3], aliases: ["local-test:looped:t1", "local-test:looped:t3"],
+    path: "/private/overlay", sha256: "not-shown", base_revision: "not-shown"
+  }] }), "local-test looped: configured, not loaded; qualified passes: 1, 3; aliases: local-test:looped:t1, local-test:looped:t3");
+});
+
 test("one lifetime: the handshake, then one statistics poll in flight", async () => {
   const timers = clock();
   const network = transport();

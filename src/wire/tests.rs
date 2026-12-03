@@ -20,6 +20,8 @@ use std::time::{Duration, Instant};
 
 #[path = "api_matrix_tests.rs"]
 mod api_matrix;
+#[path = "image_route_tests.rs"]
+mod image_route;
 
 const WAIT: Duration = Duration::from_secs(3);
 const FIXTURE_PROMPT_TOKENS: usize = 54;
@@ -486,7 +488,7 @@ fn rejects_unsupported_fields_and_http_before_admission() {
             405,
         ),
         (
-            raw.replace("POST /v1/chat/completions", "GET /v1/models"),
+            raw.replace("POST /v1/chat/completions", "GET /v1/models/unknown"),
             404,
         ),
         (raw.replace("Content-Length:", "X-Length:"), 411),
@@ -1979,6 +1981,135 @@ impl Binding {
     }
 }
 
+#[test]
+fn mini_answer_markers_are_text_and_refused_private_frames_end_each_stream() {
+    // Use a valid batch after thinking: no new journal means it never ran.
+    // In thinking the same bytes are private and the missing close refuses it.
+    const FRAME_BODY: &str = concat!(
+        "\n<function=engine_mini_batch>\n<parameter=items>\n",
+        r#"[{"id":1,"tool":"calculator","arguments":{"expression":"137*241"}}]"#,
+        "\n</parameter>\n</function>\n",
+    );
+    let journal = std::env::temp_dir().join(format!("daflash-mini-wire-{}", std::process::id()));
+    std::fs::create_dir(&journal).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(journal.clone());
+    let expected = format!("<tool_call>{FRAME_BODY}</tool_call> answer");
+    for binding in [Binding::Chat, Binding::Messages, Binding::Responses] {
+        for after_thinking in [true, false] {
+            let engine = Arc::new(FixtureEngine::one_credit());
+            let dir = journal.clone();
+            engine.job(move |slot| {
+                crate::serving::script_mini_for_wire(slot, dir, after_thinking, FRAME_BODY)
+            });
+            let server = Fixture::new(engine);
+            let mut body = binding.body("Hello?", 256);
+            body["stream"] = json!(true);
+            if matches!(binding, Binding::Chat) {
+                body["stream_options"] = json!({"include_usage": true});
+            }
+            let response = server.raw(&binding.request("", &body));
+            let (_, payload) = split(&response, 200);
+            // Reduced tokenizer: one token per ordinary byte, one per control.
+            let count = if after_thinking {
+                12 + FRAME_BODY.len() + " answer".len()
+            } else {
+                9
+            };
+            assert!(!payload.contains("33017"));
+            if !after_thinking {
+                assert!(!payload.contains("137*241") && !payload.contains("<tool_call>"));
+            }
+            match binding {
+                Binding::Chat => {
+                    let mut frames = sse(payload);
+                    if after_thinking {
+                        assert_eq!(frames.pop(), Some("[DONE]"));
+                    }
+                    let frames: Vec<Value> = frames
+                        .into_iter()
+                        .map(|value| serde_json::from_str(value).unwrap())
+                        .collect();
+                    let terminal = frames.last().unwrap();
+                    assert_eq!(terminal["usage"]["completion_tokens"], count);
+                    assert_eq!(terminal["usage"]["prompt_tokens"], FIXTURE_PROMPT_TOKENS);
+                    let content: String = frames
+                        .iter()
+                        .filter_map(|v| v["choices"][0]["delta"]["content"].as_str())
+                        .collect();
+                    assert!(!payload.contains("\"tool_calls\""));
+                    if after_thinking {
+                        assert_eq!(content, expected);
+                        assert_eq!(
+                            frames[frames.len() - 2]["choices"][0]["finish_reason"],
+                            "stop"
+                        );
+                        assert!(!payload.contains("\"error\""));
+                    } else {
+                        assert_eq!(terminal["error"]["code"], "generation_failed");
+                        assert!(content.is_empty());
+                        assert!(
+                            !payload.contains("[DONE]")
+                                && !payload.contains("\"finish_reason\":\"stop\"")
+                        );
+                    }
+                }
+                Binding::Messages => {
+                    let events = named_sse(payload);
+                    let (event, terminal) = events.last().unwrap();
+                    let content: String = events
+                        .iter()
+                        .filter(|(name, _)| name == "content_block_delta")
+                        .filter_map(|(_, v)| v["delta"]["text"].as_str())
+                        .collect();
+                    if after_thinking {
+                        assert_eq!(event, "message_stop");
+                        assert_eq!(content, expected);
+                        assert_eq!(events[events.len() - 2].1["usage"]["output_tokens"], count);
+                        assert!(!payload.contains("event: error"));
+                    } else {
+                        assert_eq!(event, "error");
+                        assert_eq!(terminal["error"]["type"], "api_error");
+                        assert_eq!(terminal["usage"]["output_tokens"], count);
+                        assert_eq!(terminal["usage"]["input_tokens"], FIXTURE_PROMPT_TOKENS);
+                        assert!(content.is_empty());
+                        assert!(!payload.contains("event: message_stop"));
+                    }
+                }
+                Binding::Responses => {
+                    let events = named_sse(payload);
+                    let (event, terminal) = events.last().unwrap();
+                    assert_eq!(terminal["response"]["usage"]["output_tokens"], count);
+                    assert_eq!(
+                        terminal["response"]["usage"]["input_tokens"],
+                        FIXTURE_PROMPT_TOKENS
+                    );
+                    if after_thinking {
+                        assert_eq!(event, "response.completed");
+                        assert_eq!(
+                            terminal["response"]["output"][1]["content"][0]["text"],
+                            expected
+                        );
+                        assert!(!payload.contains("event: response.failed"));
+                    } else {
+                        assert_eq!(event, "response.failed");
+                        assert_eq!(terminal["response"]["error"]["code"], "server_error");
+                        assert_eq!(terminal["response"]["output"].as_array().unwrap().len(), 1);
+                        assert!(!payload.contains("event: response.completed"));
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
+        }
+    }
+}
+
 /// The binding's own 400 envelope: the OpenAI-shaped routes carry a code, the
 /// Anthropic-shaped ones a type.
 fn assert_invalid(binding: Binding, error: &Value) {
@@ -2177,7 +2308,7 @@ fn recognized_routes_fix_one_request_id_per_request() {
     }
     // An unrecognized path is not an inference request and fixes no identifier.
     let server = Fixture::new(Arc::new(FixtureEngine::default()));
-    let raw = "POST /v1/models HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
+    let raw = "POST /v1/models/unknown HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}";
     let response = server.raw(raw);
     let (head, _) = split(&response, 404);
     assert_eq!(request_id(head), None, "{head}");

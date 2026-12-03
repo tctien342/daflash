@@ -442,6 +442,23 @@ var daflashPanelModel = (function () {
     if (typeof effective["scheduler.state_budget_mib"] === "number") {
       parts.push("state budget " + integer(effective["scheduler.state_budget_mib"]) + " MiB");
     }
+    if (Array.isArray(payload.looped_adapters)) {
+      if (payload.looped_adapters.length === 0) parts.push("looped adapters: none configured");
+      payload.looped_adapters.forEach(function (adapter) {
+        if (!isObject(adapter) || adapter.configured !== true || typeof adapter.model !== "string") return;
+        var qualified = Array.isArray(adapter.qualified_passes)
+          ? adapter.qualified_passes.filter(function (n) { return Number.isSafeInteger(n) && n > 0; })
+          : [];
+        var aliases = Array.isArray(adapter.aliases)
+          ? adapter.aliases.filter(function (alias) { return typeof alias === "string"; })
+          : [];
+        parts.push(
+          adapter.model + " looped: configured, " + (adapter.loaded === true ? "loaded" : "not loaded") +
+          "; qualified passes: " + (qualified.join(", ") || "none") +
+          "; aliases: " + (aliases.join(", ") || "none")
+        );
+      });
+    }
     if (typeof payload.ui_sha256 === "string") parts.push("ui sha256 " + payload.ui_sha256);
     return parts.join(" · ");
   }

@@ -1,5 +1,7 @@
 # Internal speculative verifier
 
+**Contracts:** [decode](../../modules/decode/README.md) (DEC-01 to DEC-06). This page describes the implementation; the contracts above are the specification.
+
 **Contracts:** DEC-02 (target-row consumer), DEC-03, DEC-05 (candidate isolation), PRO-04 (window boundary).
 
 [`verify_greedy`](mod.rs) and [`verify_sampled`](mod.rs) take read-only rows in vocabulary order. Row `i` is the target decision **before** consuming proposed token `i`, conditional on the preceding draft IDs. The bonus row is conditional on the entire draft. The caller must align each row with the correct prefix, model, sampler, grammar and phase. This module does not run the model, prepare batches, or verify row provenance.

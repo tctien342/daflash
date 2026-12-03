@@ -12,6 +12,8 @@ use super::{
 #[cfg(test)]
 use crate::scheduler::CpuByteBudget;
 
+pub(super) mod media;
+
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]

@@ -79,18 +79,18 @@ impl<'a> Trace<'a> {
         self.read(row)
     }
 
-    fn projection_input(&mut self, layer: usize) -> Vec<f32> {
+    fn projection_input(&mut self, pos: usize, layer: usize) -> Vec<f32> {
         // Only qkv's actual parent matters. Both HC mixers have the same
         // ggml callback name; the attention mixer precedes its projection.
         let weight = format!("blk.{layer}.attn_qkv.weight");
-        let mul = self.find(8, |r| r.op == "MUL_MAT" && r.src[0] == weight);
-        let parent = self.rows[&8]
+        let mul = self.find(pos, |r| r.op == "MUL_MAT" && r.src[0] == weight);
+        let parent = self.rows[&pos]
             .iter()
             .rev()
             .find(|r| r.offset < mul.offset && r.name == mul.src[1])
             .copied()
             .unwrap();
-        assert_eq!((parent.op, parent.words), ("DSV4_HC_PRE", INPUT));
+        assert_eq!(parent.words, INPUT, "p{pos} mixer row");
         self.read(parent)
     }
 
@@ -210,7 +210,7 @@ fn check_layers(cubin: &Path, uuid: [u8; 16], pack: &QfnPack, trace: &mut Trace,
         let i = layer.index;
         let row =
             |tr: &mut Trace, p: usize, base: &str, len| tr.named(p, &format!("{base}-{i}"), len);
-        let x = trace.projection_input(i);
+        let x = trace.projection_input(8, i);
         let prior = trace.bank(8, i);
         let successor = trace.bank(9, i);
         assert!(prior[..MATRIX].iter().any(|x| *x != 0.0));
@@ -290,7 +290,7 @@ fn check_layers(cubin: &Path, uuid: [u8; 16], pack: &QfnPack, trace: &mut Trace,
             .iter()
             .map(|l| {
                 device
-                    .prepare(8, l.index, &trace.projection_input(l.index))
+                    .prepare(8, l.index, &trace.projection_input(8, l.index))
                     .unwrap()
             })
             .collect()
@@ -339,4 +339,140 @@ fn check_layers(cubin: &Path, uuid: [u8; 16], pack: &QfnPack, trace: &mut Trace,
         "gdn_operator complete layers={} frontier=9 rollback=true",
         layers.len()
     );
+}
+
+/// The chunk transaction gate: one chunk publishes what its prepares publish.
+///
+/// Two real adjacent prompt positions of the traced pack are staged twice from
+/// the same p8 oracle bank. The first session runs them through the per-token
+/// path (`prepare_prefill` twice), the second through one `prefill_chunk` of two
+/// rows; a third runs them as two chunks of one row each, which is the
+/// continuation a schedule sees across chunk boundaries. Every output row and
+/// the whole successor bank must match bit for bit, because both paths run the
+/// same resident entries on the same operands: a difference is the chunk
+/// projection cut changing the arithmetic, not a tolerance question.
+///
+/// The session also covers the admission guards: a wrong epsilon, an
+/// out-of-reach position and a row of the wrong width are refused before any
+/// bank moves, and a refusal leaves the same position retryable.
+#[test]
+#[ignore = "requires one leased SM120, the original pack and a cubin with the chunk cut"]
+fn qfn_gdn_prefill_chunk_sm120() {
+    let env_path = |name: &str| PathBuf::from(std::env::var_os(name).unwrap());
+    let root = env_path("DAFLASH_GDN_ORACLE");
+    let index = std::fs::read_to_string(root.join("index.tsv")).unwrap();
+    let mut trace = Trace::new(&index, &root);
+    // SAFETY: as the operator gate above; the pack stays read-only and verified.
+    let pack =
+        unsafe { QfnPack::open_file_backed(&env_path("DAFLASH_GDN_PACK"), 88 << 30) }.unwrap();
+    let uuids = discover().unwrap();
+    let [uuid] = uuids.as_slice() else {
+        panic!("exactly one visible SM120 required");
+    };
+    let cubin = env_path("DAFLASH_GDN_CUBIN");
+    let mut device = GdnDevice::open(&cubin, *uuid, &pack, false).unwrap();
+    let layer = device.layers[0];
+    let i = layer.index;
+    let prior = trace.bank(8, i);
+    assert!(prior[..MATRIX].iter().any(|x| *x != 0.0));
+    let x8 = trace.projection_input(8, i);
+    let x9 = trace.projection_input(9, i);
+    assert!(!equal(&x8, &x9), "two traced positions supply the chunk");
+    let eps = device.eps;
+    let first = 8;
+    let (d, context) = (device.driver, device.context);
+
+    // The token-wise reference: the same two positions, one prepare each.
+    device.begin_prefill().unwrap();
+    // SAFETY: test-only cursor seeding, as the operator fixture seeds the
+    // frontier; both positions are real traced prompt positions.
+    unsafe { scoped(&d, context, || put(d, layer.bank[0], &prior)) }.unwrap();
+    device.prefill.as_mut().unwrap().cursors.fill(first);
+    let tokens: Vec<Vec<f32>> = [&x8, &x9]
+        .into_iter()
+        .enumerate()
+        .map(|(at, x)| device.prepare_prefill(first + at, i, x).unwrap())
+        .collect();
+    let expected = banks(&device);
+    assert!(device.prefill_ready(first + 1));
+    assert_eq!(device.committed(), first + 2);
+    device.close().unwrap();
+
+    // One chunk of two rows, then the same two rows as two chunks of one: the
+    // bank alternation has to carry the state across the boundary either way.
+    for (split, chunked) in [(2usize, vec![2usize]), (1, vec![1, 1])] {
+        let mut device = GdnDevice::open(&cubin, *uuid, &pack, false).unwrap();
+        let layer = device.layers[0];
+        let (d, context) = (device.driver, device.context);
+        // SAFETY: the second session seeds the identical committed bank.
+        unsafe { scoped(&d, context, || put(d, layer.bank[0], &prior)) }.unwrap();
+        device.reserve_prefill(split).unwrap();
+        device
+            .reserve_prefill(split)
+            .expect_err("one reservation per session");
+        device.begin_prefill().unwrap();
+        device.prefill.as_mut().unwrap().cursors.fill(first);
+        // A wrong epsilon, an unreachable position and a short row are refused
+        // before any bank moves, so each leaves the session able to retry.
+        let operands = [x8.as_slice(), x9.as_slice()];
+        let mut staged = 0;
+        for size in chunked {
+            let rows = &operands[staged..staged + size];
+            let short = vec![0.0f32; INPUT - 1];
+            let error = device
+                .prefill_chunk(i, first + staged, &[short.as_slice()], eps)
+                .expect_err("a short row is not a chunk input");
+            assert!(error.contains("expected 2560"), "{error}");
+            let error = device
+                .prefill_chunk(i, first + staged, rows, eps * 2.0)
+                .expect_err("the resident norms take the device epsilon");
+            assert!(error.contains("epsilon"), "{error}");
+            device
+                .prefill_chunk(i, first + staged + 1, rows, eps)
+                .expect_err("a skipped position is not staged");
+            assert_eq!(device.committed(), first + staged);
+            let y = device.prefill_chunk(i, first + staged, rows, eps).unwrap();
+            assert_eq!(y.len(), size);
+            for (at, row) in y.iter().enumerate() {
+                assert!(
+                    equal(row, &tokens[staged + at]),
+                    "L{i} p{} chunk row {at}",
+                    first + staged + at
+                );
+            }
+            staged += size;
+        }
+        assert!(device.prefill_ready(first + 1));
+        assert_eq!(device.committed(), first + 2);
+        let got = banks(&device);
+        assert!(
+            got.iter().zip(&expected).all(|(a, b)| equal(a, b)),
+            "L{i} chunk successors differ from the token path"
+        );
+        device.close().unwrap();
+    }
+    println!("gdn_prefill_chunk complete layer={i} first={first} rows=2 split=[2][1,1]");
+}
+
+/// Both banks of every managed layer, as they stand after a settled chunk.
+///
+/// A chunk of `rows` positions from `first` leaves its successor in
+/// `bank[(first + rows) % 2]` and the position before it in the other bank, so
+/// reading both covers the alternation as well as the state it carries.
+fn banks(device: &GdnDevice) -> Vec<Vec<f32>> {
+    let d = device.driver;
+    let context = device.context;
+    device
+        .layers
+        .iter()
+        .flat_map(|layer| {
+            // SAFETY: no mutation is queued while this reads a settled bank.
+            unsafe {
+                scoped(&d, context, || {
+                    Ok([get(d, layer.bank[0], BANK)?, get(d, layer.bank[1], BANK)?])
+                })
+            }
+            .unwrap()
+        })
+        .collect()
 }

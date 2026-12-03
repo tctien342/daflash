@@ -54,8 +54,11 @@ evidence column is the cell-to-test crosswalk.
 | `POST /v1/responses/input_tokens` | OpenAI input-token count | none |
 
 `GET /healthz` and `GET /v1/engine/stats` are local probes with their own contracts, not model-surface
-cells. `/v1/models` is not served: the loopback fixture gets `404` with no inference request ID
-(`wire::tests::recognized_routes_fix_one_request_id_per_request`).
+cells. Body-free `GET /v1/models` has no inference request ID and returns `200` with
+`{"object":"list","data":[...]}`. Each entry has `id`, `object:"model"`, `created` and `owned_by`.
+Only a loaded overlay and a qualified pass count can make a looped alias discoverable. With or
+without adapter metadata, this slice lists only the base model. See
+[`wire::panel_tests::models_discovery_excludes_unloaded_adapters_but_panel_shows_qualified_selectors`](../../src/wire/panel_tests.rs).
 
 ## Chat: `POST /v1/chat/completions`
 
@@ -70,7 +73,7 @@ The route has no version selector.
 | `model` missing, non-string, blank or over 256 bytes | rejected | `400 invalid_request_error`/`invalid_request`; `model must be a string` or `model must be nonblank and at most 256 bytes` | `wire::tests::api_matrix::chat_schema_cells_carry_static_messages` |
 | `messages` as `[user]` or `[system, user]` | supported | decoded into the shared renderer | `wire::tests::chat_sse_first_committed_deltas_finish_usage_done_match_nonstream`, `wire::tests::api_matrix::chat_system_and_user_reach_the_renderer` |
 | Invalid `messages` on the text path | rejected | `messages must contain one user, optionally preceded by one system message`; `only [user] or [system, user] is supported`; `each message must be an object`; `role must be a string` | `wire::tests::api_matrix::chat_schema_cells_carry_static_messages` |
-| `message.content` | supported only as a string | a content array (image part) is `400`: `content must be a string` | `wire::tests::api_matrix::chat_ignores_unread_headers_and_rejects_unsupported_fields_and_media` |
+| `message.content` | string, or ordered text and inline PNG parts on the opt-in route | image content requires a single user turn, optionally preceded by a system string | `wire::tests::image_route::image_chat_and_messages_use_typed_hooks_and_expanded_usage` |
 | `message.name` and other members | rejected | `unsupported message field "name"` | `wire::tests::api_matrix::chat_schema_cells_carry_static_messages` |
 | `max_tokens` or `max_completion_tokens` | supported, 1–4096 | at most one: both is `use only one of max_tokens and max_completion_tokens`; out of range is `the output token limit must be an integer from 1 to 4096` | `wire::tests::chat_sse_first_committed_deltas_finish_usage_done_match_nonstream`, `wire::tests::api_matrix::chat_system_and_user_reach_the_renderer`, `wire::tests::api_matrix::chat_schema_cells_carry_static_messages` |
 | `temperature` | supported only `0` | any other value is `400`: `only temperature=0 (greedy) is supported` | `wire::tests::chat_sse_first_committed_deltas_finish_usage_done_match_nonstream`, `wire::tests::api_matrix::chat_schema_cells_carry_static_messages` |
@@ -78,7 +81,7 @@ The route has no version selector.
 | `stream` | supported, boolean | default false; a non-boolean is `stream must be a boolean` | `wire::tests::chat_sse_first_committed_deltas_finish_usage_done_match_nonstream`, `wire::tests::api_matrix::chat_schema_cells_carry_static_messages` |
 | `stream_options.include_usage` | supported with `stream: true` | adds one usage-only chunk after the finish chunk; without it no chunk carries `usage`; without `stream` it is `stream_options must be an object and requires stream=true`; a non-boolean member is `include_usage must be a boolean`; an unknown member is `unsupported stream_options field "new_field"` | `wire::tests::chat_sse_first_committed_deltas_finish_usage_done_match_nonstream`, `wire::tests::api_matrix::chat_ignores_unread_headers_and_rejects_unsupported_fields_and_media`, `wire::tests::api_matrix::chat_schema_cells_carry_static_messages` |
 | `stop`, `n`, `response_format` | not served (no integration in progress) | `400 invalid_request_error`/`invalid_request`, `unsupported Chat field "<field>"`, probed individually | `wire::tests::api_matrix::chat_ignores_unread_headers_and_rejects_unsupported_fields_and_media` |
-| `image_url` content parts | not served (vision is in progress; see the roadmap) | `400 content must be a string`, with or without tool definitions | `wire::tests::api_matrix::chat_ignores_unread_headers_and_rejects_unsupported_fields_and_media` |
+| `image_url` content parts | opt-in inline `data:image/png;base64,` URI, detail omitted or `auto` | `503` with Vision disabled; `400` for remote URLs or combined tools and media | `wire::tests::image_route::image_chat_and_messages_use_typed_hooks_and_expanded_usage`; `wire::tests::api_matrix::chat_ignores_unread_headers_and_rejects_unsupported_fields_and_media` |
 
 ### Client function calls (Chat only)
 
@@ -162,7 +165,7 @@ are listed in the `2026-10-21` differences table below.
 | `thinking` | not served | `400`, `unsupported Messages field "thinking"` | `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
 | `stop_sequences` | not served | `400`, `unsupported Messages field "stop_sequences"` | `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
 | `metadata` as an unknown member | rejected | `400`, `unsupported Messages field "metadata"`; an unknown member is named the same way | `wire::tests::api_matrix::messages_schema_cells_carry_static_messages` |
-| `image` blocks | not served (vision is in progress; see the roadmap) | `400`, `only text content blocks are supported` | `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
+| `image` blocks | opt-in base64 `image/png` in the user message; both supported versions | `usage.input_tokens` includes the expanded image cells and wrappers; `503` with Vision disabled | `wire::tests::image_route::image_chat_and_messages_use_typed_hooks_and_expanded_usage`; `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
 | `document` blocks | not served | `400`, `only text content blocks are supported` | `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
 | `tool_use`, `tool_result` blocks | not served | `400`, `only text content blocks are supported` | `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
 | Multi-turn history | not served | two user turns is `messages must contain exactly one user message`; a lone assistant turn is `only one user message is supported; use the top-level system field` | `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
@@ -219,7 +222,7 @@ cited above run both dates. Only the sampling cells differ, and each control is 
 | `model`, `system`, `messages` | supported | same decoding and renderer as create; the shared field refusals are asserted on this target at both dates | `wire::tests::api_matrix::messages_schema_cells_carry_static_messages`, `wire::tests::messages_count_matches_generation_usage_on_identical_content` |
 | `model` unknown or unready | rejected | `404 not_found_error` / `503 api_error` in the provider envelope at both dates; the engine resolves the identity | `wire::tests::api_matrix::messages_model_resolution_holds_at_both_dates` |
 | `max_tokens`, `stream`, `temperature`, `top_p`, `top_k` | rejected individually at both dates | `400 invalid_request_error`, `unsupported Messages count field "<field>"` | `wire::tests::api_matrix::messages_count_takes_no_generation_field_at_either_version` |
-| `image` blocks | not served (vision is in progress; see the roadmap) | `400`, `only text content blocks are supported` at both dates | `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
+| `image` blocks | opt-in base64 `image/png`, same prompt validation and expansion as create | `input_tokens` matches create usage; no projector execution or slot admission; `503` with Vision disabled | `wire::tests::image_route::image_chat_and_messages_use_typed_hooks_and_expanded_usage`; `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
 | `document`, `tool_use`, `tool_result` blocks | not served | `400`, `only text content blocks are supported` at both dates | `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape` |
 | Rendered prompt above the ceiling | rejected | `400 invalid_request_error`; the message includes the required prompt count and context ceiling, with no output reserved | `wire::tests::api_matrix::messages_count_checks_context_at_both_dates` |
 | Admission | not applicable | no slot, no state charge, no output allowance | `wire::tests::messages_count_matches_generation_usage_on_identical_content` |
@@ -305,13 +308,9 @@ are the forms shared with the create and Messages fixtures
 
 ## Roadmap: owner handoff
 
-Vision is **in progress**; its cells record current refusals until that slice lands. The other
-unserved capabilities below have no claim of implementation.
-- **In progress — Vision on Chat, Messages create and Messages count** (vision scope): Chat answers
-  `content must be a string`; both Messages targets answer `only text content blocks are supported`
-  for image and other non-text blocks, and the count target decodes and refuses the same prompt
-  (`wire::tests::api_matrix::chat_ignores_unread_headers_and_rejects_tools_and_media_by_name`,
-  `wire::tests::api_matrix::messages_tools_and_media_cells_match_the_provider_shape`).
+The opt-in CPU route handles only inline PNG in a single user turn. See the
+[vision encoder notes](../../src/vision/README.md) for the flags and format bounds.
+The capabilities below have no claim of implementation.
 - **Not in an active integration — Responses tools and images:** `unsupported Responses field "tools"`,
   `only input_text content blocks are supported`, and `only one user message input item is supported`
   for a provider `function_call` item

@@ -17,6 +17,9 @@ mod fixture;
 mod restart;
 use fixture::{Fixture, PROMPT, oracle_rows, row_bytes, row_values};
 
+// A hang watchdog, not a latency assertion for a loaded test host.
+const SLOT_EVENT_LIMIT: Duration = Duration::from_secs(120);
+
 type Bits = Vec<u32>;
 type SlotRun = (Vec<u32>, (u64, Result<Vec<Bits>, String>));
 fn bits(row: Vec<f32>) -> Bits {
@@ -114,7 +117,9 @@ fn slot_job(mut cpu: QfnCpu<'static>) -> SlotRun {
         .unwrap();
     let mut ids = Vec::new();
     loop {
-        let event = reader.recv_timeout(Duration::from_secs(10)).unwrap();
+        let event = reader
+            .recv_timeout(SLOT_EVENT_LIMIT)
+            .expect("PLE slot must publish its next event");
         reader.ack();
         match event {
             SlotEvent::Delta(id) => ids.push(id),

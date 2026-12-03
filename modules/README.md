@@ -18,6 +18,28 @@ These directories define the logical boundaries of the Rust engine. Each README 
 | L5 · Devices | [backends](backends/README.md) · DEV | CPU, CUDA and Vulkan allocations and submissions |
 | L6 · Operations | [recovery-telemetry](recovery-telemetry/README.md) · OPS | Worker generations, recovery, traces and replay |
 
+## Contracts and code
+
+`modules/` holds the **specification**: what each module must do, its contract IDs and its acceptance criteria. Source directories hold the **implementation**: entry points, types, current limits and how to test them. Contract text lives only here. A source README links to the contracts it implements and describes the code; it never restates a contract. When behaviour changes, update the contract here first, then the code and its README, then the [acceptance matrix](../docs/acceptance.md).
+
+| Module (contract IDs) | Implemented in | State |
+| --- | --- | --- |
+| [protocols](protocols/README.md) (API) | `src/wire`, `src/request.rs`, `src/config`, `web/panel` | Chat, Messages and Responses served; [served wire matrix](protocols/api-matrix.md) |
+| [tools-media](tools-media/README.md) (AUX) | `src/tools_media`, `src/vision` | Tool core on fixtures, client tool calls on Chat, CPU image encoder |
+| [models](models/README.md) (MOD) | `src/model`, `src/manifest.rs`, `src/assets.rs` | QFN schema, tokenizer, renderer |
+| [profiles](profiles/README.md) (PRO) | `src/profiles` | Lossless policy, context aliases, `:looped` selectors without execution |
+| [loader](loader/README.md) (LOD) | `src/loader`, `src/pack.rs`, `src/pack` | Verified shards, mmap and trusted mapping, disk PLE |
+| [scheduler](scheduler/README.md) (SCH) | `src/scheduler`, `src/serving` (step loop, startup queue) | Byte admission, stall-free CPU steps |
+| [slots](slots/README.md) (SLT) | `src/slots` | Shared pool, nonblocking claim and grant |
+| [decode](decode/README.md) (DEC) | `src/decode` | Verifier fixtures only; MTP and drafting open |
+| [cache](cache/README.md) (CAC) | `src/cpu` (checkpoint and owned-state transfer), `src/serving/session.rs` | No dedicated directory yet; mostly specification |
+| [transport](transport/README.md) (XFR) | `src/transport` (test-only), staging in `src/backends/cuda` | Mostly specification |
+| [kernels](kernels/README.md) (KER) | `src/kernels`, `src/kernels.rs`, `src/kernels/simd`, CUDA sources in `src/backends/cuda` | Scalar oracle, AVX2 for all prepared dtypes, SM120 entries |
+| [backends](backends/README.md) (DEV) | `src/backends` (inventory, CUDA), `src/cpu` (CPU backend), `src/cpu/numa` | CPU pools by default; CUDA opt-in in eval |
+| [recovery-telemetry](recovery-telemetry/README.md) (OPS) | `src/telemetry` | Live statistics snapshot |
+
+Directories that compose several modules rather than own one: `src/cpu` (the CPU graph executor, backend for DEV-02 and the model graph of MOD-02), `src/serving` (routes that join protocols, scheduler, slots and the executor) and `src/config` (the startup YAML shared by protocols and the Panel). Contract identifiers are permanent; directory names may differ from module names (`models` is `src/model`, `protocols` is `src/wire`, `recovery-telemetry` is `src/telemetry`).
+
 ## Request lifecycle
 
 1. The API authenticates the request and prepares the model input. The loader returns a lease on a revision with the required capabilities. The profile resolver fixes the numerical contract before state lookup.

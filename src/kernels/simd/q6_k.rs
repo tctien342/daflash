@@ -44,7 +44,7 @@
 //!
 //! `cargo test --offline --locked --lib kernels::simd::q6_k` checks the lane
 //! parity on packed patterns, signed extrema, zero blocks and unaligned rows.
-//! `DAFLASH_Q6K_CASES=/tmp/dev02-opcoverage cargo test --offline --locked --lib
+//! `DAFLASH_Q6K_CASES=<archive>/dev02-opcoverage cargo test --offline --locked --lib
 //! kernels::simd::q6_k -- --ignored` adds the four recorded reference QSA cases
 //! and the alternating singleton-CPU microbenchmark.
 

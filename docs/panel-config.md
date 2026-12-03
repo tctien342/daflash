@@ -21,6 +21,26 @@ Known startup fields:
 
 A list, a nested mapping or a quoted scalar in a field that takes a plain scalar is rejected. Startup resolves the reference and never stores the credential. `daflash_meta.revision` is the operator's persisted revision; a wire revision derived from these bytes is the store's decision, not the codec's. Sections and fields without a descriptor and a real caller are rejected, so a save cannot silently drop or duplicate an unrelated operator section. The proposed status entry is `path`, `effective`, `secret`, `mutable` and a static `reason`; the apply/status work publishes it.
 
+## Looped adapter metadata
+
+The optional `looped_adapter` section declares one overlay for the configured base model. It is read only at startup and cannot be hot-applied:
+
+```yaml
+looped_adapter:
+  path: /opt/daflash/overlays/looped.safetensors
+  sha256: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+  base_revision: base-release-revision
+  default_passes: 2
+  max_passes: 4
+  qualified_passes:
+    - 1
+    - 3
+```
+
+The path and base revision are required unquoted nonempty scalars (at most 4096 and 256 bytes, respectively). The required digest is exactly 64 lowercase hexadecimal digits. Pass counts are positive plain decimal integers bounded by `u32::MAX`; `max_passes` is required and `default_passes` defaults to 2 and cannot exceed the maximum. List at most 64 qualified pass counts in strictly ascending order without leading zeros, each at or below the maximum. Omit `qualified_passes` to declare no qualified passes. An in-range default absent from the list does not create a bare `:looped` alias.
+
+Parsing does not read the adapter file or verify the declared digest or base revision. The authenticated status response adds `looped_adapters`: an empty list or a read-only entry with the base model ID, `configured:true`, `loaded:false`, pass counts, and qualified model selectors. The Panel shows configured and loaded separately. It does not expose the path, expected digest or base revision. Public `GET /v1/models` excludes unloaded aliases, even if their passes are declared qualified. See [PRO-07](../modules/profiles/README.md).
+
 ## Startup boot and the Panel listener
 
 `daflash serve` and the Panel fixtures call one boot path in [`src/wire`](../src/wire/README.md). It merges the command line over the YAML file into one typed `EffectiveSettings`, binds both loopback sockets with the startup shell before model work begins, and joins both listeners on shutdown.

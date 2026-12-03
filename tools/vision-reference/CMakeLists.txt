@@ -26,3 +26,9 @@ add_subdirectory("${LLAMA_DIR}" llama.cpp EXCLUDE_FROM_ALL)
 add_executable(vision-reference vision_reference.cpp)
 target_compile_features(vision-reference PRIVATE cxx_std_17)
 target_link_libraries(vision-reference PRIVATE mtmd)
+
+# CPU-only text oracle for AUX-05: the prompt chunks, image grid/positions and the first
+# logits row the text decoder produces for one QFN image prompt.
+add_executable(mtmd-text-reference mtmd_text_reference.cpp)
+target_compile_features(mtmd-text-reference PRIVATE cxx_std_17)
+target_link_libraries(mtmd-text-reference PRIVATE mtmd)

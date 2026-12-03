@@ -54,8 +54,105 @@ fn prepared_dispatch_checks_extent_and_respects_isa_masks() {
 fn encoded<'a>(prepared: &'a PreparedInput<'_>) -> &'a [u8] {
     match &prepared.values {
         Values::Bf16(bytes) | Values::Q8_0(bytes) | Values::Q8K(bytes) => bytes,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        Values::Q2Wave { bytes, .. } => bytes,
         Values::F32(_) => panic!("F32 must be borrowed"),
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn q2_wave_retains_the_canonical_bytes_and_v5_sum_order() {
+    for width in [64, 192, 640] {
+        let x: Vec<_> = (0..width)
+            .map(|i| {
+                if i % 32 == 0 {
+                    -2.
+                } else {
+                    ((i * 67 % 135) as f32 - 67.) / 35.
+                }
+            })
+            .collect();
+        let reference = PreparedInput::for_routed_expert(DType::Q2_0, &x).unwrap();
+        let wave = PreparedInput::for_routed_wave(DType::Q2_0, &x)
+            .unwrap()
+            .into_owned();
+        assert_eq!(encoded(&wave), encoded(&reference));
+        let size = DType::Q2_0.row_bytes(width as u64).unwrap();
+        let mut row = vec![0; size + 1];
+        assert!(wave.dot_row(&row).is_err());
+        for i in 0..19 {
+            for (block, bytes) in row[1..].chunks_exact_mut(18).enumerate() {
+                let scale = [0x8000_u16, 0x0001, 0x3388, 0xbc00, 0x7bff][(i + block) % 5];
+                bytes[..2].copy_from_slice(&scale.to_le_bytes());
+                for (j, byte) in bytes[2..].iter_mut().enumerate() {
+                    *byte = (j * 59 + block * 61 + i * 31) as u8;
+                }
+            }
+            assert_eq!(
+                wave.dot_row(&row[1..]).unwrap().to_bits(),
+                reference.dot_row(&row[1..]).unwrap().to_bits(),
+                "width {width}, case {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn q8_view_borrows_the_native_projection_blocks() {
+    use crate::kernels::PreparedQ8;
+
+    for (dtypes, width, len, q8k) in [
+        (
+            [DType::Q2_0, DType::Q5_0, DType::Q8_0, DType::IQ4NL],
+            640,
+            680,
+            false,
+        ),
+        (
+            [DType::Q6K, DType::IQ2S, DType::IQ3XXS, DType::IQ4XS],
+            2560,
+            2920,
+            true,
+        ),
+    ] {
+        let input: Vec<_> = (0..width)
+            .map(|i| (i as f32 % 31.0 - 15.0) / 16.0)
+            .collect();
+        for dtype in dtypes {
+            let prepared = prepare_projection_input(dtype, &input).unwrap();
+            let original = encoded(&prepared).as_ptr();
+            let prepared = prepared.into_owned();
+            let (view_width, bytes) = match (q8k, prepared.q8_blocks()) {
+                (false, Some(PreparedQ8::Q8_0 { width, bytes }))
+                | (true, Some(PreparedQ8::Q8K { width, bytes })) => (width, bytes),
+                _ => panic!("wrong activation format for {dtype:?}"),
+            };
+            assert_eq!(view_width, width);
+            assert_eq!(bytes.len(), len);
+            assert_eq!(bytes.as_ptr(), original);
+            assert!(std::ptr::eq(bytes, encoded(&prepared)));
+        }
+    }
+}
+
+#[test]
+fn q8_view_excludes_other_operands_and_requires_valid_preparation() {
+    for dtype in [DType::F32, DType::BF16] {
+        let prepared = prepare_projection_input(dtype, &[0.25; 32]).unwrap();
+        assert!(prepared.q8_blocks().is_none(), "{dtype:?}");
+    }
+    assert!(matches!(
+        prepare_projection_input(DType::IQ2S, &[0.25; 255]),
+        Err(ActivationError::InvalidWidth {
+            dtype: DType::IQ2S,
+            width: 255
+        })
+    ));
+    assert!(matches!(
+        prepare_projection_input(DType::Q2_0, &[f32::NAN; 64]),
+        Err(ActivationError::NonFiniteInput { lane: 0 })
+    ));
 }
 
 #[test]

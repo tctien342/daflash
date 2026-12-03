@@ -162,7 +162,7 @@ pub(crate) struct ChargedCpu<'a> {
 /// Same charged executor with its configuration borrow removed, `Send + 'static`.
 pub(crate) type OwnedCpuSession = ChargedCpu<'static>;
 
-impl ChargedCpu<'_> {
+impl<'pack> ChargedCpu<'pack> {
     pub(crate) fn position(&self) -> u64 {
         self.cpu.position()
     }
@@ -175,6 +175,19 @@ impl ChargedCpu<'_> {
     /// denied growth leaves both unchanged. The graph checks token and context and commits only
     /// on success. In a slot, the caller must run this synchronously under `SlotWriter::step`.
     pub(crate) fn step(&mut self, id: u32) -> Result<Vec<f32>, SessionError> {
+        self.loan_row()?.step(id).map_err(SessionError::Cpu)
+    }
+
+    pub(crate) fn step_image(
+        &mut self,
+        row: crate::cpu::ImageRow<'_>,
+    ) -> Result<Vec<f32>, SessionError> {
+        self.loan_row()?.step_image(row).map_err(SessionError::Cpu)
+    }
+
+    /// Grow before lending the graph, retaining the permit in the session.
+    /// The caller holds its slot grant and joins all borrowers before retiring it.
+    pub(super) fn loan_row(&mut self) -> Result<&mut QfnCpu<'pack>, SessionError> {
         let bytes = self
             .cpu
             .next_step_state_bytes()
@@ -182,7 +195,7 @@ impl ChargedCpu<'_> {
         self.permit
             .try_grow_to(bytes)
             .map_err(SessionError::Budget)?;
-        self.cpu.step(id).map_err(SessionError::Cpu)
+        Ok(&mut self.cpu)
     }
 
     /// Move the live frontier, tensor views and original reservation, with no ledger operation.

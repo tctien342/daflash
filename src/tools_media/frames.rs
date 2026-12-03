@@ -7,6 +7,7 @@
 use super::text::{Bounds, Collector};
 use crate::request::ToolDefinition;
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 /// One call is written whole; 8 KiB is far past any advertised signature and
 /// bounds what a single frame can cost.
@@ -31,9 +32,32 @@ impl Default for ToolCallFrame {
     }
 }
 
+/// Why the whole-call grammar refused a frame. It names positions inside the
+/// frame, never a copy of a value, so a caller can map it to its own stable
+/// error without carrying model bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Syntax<'a> {
+    MissingOpen,
+    UnterminatedName,
+    UnterminatedParameterKey,
+    UnterminatedParameter,
+    BoundaryTag { key: &'a str, tag: &'static str },
+    DuplicateParameter { key: &'a str },
+    MissingClose,
+    TrailingBytes,
+}
+
 impl ToolCallFrame {
     pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<(), Bounds> {
         self.text.push(chunk)
+    }
+
+    /// The closed frame body, validated as UTF-8 under the byte cap. A caller
+    /// reading another grammar inside the reserved markers uses this instead of
+    /// duplicating the collector.
+    pub(super) fn into_body(self) -> Result<String, Bounds> {
+        let bytes = self.text.finish()?;
+        String::from_utf8(bytes).map_err(|_| Bounds::InvalidUtf8)
     }
 
     /// Parse the closed frame against the advertised definitions: the name must
@@ -43,51 +67,84 @@ impl ToolCallFrame {
         self,
         tools: &[ToolDefinition],
     ) -> Result<(String, Map<String, Value>), String> {
-        let bytes = self
-            .text
-            .finish()
+        let body = self
+            .into_body()
             .map_err(|_| "tool-call frame is not valid UTF-8")?;
-        let body = String::from_utf8(bytes).map_err(|_| "tool-call frame is not valid UTF-8")?;
         parse(&body, tools)
     }
 }
 
-fn parse(body: &str, tools: &[ToolDefinition]) -> Result<(String, Map<String, Value>), String> {
+/// Read the function name of one whole-call frame and the bytes after it. The
+/// name is checked before any parameter is read, so an unknown function is
+/// reported as such rather than as a malformed field.
+pub(super) fn scan_function(body: &str) -> Result<(&str, &str), Syntax<'_>> {
     let body = body
         .strip_prefix("\n<function=")
-        .ok_or("tool-call frame must open with <function=")?;
-    let (name, mut rest) = body
-        .split_once(">\n")
-        .ok_or("tool-call function name must close with >")?;
+        .ok_or(Syntax::MissingOpen)?;
+    body.split_once(">\n").ok_or(Syntax::UnterminatedName)
+}
+
+/// The parameters of one opened function, in arrival order. Both grammars walk
+/// this one reader: it enforces the shared boundary and duplicate rules and
+/// leaves what a value means to its caller.
+pub(super) struct Parameters<'a> {
+    rest: &'a str,
+    seen: BTreeSet<&'a str>,
+}
+
+impl<'a> Parameters<'a> {
+    pub(super) fn new(rest: &'a str) -> Self {
+        Self {
+            rest,
+            seen: BTreeSet::new(),
+        }
+    }
+
+    pub(super) fn read(&mut self) -> Option<Result<(&'a str, &'a str), Syntax<'a>>> {
+        let parameter = self.rest.strip_prefix("<parameter=")?;
+        let Some((key, value_and_rest)) = parameter.split_once(">\n") else {
+            return Some(Err(Syntax::UnterminatedParameterKey));
+        };
+        let Some((text, after)) = value_and_rest.split_once("\n</parameter>") else {
+            return Some(Err(Syntax::UnterminatedParameter));
+        };
+        if let Some(tag) = BOUNDARY_TAGS.iter().find(|tag| text.contains(**tag)) {
+            return Some(Err(Syntax::BoundaryTag { key, tag }));
+        }
+        if !self.seen.insert(key) {
+            return Some(Err(Syntax::DuplicateParameter { key }));
+        }
+        self.rest = after.strip_prefix('\n').unwrap_or(after);
+        Some(Ok((key, text)))
+    }
+
+    /// The close and trailing bytes, once every parameter has been read.
+    pub(super) fn finish(self) -> Result<(), Syntax<'a>> {
+        let rest = self
+            .rest
+            .strip_prefix("</function>")
+            .ok_or(Syntax::MissingClose)?;
+        if !rest.is_empty() && rest != "\n" {
+            return Err(Syntax::TrailingBytes);
+        }
+        Ok(())
+    }
+}
+
+fn parse(body: &str, tools: &[ToolDefinition]) -> Result<(String, Map<String, Value>), String> {
+    let (name, rest) = scan_function(body).map_err(syntax_message)?;
     let tool = tools
         .iter()
         .find(|tool| tool.name == name)
         .ok_or_else(|| format!("function {name:?} was not advertised"))?;
     let mut arguments = Map::new();
-    while let Some(parameter) = rest.strip_prefix("<parameter=") {
-        let (key, value_and_rest) = parameter
-            .split_once(">\n")
-            .ok_or("tool-call parameter key must close with >")?;
-        let (text, after) = value_and_rest
-            .split_once("\n</parameter>")
-            .ok_or("tool-call parameter did not close")?;
-        if let Some(tag) = BOUNDARY_TAGS.iter().find(|tag| text.contains(**tag)) {
-            return Err(format!("tool-call parameter {key:?} contains {tag}"));
-        }
-        if arguments
-            .insert(key.to_string(), decode(tool, key, text)?)
-            .is_some()
-        {
-            return Err(format!("tool-call parameter {key:?} repeats"));
-        }
-        rest = after.strip_prefix('\n').unwrap_or(after);
+    let mut parameters = Parameters::new(rest);
+    while let Some(parameter) = parameters.read() {
+        let (key, text) = parameter.map_err(syntax_message)?;
+        // Registry-specific decoding stays in arrival order.
+        arguments.insert(key.to_string(), decode(tool, key, text)?);
     }
-    let rest = rest
-        .strip_prefix("</function>")
-        .ok_or("tool-call frame must close with </function>")?;
-    if !rest.is_empty() && rest != "\n" {
-        return Err("tool-call frame has trailing bytes".into());
-    }
+    parameters.finish().map_err(syntax_message)?;
     if let Some(required) = tool.parameters.get("required").and_then(Value::as_array) {
         for key in required.iter().filter_map(Value::as_str) {
             if !arguments.contains_key(key) {
@@ -96,6 +153,24 @@ fn parse(body: &str, tools: &[ToolDefinition]) -> Result<(String, Map<String, Va
         }
     }
     Ok((name.to_string(), arguments))
+}
+
+/// The client parser's diagnostics for one refused frame.
+fn syntax_message(syntax: Syntax<'_>) -> String {
+    match syntax {
+        Syntax::MissingOpen => "tool-call frame must open with <function=".into(),
+        Syntax::UnterminatedName => "tool-call function name must close with >".into(),
+        Syntax::UnterminatedParameterKey => "tool-call parameter key must close with >".into(),
+        Syntax::UnterminatedParameter => "tool-call parameter did not close".into(),
+        Syntax::BoundaryTag { key, tag } => {
+            format!("tool-call parameter {key:?} contains {tag}")
+        }
+        Syntax::DuplicateParameter { key } => {
+            format!("tool-call parameter {key:?} repeats")
+        }
+        Syntax::MissingClose => "tool-call frame must close with </function>".into(),
+        Syntax::TrailingBytes => "tool-call frame has trailing bytes".into(),
+    }
 }
 
 /// Decode one parameter by its declared type. A string keeps the exact text the

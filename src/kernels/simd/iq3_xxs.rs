@@ -7,12 +7,30 @@
 //!
 //! The pinned `ggml_vec_dot_iq3_xxs_q8_K` lane tree rounds differently. It is
 //! not suitable for the registry's scalar-parity contract.
+//!
+//! [`iq3_xxs_expert`] is the integer-lane counterpart: it sums the exact
+//! `code * quant` products inside each 32-lane group as eight i32 partials of
+//! four lanes, scales those partials once by that group's own scale, and
+//! accumulates them into one eight-lane f32 vector that the row folds a single
+//! time. The integer partials carry no rounding, so a row differs from
+//! [`iq3_xxs`] only by where the scale multiplies and the lane additions land;
+//! the two agree to the bound their tests pin. The quant is the unsigned
+//! magnitude operand of `vpmaddubsw`, so a prepared `-128` keeps its 128
+//! magnitude, and the grid code is the signed operand, whose largest magnitude
+//! is 62 and therefore cannot overflow when negated. The same bounds keep every
+//! `vpmaddubsw` pair inside i16, so no pair saturates. All eight group scales
+//! come from one conversion of the block's scale nibbles: both `0.5` factors are
+//! exact, so hoisting them out of the rounded product leaves the value alone.
 
 use super::super::{ggml_tables::IQ3XXS_GRID, half, le_u32};
 use core::arch::x86_64::{
-    __m128i, __m256, _mm_cvtsi64_si128, _mm_loadl_epi64, _mm256_castsi256_ps, _mm256_cvtepi8_epi32,
-    _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32, _mm256_mul_ps, _mm256_set1_ps, _mm256_slli_epi32,
-    _mm256_storeu_ps, _mm256_xor_ps,
+    __m128i, __m256, _mm_add_ps, _mm_cvtsi64_si128, _mm_cvtss_f32, _mm_hadd_ps, _mm_loadl_epi64,
+    _mm256_abs_epi8, _mm256_add_ps, _mm256_castps256_ps128, _mm256_castsi256_ps,
+    _mm256_cvtepi8_epi32, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi32, _mm256_extract_epi32,
+    _mm256_extractf128_ps, _mm256_loadu_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+    _mm256_mul_ps, _mm256_permutevar8x32_ps, _mm256_set_epi64x, _mm256_set1_epi16,
+    _mm256_set1_epi32, _mm256_set1_ps, _mm256_setr_epi32, _mm256_setzero_ps, _mm256_sign_epi8,
+    _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_ps, _mm256_xor_ps,
 };
 
 /// Lanes of one IQ3_XXS block, and of the prepared Q8_K block that feeds it.
@@ -105,6 +123,62 @@ pub(super) unsafe fn iq3_xxs(weights: &[u8], input: &[u8]) -> f32 {
     sum
 }
 
+/// One 32-lane group's four-lane partials, converted to f32 and multiplied by
+/// the group's own scale.
+///
+/// Each grid word is four code bytes, so eight words in order are the group's
+/// 32 codes in row order, and `vpmaddubsw` plus `vpmaddwd` pair them with the
+/// quants into eight i32 sums of four lanes. Lane `$group` of `$scales` is the
+/// group's scale. The caller adds the result to the row's eight-lane
+/// accumulator.
+///
+/// A macro rather than a function: Rust rejects `#[inline(always)]` beside
+/// `#[target_feature]`, and an out-of-line call per group costs more than the
+/// group's arithmetic, while `$group` has to stay a literal so the grid offsets,
+/// the sign table lookups and the scale shuffle fold into registers.
+///
+/// The caller must have `avx2`, keep `$group` below [`GROUPS`], pass the block's
+/// 64 grid index bytes, its eight sign/scale words as one vector and its 256
+/// prepared quants, and expand it inside an `unsafe` block.
+macro_rules! group_products {
+    ($grid:expr, $words:expr, $quants:expr, $scales:expr, $group:literal) => {{
+        // Safety: the caller's `unsafe` block establishes `avx2` and the operand
+        // extents, so every offset below stays inside the slice it reads.
+        let at = 8 * $group;
+        // The group's sign/scale word comes from the vector the scale pass
+        // already loaded. Re-reading those 32 bytes scalar-by-scalar instead
+        // makes LLVM merge them into that load and spill the byte extracts.
+        let aux = _mm256_extract_epi32::<{ $group as i32 }>($words) as u32;
+        let codes = _mm256_setr_epi32(
+            IQ3XXS_GRID[*$grid.get_unchecked(at) as usize] as i32,
+            IQ3XXS_GRID[*$grid.get_unchecked(at + 1) as usize] as i32,
+            IQ3XXS_GRID[*$grid.get_unchecked(at + 2) as usize] as i32,
+            IQ3XXS_GRID[*$grid.get_unchecked(at + 3) as usize] as i32,
+            IQ3XXS_GRID[*$grid.get_unchecked(at + 4) as usize] as i32,
+            IQ3XXS_GRID[*$grid.get_unchecked(at + 5) as usize] as i32,
+            IQ3XXS_GRID[*$grid.get_unchecked(at + 6) as usize] as i32,
+            IQ3XXS_GRID[*$grid.get_unchecked(at + 7) as usize] as i32,
+        );
+        // Four sign groups: sub-block `sub` owns the lanes after the seven
+        // bits that precede it, and the table's eighth bit restores even
+        // parity.
+        let flags = _mm256_set_epi64x(
+            SIGN_LANES[((aux >> 21) & 127) as usize] as i64,
+            SIGN_LANES[((aux >> 14) & 127) as usize] as i64,
+            SIGN_LANES[((aux >> 7) & 127) as usize] as i64,
+            SIGN_LANES[(aux & 127) as usize] as i64,
+        );
+        let quants = _mm256_loadu_si256($quants.as_ptr().add(32 * $group).cast());
+        let codes = _mm256_sign_epi8(codes, flags);
+        let pairs = _mm256_maddubs_epi16(_mm256_abs_epi8(quants), _mm256_sign_epi8(codes, quants));
+        let quarters = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+        _mm256_mul_ps(
+            _mm256_permutevar8x32_ps($scales, _mm256_set1_epi32($group as i32)),
+            _mm256_cvtepi32_ps(quarters),
+        )
+    }};
+}
+
 /// The eight grid codes of one 32-lane group's sub-block, as f32 lanes.
 ///
 /// The first grid word fills lanes 0..4 (plane 0) and the second lanes 4..8
@@ -119,12 +193,16 @@ unsafe fn grid_codes(first: u8, second: u8) -> __m256 {
     }
 }
 
-/// Eight sign flag bytes per seven-bit pattern: byte `lane` is 1 when the lane
-/// is negated. Upstream stores the same masks as `keven_signs_q2xs`, where the
-/// parity of the seven bits supplies the eighth.
-const SIGN_BITS: [u64; 128] = sign_bits_table();
+/// Eight sign flag bytes per seven-bit pattern, one byte per lane: `negated`
+/// where the lane's sign is set and `kept` otherwise. Upstream stores the same
+/// masks as `keven_signs_q2xs`, where the parity of the seven bits supplies the
+/// eighth.
+const SIGN_BITS: [u64; 128] = sign_lanes_table(1, 0);
+/// The same flags as `vpsignb` operands, which negate a lane for a negative
+/// operand, keep it for a positive one and zero it for zero.
+const SIGN_LANES: [u64; 128] = sign_lanes_table(0xff, 1);
 
-const fn sign_bits_table() -> [u64; 128] {
+const fn sign_lanes_table(negated: u8, kept: u8) -> [u64; 128] {
     let mut table = [0_u64; 128];
     let mut index = 0;
     while index < 128 {
@@ -133,9 +211,12 @@ const fn sign_bits_table() -> [u64; 128] {
         let mut bits = 0_u64;
         let mut lane = 0;
         while lane < 8 {
-            if (signs >> lane) & 1 == 1 {
-                bits |= 1_u64 << (8 * lane);
-            }
+            let byte = if (signs >> lane) & 1 == 1 {
+                negated
+            } else {
+                kept
+            };
+            bits |= (byte as u64) << (8 * lane);
             lane += 1;
         }
         table[index] = bits;
@@ -144,11 +225,72 @@ const fn sign_bits_table() -> [u64; 128] {
     table
 }
 
+/// Dot one packed IQ3_XXS row against one prepared Q8_K input, accumulating
+/// each 32-lane group's four-lane integer partials before that group's scale,
+/// then folding the row's eight f32 lanes once.
+///
+/// # Safety
+///
+/// The same contract as [`iq3_xxs`]: `weights` is exactly one IQ3_XXS row of
+/// `blocks * 98` bytes and `input` the matching prepared Q8_K bytes,
+/// `blocks * 292`, for the same width; `avx2` is present and neither slice needs
+/// to be aligned. This leaf uses no FMA, allocates nothing and keeps no state.
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn iq3_xxs_expert(weights: &[u8], input: &[u8]) -> f32 {
+    debug_assert!(weights.len().is_multiple_of(BLOCK_BYTES));
+    debug_assert_eq!(
+        weights.len() / BLOCK_BYTES * INPUT_BYTES,
+        input.len(),
+        "packed and prepared block counts must match"
+    );
+    let mut sum = _mm256_setzero_ps();
+    // Safety: the caller established `avx2` and the exact block extents, so
+    // every intrinsic and offset below stays inside both slices.
+    unsafe {
+        for (weight, prepared) in weights
+            .chunks_exact(BLOCK_BYTES)
+            .zip(input.chunks_exact(INPUT_BYTES))
+        {
+            let grid = &weight[2..2 + GRID_BYTES];
+            let signs = &weight[2 + GRID_BYTES..];
+            let quants = &prepared[4..4 + LANES];
+            // Lane `n` holds group `n`'s scale, `d * (0.5 + nibble) * 0.5 *
+            // d_act`. Both `0.5` factors are exact, so the scalar's own
+            // rounding survives moving them outside the rounded product.
+            let words = _mm256_loadu_si256(signs.as_ptr().cast());
+            let scales = _mm256_mul_ps(
+                _mm256_mul_ps(
+                    _mm256_add_ps(
+                        _mm256_cvtepi32_ps(_mm256_srli_epi32::<28>(words)),
+                        _mm256_set1_ps(0.5),
+                    ),
+                    _mm256_set1_ps(half(weight) * 0.5),
+                ),
+                _mm256_set1_ps(f32::from_bits(le_u32(prepared))),
+            );
+            // Each group's index is a literal so the grid offsets, the sign
+            // table lookups and the scale shuffle fold into registers instead of
+            // a rolled loop's per-iteration address arithmetic.
+            sum = _mm256_add_ps(sum, group_products!(grid, words, quants, scales, 0));
+            sum = _mm256_add_ps(sum, group_products!(grid, words, quants, scales, 1));
+            sum = _mm256_add_ps(sum, group_products!(grid, words, quants, scales, 2));
+            sum = _mm256_add_ps(sum, group_products!(grid, words, quants, scales, 3));
+            sum = _mm256_add_ps(sum, group_products!(grid, words, quants, scales, 4));
+            sum = _mm256_add_ps(sum, group_products!(grid, words, quants, scales, 5));
+            sum = _mm256_add_ps(sum, group_products!(grid, words, quants, scales, 6));
+            sum = _mm256_add_ps(sum, group_products!(grid, words, quants, scales, 7));
+        }
+        // The row's one fold: `((l0 + l4) + (l1 + l5)) + ((l2 + l6) + (l3 + l7))`.
+        let halves = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps::<1>(sum));
+        let pairs = _mm_hadd_ps(halves, halves);
+        _mm_cvtss_f32(_mm_hadd_ps(pairs, pairs))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::decode_row;
-    use crate::manifest::DType;
+    use crate::{kernels::decode_row, kernels::prepare_projection_input, manifest::DType};
 
     #[test]
     #[ignore = "requires the original-pack L0 IQ3_XXS routed fixtures and GCC results"]
@@ -473,5 +615,230 @@ mod tests {
         }
         let relative = (f64::from(got) - exact).abs() / exact.abs();
         assert!(relative <= 1e-6, "{relative:.3e}");
+    }
+
+    fn expert(weights: &[u8], input: &[u8]) -> Option<f32> {
+        super::super::select(DType::IQ3XXS).map(|_| {
+            // Safety: the registry admitted AVX2, and each caller constructs
+            // complete matched blocks for this direct leaf test.
+            unsafe { iq3_xxs_expert(weights, input) }
+        })
+    }
+
+    /// The expert's arithmetic written out from the packed bytes: four-lane
+    /// integer partials per group, then that group's scale, one eight-lane
+    /// accumulator and the leaf's own single fold. Scalar and independent of the
+    /// vector lane order, sign masks and magnitude handling, so a transcription
+    /// error there cannot cancel.
+    fn lane_reading(weights: &[u8], input: &[u8]) -> f32 {
+        let mut lanes = [0.0_f32; 8];
+        for (w, x) in weights
+            .chunks_exact(BLOCK_BYTES)
+            .zip(input.chunks_exact(INPUT_BYTES))
+        {
+            let d = half(w);
+            let scale_act = f32::from_bits(le_u32(x));
+            for group in 0..GROUPS {
+                let aux = le_u32(&w[2 + GRID_BYTES + 4 * group..]);
+                let scale = (d * (0.5 + (aux >> 28) as f32) * 0.5) * scale_act;
+                // `vpmaddwd` pairs the 32 lanes into eight sums of four: sub-block
+                // `sub`, plane `plane` is partial `2 * sub + plane`.
+                let mut partials = [0_i32; 8];
+                for sub in 0..SUBS {
+                    let signs7 = ((aux >> (7 * sub as u32)) & 127) as u8;
+                    let sign = signs7 | (((signs7.count_ones() & 1) as u8) << 7);
+                    for plane in 0..2 {
+                        let index = w[2 + 8 * group + 2 * sub + plane];
+                        for (lane, code) in IQ3XXS_GRID[usize::from(index)]
+                            .to_le_bytes()
+                            .iter()
+                            .enumerate()
+                        {
+                            let bit = plane * 4 + lane;
+                            let code = if (sign >> bit) & 1 == 1 {
+                                -i32::from(*code)
+                            } else {
+                                i32::from(*code)
+                            };
+                            let quant = i32::from(x[4 + 32 * group + 8 * sub + bit] as i8);
+                            partials[2 * sub + plane] += code * quant;
+                        }
+                    }
+                }
+                for (lane, partial) in lanes.iter_mut().zip(partials) {
+                    *lane += scale * partial as f32;
+                }
+            }
+        }
+        ((lanes[0] + lanes[4]) + (lanes[1] + lanes[5]))
+            + ((lanes[2] + lanes[6]) + (lanes[3] + lanes[7]))
+    }
+
+    /// One deterministic simulated plane: the encoder's own prepared bytes for
+    /// a fixed activation, against every row of a fixed width.
+    fn prepared_plane(seed: usize, lanes: usize) -> (Vec<u8>, Vec<u8>) {
+        let x: Vec<f32> = (0..lanes)
+            .map(|lane| {
+                let t = (lane * 37 + seed * 11) as f32;
+                (t * 0.017).sin() * (1.0 + (lane % 13) as f32) * 0.25
+            })
+            .collect();
+        let prepared = prepare_projection_input(DType::IQ3XXS, &x).unwrap();
+        let bytes = prepared.prepared_bytes().unwrap().to_vec();
+        let row: Vec<u8> = (0..lanes / LANES)
+            .flat_map(|block| weight_block([0x2b, 0x39], seed * 7 + block))
+            .collect();
+        (row, bytes)
+    }
+
+    #[test]
+    fn expert_plane_tracks_the_ordered_leaf_within_relative_l2() {
+        if expert(&[], &[]).is_none() {
+            return;
+        }
+        let mut planes: Vec<Vec<(f32, f32)>> = Vec::new();
+        // Synthetic rows with full-mantissa scales, plus the encoder's prepared
+        // bytes for fixed activations, so the vector covers both the extremes
+        // the fixtures can build and the operands production really supplies.
+        for seed in 0..24 {
+            let (weights, input) = rows(seed, 1 + seed % 10);
+            planes.push(vec![(
+                leaf(&weights, &input).unwrap(),
+                expert(&weights, &input).unwrap(),
+            )]);
+        }
+        for seed in 0..3 {
+            for lanes in [LANES, 3 * LANES] {
+                let (weights, input) = prepared_plane(seed, lanes);
+                planes.push(vec![(
+                    leaf(&weights, &input).unwrap(),
+                    expert(&weights, &input).unwrap(),
+                )]);
+            }
+        }
+        let (mut error, mut norm, mut worst) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for plane in &planes {
+            for &(want, got) in plane {
+                assert!(got.is_finite() && want.is_finite(), "{got} / {want}");
+                assert!(want != 0.0, "the plane must carry a nonzero row");
+                error += (f64::from(got) - f64::from(want)).powi(2);
+                norm += f64::from(want).powi(2);
+                worst = worst.max(f64::from((got - want).abs()) / f64::from(want.abs()));
+            }
+        }
+        assert!(norm > 0.0);
+        let rel_l2 = (error / norm).sqrt();
+        assert!(rel_l2 <= 1e-5, "expert rel-L2 {rel_l2:e} vs ordered leaf");
+        println!(
+            "expert: rows={} rel_l2={rel_l2:e} max_row_rel={worst:e}",
+            planes.len()
+        );
+    }
+
+    #[test]
+    fn expert_matches_an_independent_lane_reading() {
+        if expert(&[], &[]).is_none() {
+            return;
+        }
+        for seed in 0..24 {
+            let (weights, input) = rows(seed, 1 + seed % 10);
+            let want = lane_reading(&weights, &input);
+            let got = expert(&weights, &input).unwrap();
+            assert!(got.is_finite() && want.is_finite(), "seed {seed}");
+            assert_eq!(
+                got.to_bits(),
+                want.to_bits(),
+                "seed {seed}: {got} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn expert_keeps_the_signed_extremes_exact() {
+        let max_code = IQ3XXS_GRID
+            .iter()
+            .flat_map(|word| word.to_le_bytes())
+            .max()
+            .expect("nonempty grid");
+        assert_eq!(max_code, 62);
+        // The largest possible integer pair stays inside i16, so `vpmaddubsw`
+        // cannot saturate for any grid code and any prepared quant.
+        assert!(2 * 128 * i32::from(max_code) <= i32::from(i16::MAX));
+        // The largest code's grid word, so every lane sits as high as the table
+        // allows.
+        let index = IQ3XXS_GRID
+            .iter()
+            .position(|word| word.to_le_bytes().contains(&max_code))
+            .expect("a grid word carries the maximum code") as u8;
+        let mut weights = [index; BLOCK_BYTES];
+        weights[..2].copy_from_slice(&[0x00, 0x38]);
+        // All sign bits set on every group, and its largest 4-bit scale.
+        for group in 0..GROUPS {
+            weights[2 + GRID_BYTES + 4 * group..][..4]
+                .copy_from_slice(&0xffff_ffff_u32.to_le_bytes());
+        }
+        // Prepared quants at both signed extremes: -128 keeps its 128 magnitude
+        // and 127 must not be paired with a sign that flips it out of range.
+        let mut prepared = [0_u8; INPUT_BYTES];
+        prepared[..4].copy_from_slice(&0.003_906_25_f32.to_le_bytes());
+        for (lane, q) in prepared[4..].iter_mut().enumerate() {
+            *q = if lane % 2 == 0 { 0x80 } else { 0x7f };
+        }
+        let got = expert(&weights, &prepared).unwrap();
+        let want = lane_reading(&weights, &prepared);
+        assert!(got.is_finite() && got != 0.0, "{got:e}");
+        assert_eq!(got.to_bits(), want.to_bits(), "{got:e} vs {want:e}");
+    }
+
+    /// Fixture-free warm timing for both IQ3_XXS leaves: the production width and
+    /// row count against one prepared activation, medians over rounds. Diagnostic
+    /// only, so it is ignored; pin it to one CPU (`taskset -c 30`) and read the
+    /// two rows together, since only their ratio survives a loaded host.
+    #[test]
+    #[ignore = "timing diagnostic: run pinned to one CPU"]
+    fn expert_row_microbench() {
+        use std::{hint::black_box, time::Instant};
+
+        const ROWS: usize = 640;
+        const BLOCKS: usize = 10;
+        if leaf(&[], &[]).is_none() {
+            return;
+        }
+        let weights: Vec<u8> = (0..ROWS)
+            .flat_map(|row| {
+                (0..BLOCKS).map(move |block| weight_block([0xab, 0x35], row * 7 + block))
+            })
+            .flatten()
+            .collect();
+        let input: Vec<u8> = (0..BLOCKS)
+            .flat_map(|block| prepared_block(1.0 / (3.0 + block as f32), 9, 3 + block))
+            .collect();
+        let stride = BLOCKS * BLOCK_BYTES;
+        let mut sink = 0.0_f32;
+        for (name, dot) in [
+            ("ordered", iq3_xxs as unsafe fn(&[u8], &[u8]) -> f32),
+            ("expert", iq3_xxs_expert),
+        ] {
+            let mut samples = Vec::new();
+            for _ in 0..41 {
+                let start = Instant::now();
+                let mut sum = 0.0_f32;
+                for row in weights.chunks_exact(stride) {
+                    // Safety: the registry admitted AVX2, and every row is a
+                    // complete block set with its matching prepared bytes.
+                    sum += unsafe { dot(row, &input) };
+                }
+                samples.push(start.elapsed().as_nanos() as f64 / ROWS as f64);
+                sink += black_box(sum);
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "{name}: {:.1} ns/row median, {:.1} ns/row min ({ROWS} rows of {} lanes)",
+                samples[samples.len() / 2],
+                samples[0],
+                BLOCKS * LANES
+            );
+        }
+        black_box(sink);
     }
 }

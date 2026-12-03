@@ -1,5 +1,7 @@
-//! Transport-independent, text-only contract for the first CPU target route.
+//! Transport-independent contracts for the first CPU target route.
+mod image;
 use crate::{profiles::ProfileError, slots::SlotReceiver};
+pub use image::{ImageChat, ImagePart, ImagePrompt};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +190,11 @@ pub enum ChatEnd {
         completion_tokens: usize,
     },
     Failed(String),
+    /// A failure after prefill with an authoritative public output frontier.
+    FailedWithUsage {
+        message: String,
+        completion_tokens: usize,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -261,6 +268,17 @@ pub trait ChatEngine: Send + Sync {
         self.start(request)
     }
 
+    /// Plain Chat Completions, where an engine may opt into private mini-tools.
+    /// Other text bindings keep using `start_with`; client tool requests take
+    /// `start_tool_chat_with` even when their choice is `none`.
+    fn start_plain_chat_with(
+        &self,
+        request: ChatRequest,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        self.start_with(request, preflight)
+    }
+
     /// `start` for a request that carries client tools. An engine that renders
     /// the pinned tool template and parses its frames overrides this; the default
     /// refuses rather than dropping the tools and answering as plain text.
@@ -274,6 +292,34 @@ pub trait ChatEngine: Send + Sync {
         }
         Err(StartError::Unavailable(
             "tool calling is not available for this engine".into(),
+        ))
+    }
+
+    /// Opt-in image generation. Engines that do not support media fail closed.
+    fn start_image_chat_with(
+        &self,
+        _request: ImageChat,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        if preflight.expired() {
+            return Err(StartError::Deadline);
+        }
+        Err(StartError::Unavailable(
+            "inline PNG input is not enabled".into(),
+        ))
+    }
+
+    /// Count the full image prompt without encoding projected rows or admitting a slot.
+    fn count_image_tokens_with(
+        &self,
+        _request: ImagePrompt,
+        preflight: Preflight,
+    ) -> Result<usize, StartError> {
+        if preflight.expired() {
+            return Err(StartError::Deadline);
+        }
+        Err(StartError::Unavailable(
+            "inline PNG input is not enabled".into(),
         ))
     }
 

@@ -77,14 +77,33 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+#[path = "expert_batch.rs"]
+mod expert_batch;
+#[path = "expert_prefill.rs"]
+pub(super) mod expert_prefill;
+pub(super) use expert_batch::GatePlan;
+#[path = "expert_ranges.rs"]
+mod expert_ranges;
+#[path = "ffn_arena.rs"]
+mod ffn_arena;
 #[path = "ffn_device.rs"]
 mod ffn_device;
+#[path = "hc_device.rs"]
+mod hc_device;
+#[path = "head.rs"]
+pub(crate) mod head;
+#[path = "router_device.rs"]
+mod router_device;
+pub(crate) use hc_device::HcDevice;
 #[path = "gdn_device.rs"]
 mod gdn_device;
 #[allow(unused_imports)]
 pub(crate) use gdn_device::GdnDevice;
 #[path = "moe_ffn.rs"]
 mod moe_ffn;
+#[path = "qsa_context.rs"]
+mod qsa_context;
+pub(crate) use qsa_context::MixerContext;
 // M8's pinned QSA layer: one approved card, a page-mapped arena published by a
 // cursor, and the two selected-attention entries of `qsa_selected_f32.cubin`.
 // The eval wires these entry points after this cut, as `cuda::mod` already does
@@ -95,7 +114,7 @@ mod qsa_device;
 // The cache module and the fixtures name M5's residency owner through
 // `q5_plane`; the fixtures also name the layer-0 planes every FFN call takes.
 #[allow(unused_imports)]
-pub(super) use ffn_device::{FfnDevice, FfnMemory};
+pub(super) use ffn_device::{ActivationFormat, BatchRequest, ExpertInput, FfnDevice, FfnMemory};
 #[allow(unused_imports)]
 pub(super) use moe_ffn::{FfnExpert, FfnOutput, FfnRows};
 #[allow(unused_imports)]
@@ -178,6 +197,50 @@ const IQ4_NL_DOWN: usize = 6;
 const Q5_0_DOWN: usize = 7;
 const Q8_0_DOWN: usize = 8;
 const PROJECTION_SLOTS: usize = 9;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum ExpertProjection {
+    #[default]
+    Ordered,
+    Warp,
+    Prepared,
+}
+
+// The Q5_0 entry already uses warp cooperation and keeps its legacy ABI.
+const WARP_PROJECTIONS: [Option<&CStr>; PROJECTION_SLOTS] = [
+    Some(c"daflash_iq2_s_expert_warp_v1"),
+    Some(c"daflash_iq3_xxs_expert_warp_v1"),
+    Some(c"daflash_iq4_xs_expert_warp_v1"),
+    Some(c"daflash_q6_k_expert_warp_v1"),
+    Some(c"daflash_q8_0_gate_up_expert_warp_v1"),
+    Some(c"daflash_q2_0_expert_warp_v1"),
+    Some(c"daflash_iq4_nl_expert_warp_v1"),
+    None,
+    Some(c"daflash_q8_0_expert_warp_v1"),
+];
+
+const PREPARED_PROJECTIONS: [&CStr; PROJECTION_SLOTS] = [
+    c"daflash_iq2_s_expert_q8k_v1",
+    c"daflash_iq3_xxs_expert_q8k_v1",
+    c"daflash_iq4_xs_expert_q8k_v1",
+    c"daflash_q6_k_expert_q8k_v1",
+    c"daflash_q8_0_gate_up_expert_q8_v1",
+    c"daflash_q2_0_expert_q8_v1",
+    c"daflash_iq4_nl_expert_q8_v1",
+    c"daflash_q5_0_expert_q8_v1",
+    c"daflash_q8_0_expert_q8_v1",
+];
+
+impl ExpertProjection {
+    fn binding(self, row: usize) -> (&'static CStr, c_uint) {
+        let spec = &PROJECTIONS[row];
+        match (self, WARP_PROJECTIONS[row]) {
+            (Self::Warp, Some(entry)) => (entry, spec.rows.div_ceil(4) as c_uint),
+            (Self::Prepared, _) => (PREPARED_PROJECTIONS[row], spec.rows.div_ceil(4) as c_uint),
+            _ => (spec.entry, spec.grid),
+        }
+    }
+}
 
 /// Every packed projection the image serves, gate/up rows first then down rows.
 /// The ordered scalar expansion of each entry is its exact contract; gate/up
@@ -403,6 +466,21 @@ driver_operations! {
         "cuMemcpyHtoD_v2" is unsafe extern "C" fn(CUdeviceptr, *const c_void, size_t) -> c_int,
     memcpy_d_to_h:
         "cuMemcpyDtoH_v2" is unsafe extern "C" fn(*mut c_void, CUdeviceptr, size_t) -> c_int,
+    stream_create: "cuStreamCreate" is unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int,
+    stream_sync: "cuStreamSynchronize" is unsafe extern "C" fn(*mut c_void) -> c_int,
+    stream_query: "cuStreamQuery" is unsafe extern "C" fn(*mut c_void) -> c_int,
+    stream_destroy: "cuStreamDestroy_v2" is unsafe extern "C" fn(*mut c_void) -> c_int,
+    event_create: "cuEventCreate" is unsafe extern "C" fn(*mut *mut c_void, c_uint) -> c_int,
+    event_record: "cuEventRecord" is unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
+    event_destroy: "cuEventDestroy_v2" is unsafe extern "C" fn(*mut c_void) -> c_int,
+    stream_wait_event:
+        "cuStreamWaitEvent" is unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int,
+    mem_host_alloc: "cuMemHostAlloc" is unsafe extern "C" fn(*mut *mut c_void, size_t, c_uint) -> c_int,
+    mem_free_host: "cuMemFreeHost" is unsafe extern "C" fn(*mut c_void) -> c_int,
+    memcpy_h_to_d_async:
+        "cuMemcpyHtoDAsync_v2" is unsafe extern "C" fn(CUdeviceptr, *const c_void, size_t, *mut c_void) -> c_int,
+    memcpy_d_to_h_async:
+        "cuMemcpyDtoHAsync_v2" is unsafe extern "C" fn(*mut c_void, CUdeviceptr, size_t, *mut c_void) -> c_int,
     launch_kernel:
         "cuLaunchKernel" is unsafe extern "C" fn(
             CUfunction, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint, c_uint,
@@ -459,11 +537,12 @@ impl InventorySource for Probes {
     }
 }
 
-/// One device this backend opened and alone owns.
+/// One device and its private context or eval-owned mixer lease.
 struct Device {
     uuid: [u8; 16],
     handle: RouteHandle,
     context: CUcontext,
+    mixer: Option<std::rc::Rc<MixerContext>>,
     module: CUmodule,
     /// One resolved entry per advertised variant, in `VARIANTS` order.
     entries: [CUfunction; SLOTS],
@@ -473,6 +552,8 @@ struct Device {
     /// One resolved entry per `PROJECTIONS` row, null until a typed admission
     /// or the layer-0 chain first needs that format.
     projections: [CUfunction; PROJECTION_SLOTS],
+    projection_mode: ExpertProjection,
+    batch: Option<expert_batch::Batch>,
     /// The resident maximum-width activation of one staged submission.
     activation: CUdeviceptr,
     /// The resident maximum-row readback of one staged submission.
@@ -509,6 +590,14 @@ impl ExpertBackend {
     /// advertised entry; the caller verifies its digest and leaves
     /// `CUDA_FORCE_PTX_JIT` unset.
     pub(super) fn open(cubin: &Path, allowed: &[[u8; 16]]) -> Result<Self, String> {
+        Self::open_in(cubin, allowed, None)
+    }
+
+    fn open_in(
+        cubin: &Path,
+        allowed: &[[u8; 16]],
+        shared: Option<&std::rc::Rc<MixerContext>>,
+    ) -> Result<Self, String> {
         if allowed.is_empty() {
             return Err("no approved device uuid".to_owned());
         }
@@ -520,15 +609,26 @@ impl ExpertBackend {
         }
         let image = CString::new(cubin.as_os_str().as_encoded_bytes())
             .map_err(|_| "cubin path contains a NUL byte".to_owned())?;
-        // Safety: the soname resolves to the installed driver, or this is an error.
-        let library = load()?;
-        // Safety: `library` is live and keeps every resolved entry point loaded.
-        let driver = match unsafe { Driver::resolve(library) } {
-            Ok(driver) => driver,
-            Err(error) => {
-                // Safety: nothing was resolved from the handle to keep alive.
-                unsafe { libc::dlclose(library) };
-                return Err(error);
+        let mixer = if let Some(owner) = shared {
+            let [uuid] = allowed else {
+                return Err("a mixer context lease requires exactly one expert card".into());
+            };
+            Some(MixerContext::attach(*uuid, Some(owner))?)
+        } else {
+            None
+        };
+        let (driver, library) = if let Some(owner) = &mixer {
+            (owner.driver(), ptr::null_mut())
+        } else {
+            let library = load()?;
+            // SAFETY: the private handle keeps all resolved entry points live.
+            match unsafe { Driver::resolve(library) } {
+                Ok(driver) => (driver, library),
+                Err(error) => {
+                    // SAFETY: no driver entry point escaped this branch.
+                    unsafe { libc::dlclose(library) };
+                    return Err(error);
+                }
             }
         };
         // From here the handle is this backend's, so every failure below is one
@@ -554,10 +654,10 @@ impl ExpertBackend {
         // A current context here belongs to another owner: refuse before the
         // first `cuCtxCreate_v2` instead of adopting it.
         let opened = no_foreign_context(&driver).and_then(|()| {
-            accepted.iter().try_for_each(|&(uuid, device, handle)| {
-                // Safety: the identity was re-read from this driver and the
-                // image is the caller's checked cubin.
-                unsafe { backend.open_device(uuid, device, handle, &image) }
+            accepted.into_iter().try_for_each(|(uuid, device, handle)| {
+                // SAFETY: the identity was re-read from this driver; this
+                // optional lease was checked for the only accepted UUID.
+                unsafe { backend.open_device(uuid, device, handle, &image, mixer.clone()) }
             })
         });
         match opened {
@@ -721,27 +821,37 @@ impl ExpertBackend {
         device: CUdevice,
         handle: RouteHandle,
         image: &CStr,
+        mixer: Option<std::rc::Rc<MixerContext>>,
     ) -> Result<(), String> {
-        let mut context: CUcontext = ptr::null_mut();
-        // Safety: the out parameter points at one live context slot for this
-        // thread's private context on the verified device.
-        check(
-            unsafe { (self.driver.ctx_create)(&mut context, 0, device) },
-            "context create",
-        )?;
-        if context.is_null() {
-            return Err("context create reported success without a context".to_owned());
-        }
-        // The context belongs to this backend from here on, also on the error
-        // paths below: one retirement owns it exactly once.
+        let private = mixer.is_none();
+        let context = if let Some(owner) = &mixer {
+            owner.raw()
+        } else {
+            let mut context = ptr::null_mut();
+            // SAFETY: out-slot for a private context on the verified card.
+            check(
+                unsafe { (self.driver.ctx_create)(&mut context, 0, device) },
+                "context create",
+            )?;
+            if context.is_null() {
+                return Err("context create reported success without a context".to_owned());
+            }
+            context
+        };
+        // Record ownership before loading the module or allocating scratch.
+        // A partial shared admission poisons the graph and cannot be retried
+        // on the same lease; only the last owner reclaims context resources.
         self.devices.push(Device {
             uuid,
             handle,
             context,
+            mixer,
             module: ptr::null_mut(),
             entries: [ptr::null_mut(); SLOTS],
             ffn: [ptr::null_mut(); moe_ffn::ENTRIES],
             projections: [ptr::null_mut(); PROJECTION_SLOTS],
+            projection_mode: ExpertProjection::Ordered,
+            batch: None,
             activation: 0,
             output: 0,
             planes: [0; SLOTS],
@@ -754,12 +864,14 @@ impl ExpertBackend {
         let driver = self.driver;
         // `cuCtxCreate_v2` leaves the new context current; the null boundary is
         // restored before `scoped` re-enters it for the remaining steps.
-        check(
-            unsafe { (driver.ctx_set_current)(ptr::null_mut()) },
-            "detach new context",
-        )?;
-        // Safety: the context is this backend's own; module, entry and fixed
-        // allocations are filled here and owned through one retirement.
+        if private {
+            check(
+                unsafe { (driver.ctx_set_current)(ptr::null_mut()) },
+                "detach new context",
+            )?;
+        }
+        // SAFETY: the context is live and thread-local. Expert-owned device
+        // resources are scoped to its lifetime even when the lease is shared.
         unsafe {
             scoped(&driver, context, || {
                 let device = &mut self.devices[index];
@@ -809,6 +921,29 @@ impl ExpertBackend {
         let driver = self.driver;
         let mut failure = Ok(());
         for device in self.devices.drain(..) {
+            if self.poisoned
+                && let Some(owner) = &device.mixer
+            {
+                owner.poison();
+            }
+            if let Some(batch) = device.batch {
+                // SAFETY: only this thread owns the context. Free host staging
+                // while its owning context is current and after any pending DMA.
+                let release =
+                    unsafe { scoped(&driver, device.context, || batch.release_host(&driver)) };
+                if release.is_err()
+                    && let Some(owner) = &device.mixer
+                {
+                    owner.poison();
+                }
+                failure = failure.and(release);
+            }
+            if let Some(owner) = device.mixer {
+                // The graph still owns its module, arena, and stream objects.
+                // Pinned host storage settled (or was quarantined) above.
+                failure = failure.and(MixerContext::release(owner));
+                continue;
+            }
             // Safety: the context was created on this thread by this driver and
             // is used by no entry point afterwards.
             let status = unsafe { (driver.ctx_destroy)(device.context) };
@@ -841,6 +976,12 @@ impl ExpertBackend {
     fn usable(&self) -> Result<(), String> {
         if self.poisoned {
             Err("the backend is poisoned by an earlier error".to_owned())
+        } else if self
+            .devices
+            .iter()
+            .any(|d| d.mixer.as_ref().is_some_and(|c| !c.is_live()))
+        {
+            Err("experts share a poisoned mixer context".into())
         } else {
             Ok(())
         }
@@ -1213,8 +1354,8 @@ fn no_foreign_context(driver: &Driver) -> Result<(), String> {
 
 /// Runs `work` with one accepted context current and restores the null boundary.
 ///
-/// Safety: `context` was created on this thread by `driver` and no other owner
-/// uses it.
+/// Safety: this thread owns a live context or holds its local lease. Callers
+/// on a shared context serialize enqueues through the eval owner.
 unsafe fn scoped<T>(
     driver: &Driver,
     context: CUcontext,
@@ -1393,23 +1534,22 @@ unsafe fn projection_entry(
     device: &mut Device,
     row: usize,
 ) -> Result<(CUfunction, c_uint), String> {
-    let described = &PROJECTIONS[row];
+    let (entry, grid) = device.projection_mode.binding(row);
     if device.projections[row].is_null() {
         let mut function: CUfunction = ptr::null_mut();
         // Safety: the module is live in the current context and the name is one
         // static C string of this table.
-        let status = unsafe {
-            (driver.module_get_function)(&mut function, device.module, described.entry.as_ptr())
-        };
+        let status =
+            unsafe { (driver.module_get_function)(&mut function, device.module, entry.as_ptr()) };
         if status != CUDA_SUCCESS || function.is_null() {
             return Err(format!(
                 "the image has no {} entry: CUresult {status}",
-                described.entry.to_string_lossy()
+                entry.to_string_lossy()
             ));
         }
         device.projections[row] = function;
     }
-    Ok((device.projections[row], described.grid))
+    Ok((device.projections[row], grid))
 }
 
 /// Rejects a status other than `CUDA_SUCCESS`, keeping the raw numeric code.

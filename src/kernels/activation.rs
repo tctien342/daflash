@@ -69,7 +69,20 @@ enum Values<'a> {
     F32(Cow<'a, [f32]>),
     Bf16(Vec<u8>),
     Q8_0(Vec<u8>),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    Q2Wave {
+        bytes: Vec<u8>,
+        operand: super::simd::Q2Wave,
+    },
     Q8K(Vec<u8>),
+}
+
+/// A borrowed view of the exact little-endian blocks used by the prepared dot.
+pub(crate) enum PreparedQ8<'a> {
+    /// 34 bytes per 32 lanes: an f16 scale and 32 signed quants.
+    Q8_0 { width: usize, bytes: &'a [u8] },
+    /// 292 bytes per 256 lanes: an f32 scale, 256 signed quants, and 16 i16 sums.
+    Q8K { width: usize, bytes: &'a [u8] },
 }
 
 /// Prepare once using the CPU vec_dot type for the stored weight dtype, with
@@ -80,6 +93,14 @@ pub fn prepare_projection_input(
     dtype: DType,
     input: &[f32],
 ) -> Result<PreparedInput<'_>, ActivationError> {
+    prepare_input(dtype, input, false)
+}
+
+fn prepare_input(
+    dtype: DType,
+    input: &[f32],
+    routed: bool,
+) -> Result<PreparedInput<'_>, ActivationError> {
     use DType::*;
     let width = input.len();
     let invalid = ActivationError::InvalidWidth { dtype, width };
@@ -89,6 +110,17 @@ pub fn prepare_projection_input(
     if let Some(lane) = input.iter().position(|x| !x.is_finite()) {
         return Err(ActivationError::NonFiniteInput { lane });
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let expert_leaf = routed.then(|| super::simd::select_expert(dtype)).flatten();
+    let q8_k = encode_q8_k;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let q8_k = if expert_leaf.is_some() {
+        encode_q8_k_expert
+    } else {
+        q8_k
+    };
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = routed;
     let values = match dtype {
         F32 => Values::F32(Cow::Borrowed(input)),
         BF16 => Values::Bf16(encode_blocks(dtype, input, 1, 2, encode_bf16)?),
@@ -99,13 +131,9 @@ pub fn prepare_projection_input(
             Q8_0_BYTES,
             encode_q8_0,
         )?),
-        Q6K | IQ2S | IQ3XXS | IQ4XS => Values::Q8K(encode_blocks(
-            dtype,
-            input,
-            Q8_K_LANES,
-            Q8_K_BYTES,
-            encode_q8_k,
-        )?),
+        Q6K | IQ2S | IQ3XXS | IQ4XS => {
+            Values::Q8K(encode_blocks(dtype, input, Q8_K_LANES, Q8_K_BYTES, q8_k)?)
+        }
         F16 | Q4K | Q5K => return Err(ActivationError::UnsupportedWeightDtype { dtype }),
     };
     Ok(PreparedInput {
@@ -113,16 +141,60 @@ pub fn prepare_projection_input(
         width,
         values,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        leaf: super::simd::select(dtype),
+        leaf: expert_leaf.or_else(|| super::simd::select(dtype)),
     })
 }
 
 impl PreparedInput<'_> {
+    /// Prepare the same activation bytes and opt into the routed dot on a
+    /// supported CPU. Non-routed projections retain the ordinary leaf.
+    pub(crate) fn for_routed_expert(
+        dtype: DType,
+        input: &[f32],
+    ) -> Result<PreparedInput<'_>, ActivationError> {
+        prepare_input(dtype, input, true)
+    }
+
+    /// Reuse one transposed Q2_0 activation for all tiles of this miss.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn for_routed_wave(
+        dtype: DType,
+        input: &[f32],
+    ) -> Result<PreparedInput<'_>, ActivationError> {
+        let mut prepared = Self::for_routed_expert(dtype, input)?;
+        if dtype == DType::Q2_0
+            && let Values::Q8_0(bytes) = &mut prepared.values
+            && let Some(operand) = super::simd::prepare_q2_wave(bytes)?
+        {
+            prepared.values = Values::Q2Wave {
+                bytes: std::mem::take(bytes),
+                operand,
+            };
+            prepared.leaf = None;
+        }
+        Ok(prepared)
+    }
+
+    /// Borrow the checked Q8 operand without copying or re-encoding it.
+    /// The caller still selects the dot by the weight dtype used to prepare it.
+    /// F32 and BF16 operands are not Q8 encodings.
+    pub(crate) fn q8_blocks(&self) -> Option<PreparedQ8<'_>> {
+        let width = self.width;
+        match &self.values {
+            Values::Q8_0(bytes) => Some(PreparedQ8::Q8_0 { width, bytes }),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Values::Q2Wave { bytes, .. } => Some(PreparedQ8::Q8_0 { width, bytes }),
+            Values::Q8K(bytes) => Some(PreparedQ8::Q8K { width, bytes }),
+            Values::F32(_) | Values::Bf16(_) => None,
+        }
+    }
+
     /// Borrow the bytes the production encoder supplied to a packed leaf.
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn prepared_bytes(&self) -> Option<&[u8]> {
         match &self.values {
             Values::Bf16(bytes) | Values::Q8_0(bytes) | Values::Q8K(bytes) => Some(bytes),
+            Values::Q2Wave { bytes, .. } => Some(bytes),
             Values::F32(_) => None,
         }
     }
@@ -133,6 +205,8 @@ impl PreparedInput<'_> {
             Values::F32(input) => Values::F32(Cow::Owned(input.into_owned())),
             Values::Bf16(bytes) => Values::Bf16(bytes),
             Values::Q8_0(bytes) => Values::Q8_0(bytes),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Values::Q2Wave { bytes, operand } => Values::Q2Wave { bytes, operand },
             Values::Q8K(bytes) => Values::Q8K(bytes),
         };
         PreparedInput {
@@ -169,6 +243,15 @@ impl PreparedInput<'_> {
                 }
             });
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Values::Q2Wave { operand, .. } = &self.values {
+            check_row(self.dtype, packed, self.width)?;
+            #[cfg(test)]
+            SIMD_ENTRIES.with(|entries| entries.set(entries.get() + 1));
+            // SAFETY: only selected when common AVX2 and F16C are available,
+            // and check_row established the matching packed row extent.
+            return Ok(unsafe { operand.dot_row(packed) });
+        }
         self.dot_row_scalar(packed)
     }
 
@@ -186,6 +269,13 @@ impl PreparedInput<'_> {
                 q8_0_lane_dot(bytes, packed, self.width)
             }
             Values::Q8_0(bytes) => self.dot(
+                packed,
+                bytes
+                    .chunks_exact(Q8_0_BYTES)
+                    .flat_map(|b| dequant_quants(half(b), &b[2..])),
+            ),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Values::Q2Wave { bytes, .. } => self.dot(
                 packed,
                 bytes
                     .chunks_exact(Q8_0_BYTES)
@@ -423,6 +513,64 @@ fn encode_q8_0(input: &[f32], packed: &mut [u8]) -> Option<()> {
 }
 
 fn encode_q8_k(input: &[f32], packed: &mut [u8]) -> Option<()> {
+    encode_q8_k_with(input, packed, |id, x, qs| {
+        let mut sum = 0i16;
+        for (&x, q) in x.iter().zip(qs) {
+            // The pinned nearest_int is RNE in this range.
+            let v = (id * x).round_ties_even().min(127.0) as i8;
+            *q = v as u8;
+            sum += i16::from(v);
+        }
+        sum
+    })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn encode_q8_k_expert(input: &[f32], packed: &mut [u8]) -> Option<()> {
+    encode_q8_k_with(input, packed, |id, x, qs| {
+        // Safety: selected only with an AVX2 expert leaf, and the shared
+        // encoder validated the reciprocal and supplies complete 16-lane groups.
+        unsafe { super::simd::encode_q8_k_group(id, x, qs) }
+    })
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn routed_q8_k_preserves_every_prepared_byte() {
+    let compare = |x: &[f32]| {
+        let reference = prepare_projection_input(DType::IQ3XXS, x);
+        let chosen = PreparedInput::for_routed_expert(DType::IQ3XXS, x);
+        match (reference, chosen) {
+            (Ok(a), Ok(b)) => assert_eq!(a.prepared_bytes(), b.prepared_bytes()),
+            (Err(a), Err(b)) => assert_eq!(a, b),
+            other => panic!("different activation admission: {other:?}"),
+        }
+    };
+    compare(&[0.0; Q8_K_LANES]);
+    compare(&[f32::from_bits(1); Q8_K_LANES]);
+    compare(&[f32::MAX; Q8_K_LANES]);
+    compare(&[f32::NAN; Q8_K_LANES]);
+    // With maximum +127 or -127 the scaled half-integers are exact ties.
+    for sign in [1.0, -1.0] {
+        let mut input = [0.0; Q8_K_LANES];
+        for (i, x) in input.iter_mut().enumerate() {
+            *x = ((i * 47 % 251) as f32 - 125.0) + 0.5;
+        }
+        input[15] = 127.0 * sign;
+        input[16] = -127.0 * sign;
+        compare(&input);
+    }
+    let varied: Vec<f32> = (0..10 * Q8_K_LANES)
+        .map(|i| (i as f32 * 0.153).sin() * (0.125 + (i % 103) as f32))
+        .collect();
+    compare(&varied);
+}
+
+fn encode_q8_k_with(
+    input: &[f32],
+    packed: &mut [u8],
+    group: impl Fn(f32, &[f32], &mut [u8]) -> i16,
+) -> Option<()> {
     // Both pinned CPU paths delegate to quantize_row_q8_K_ref. Strict
     // comparison preserves the sign of the first maximum-magnitude lane.
     let max = input
@@ -446,15 +594,7 @@ fn encode_q8_k(input: &[f32], packed: &mut [u8]) -> Option<()> {
         .zip(quants.chunks_exact_mut(Q8_K_SUM_GROUP))
         .zip(sums.chunks_exact_mut(2))
     {
-        let mut total = 0i16;
-        for (&x, q) in x.iter().zip(qs) {
-            // In this range the reference's nearest_int is RNE. Its upper
-            // clamp is 127, and the finite product rounds no lower than -127.
-            let v = (id * x).round_ties_even().min(127.0) as i8;
-            *q = v as u8;
-            total += i16::from(v);
-        }
-        sum.copy_from_slice(&total.to_le_bytes());
+        sum.copy_from_slice(&group(id, x, qs).to_le_bytes());
     }
     Some(())
 }

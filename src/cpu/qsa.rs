@@ -82,6 +82,29 @@ pub(super) struct QsaUpdate {
     index_key: Vec<f32>,
     /// The pooled key of the block this cell completed, when it completed one.
     pooled: Option<Vec<f32>>,
+    tail_first: Option<[u32; 3]>,
+}
+
+impl QsaUpdate {
+    pub(super) fn slice_parts(&self) -> [&[f32]; 4] {
+        [
+            &self.key,
+            &self.value,
+            &self.index_key,
+            self.pooled.as_deref().unwrap_or(&[]),
+        ]
+    }
+
+    /// Restore a text-only slice after checking lengths against the bound QSA layer.
+    pub(super) fn from_slice([key, value, index_key, pooled]: [Vec<f32>; 4]) -> Self {
+        Self {
+            key,
+            value,
+            index_key,
+            pooled: (!pooled.is_empty()).then_some(pooled),
+            tail_first: None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -120,6 +143,8 @@ pub(super) struct QsaState {
     pooled: Vec<f32>,
     /// `[len % pool][index_width]`, the members of the incomplete block in order.
     tail: Vec<f32>,
+    /// Actual coordinates when the current pool begins in media-mode prefill.
+    tail_first: Option<[u32; 3]>,
 }
 
 /// A step's view of the KV rows: the committed cells plus the current one, which is not published
@@ -156,12 +181,21 @@ impl QsaState {
         p: &QsaParams,
         step: QsaInput<'_>,
     ) -> Result<(Vec<f32>, QsaUpdate), &'static str> {
+        self.prepare_at(p, step, None)
+    }
+
+    pub(super) fn prepare_at(
+        &mut self,
+        p: &QsaParams,
+        step: QsaInput<'_>,
+        rotary: Option<([u32; 3], [u64; 3])>,
+    ) -> Result<(Vec<f32>, QsaUpdate), &'static str> {
         let PreparedQsa {
             query,
             gate,
             kept,
             update,
-        } = self.prepare_inputs(p, step, false)?;
+        } = self.prepare_inputs(p, step, false, rotary)?;
         let step = Step {
             p,
             keys: &self.keys,
@@ -192,7 +226,7 @@ impl QsaState {
             kept,
             mut update,
         } = self
-            .prepare_inputs(p, step, true)
+            .prepare_inputs(p, step, true, None)
             .map_err(super::CpuError::Qsa)?;
         let mut out = device
             .prepare_layer(layer, self.len, &query, &update.key, &update.value, &kept)
@@ -211,6 +245,7 @@ impl QsaState {
         p: &QsaParams,
         step: QsaInput<'_>,
         device_resident: bool,
+        rotary: Option<([u32; 3], [u64; 3])>,
     ) -> Result<PreparedQsa, &'static str> {
         validate(p, &step, self, device_resident)?;
         let pos = self.len;
@@ -258,26 +293,35 @@ impl QsaState {
         }
         // Every head takes the same norm row, as the reference broadcasts one [head_width] weight
         // over the heads; the rotation then turns every head's own row.
+        let rotate = |row: &mut [f32]| match rotary {
+            Some((axes, sections)) => imrope(row, p.rotate, p.frequency_base, axes, sections),
+            None => rope(row, p.rotate, p.frequency_base, pos),
+        };
         for head in query.chunks_exact_mut(width) {
             rms_norm(head, q_norm, p.epsilon);
-            rope(head, p.rotate, p.frequency_base, pos);
+            rotate(head);
         }
 
         let mut key = key;
         for head in key.chunks_exact_mut(width) {
             rms_norm(head, k_norm, p.epsilon);
-            rope(head, p.rotate, p.frequency_base, pos);
+            rotate(head);
         }
 
         let mut index_query = index_query;
         for head in index_query.chunks_exact_mut(p.index_width) {
             rms_norm(head, index_q_norm, p.epsilon);
-            rope(head, p.rotate, p.frequency_base, pos);
+            rotate(head);
         }
 
         // The block this cell completes is pooled from its raw members, normed and rotated at its
         // first member. The tail still holds this block's earlier members.
         let blocks = cells / p.pool;
+        let first = if pos.is_multiple_of(p.pool) {
+            rotary.map(|(axes, _)| axes)
+        } else {
+            self.tail_first
+        };
         let pooled = if completes {
             let mut row = vec![0.0f32; p.index_width];
             for member in self
@@ -292,7 +336,11 @@ impl QsaState {
             let inv = 1.0 / p.pool as f32;
             row.iter_mut().for_each(|v| *v *= inv);
             rms_norm(&mut row, index_k_norm, p.epsilon);
-            rope(&mut row, p.rotate, p.frequency_base, (blocks - 1) * p.pool);
+            if let (Some(axes), Some((_, sections))) = (first, rotary) {
+                imrope(&mut row, p.rotate, p.frequency_base, axes, sections);
+            } else {
+                rope(&mut row, p.rotate, p.frequency_base, (blocks - 1) * p.pool);
+            }
             Some(row)
         } else {
             None
@@ -325,8 +373,24 @@ impl QsaState {
                 value,
                 index_key,
                 pooled,
+                tail_first: if completes { None } else { first },
             },
         })
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn operator_witness(
+        &mut self,
+        p: &QsaParams,
+        step: QsaInput<'_>,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<usize>, Vec<f32>), &'static str> {
+        let mut iq = step.index_query.clone();
+        for head in iq.chunks_exact_mut(p.index_width) {
+            rms_norm(head, step.index_q_norm, p.epsilon);
+            rope(head, p.rotate, p.frequency_base, self.len);
+        }
+        let staged = self.prepare_inputs(p, step, false, None)?;
+        Ok((staged.query, staged.update.key, staged.kept, iq))
     }
 
     /// Publishes a prepared step. Infallible: [`QsaState::prepare`] reserved the capacity.
@@ -341,7 +405,16 @@ impl QsaState {
             }
             None => self.tail.extend_from_slice(&delta.index_key),
         }
+        self.tail_first = delta.tail_first;
         self.len += 1;
+    }
+}
+
+#[cfg(test)]
+impl QsaState {
+    /// The committed pooled keys, `[complete blocks][index_width]`.
+    pub(super) fn pooled_rows(&self) -> &[f32] {
+        &self.pooled
     }
 }
 
@@ -449,6 +522,30 @@ fn rms_norm(x: &mut [f32], weight: &[f32], epsilon: f32) {
 /// The angle follows the reference's f32 recurrence: `theta_scale = base^(-2/rotate)` once, then
 /// the angle of a pair is the previous one times `theta_scale`, so a step's rotation matches the
 /// kernels that produce the artifact's reference logits.
+fn imrope(x: &mut [f32], rotate: usize, base: f32, axes: [u32; 3], sections: [u64; 3]) {
+    // The pinned layout [11,11,10,0] exhausts the three axes without
+    // entering the optional fourth section. The text-equivalent path keeps
+    // precisely the original scalar recurrence.
+    if axes[0] == axes[1] && axes[0] == axes[2] {
+        return rope(x, rotate, base, axes[0] as usize);
+    }
+    let half = rotate / 2;
+    let scale = base.powf(-2.0 / rotate as f32);
+    let mut theta = axes.map(|pos| pos as f32);
+    for i in 0..half {
+        let axis = i % 3;
+        // QFN only admits geometries whose IMRoPE sections cover all pairs.
+        debug_assert!((i as u64) < 3 * sections[axis]);
+        let (sin, cos) = theta[axis].sin_cos();
+        let (a, b) = (x[i], x[i + half]);
+        x[i] = a * cos - b * sin;
+        x[i + half] = a * sin + b * cos;
+        for theta in &mut theta {
+            *theta *= scale;
+        }
+    }
+}
+
 fn rope(x: &mut [f32], rotate: usize, frequency_base: f32, position: usize) {
     let half = rotate / 2;
     let theta_scale = frequency_base.powf(-2.0 / rotate as f32);
@@ -868,6 +965,23 @@ mod tests {
         );
         assert_eq!(kept_cells(&[0.5, 0.9], 2, 4, 8), (0..8).collect::<Vec<_>>());
         assert_eq!(kept_cells(&[], 8, 4, 3), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn media_imrope_interleaves_temporal_height_and_width() {
+        let mut row = [0.0; 64];
+        row[..32].fill(1.0);
+        imrope(&mut row, 64, 1.0, [0, 1, 2], [11, 11, 10]);
+        let expected = [
+            (1.0, 0.0),
+            (0.540_302_3, 0.841_470_96),
+            (-0.416_146_84, 0.909_297_4),
+        ];
+        for (i, (cos, sin)) in row[..32].iter().zip(&row[32..]).enumerate() {
+            let (c, s) = expected[i % 3];
+            assert!((cos - c).abs() < 1e-7);
+            assert!((sin - s).abs() < 1e-7);
+        }
     }
 
     #[test]

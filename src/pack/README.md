@@ -1,5 +1,7 @@
 # Internal PLE-only pack acquisition
 
+**Contracts:** [loader](../../modules/loader/README.md) (LOD-02, disk-backed PLE) and [cache](../../modules/cache/README.md) (CAC-01). This page describes the implementation; the contracts above are the specification.
+
 **Contracts:** LOD-02/04, CAC-01. `disk_ple` is linked only for library tests. Ordinary `QfnPack::open`, inspect, eval and serve are unchanged.
 
 A trusted caller identifies one PLE-only entry in an ordered manifest of original shard lengths and digests and supplies its separately trusted imported footer pin. The candidate checks cache-independent snapshot bytes, reopens that backing first, checks the authenticated original revision, split and tensor descriptor, then takes ordinary snapshots of companion shards only. All indices must pass the split validator and the caller's model schema check. A mixed, missing, mismatched or corrupt PLE shard is not eligible for snapshot fallback. The PLE table is deliberately absent from generic tensor lookup.

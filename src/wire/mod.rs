@@ -3,7 +3,9 @@ mod body;
 mod boot;
 mod chat;
 mod http;
+mod image;
 mod messages;
+mod models;
 mod panel;
 mod pump;
 mod responses;
@@ -83,6 +85,7 @@ fn target(path: &str) -> Option<Target> {
     match path {
         "/healthz" => Some(Target::Health),
         "/v1/engine/stats" => Some(Target::EngineStats),
+        "/v1/models" => Some(Target::Models),
         "/v1/chat/completions" => Some(Target::Chat),
         "/v1/messages" => Some(Target::Messages),
         "/v1/messages/count_tokens" => Some(Target::MessagesCount),
@@ -212,6 +215,7 @@ fn serve_connection(
             }
             conn.json(200, &engine.engine_stats())
         }
+        Route::Models => conn.json(200, &models::ModelRoutes::discovery()),
         Route::Chat => {
             let chat = match chat::decode(&body, defaults.max_tokens()) {
                 Ok(chat) => chat,
@@ -219,6 +223,10 @@ fn serve_connection(
             };
             if !conn.is_live() {
                 return Ok(());
+            }
+            let (model, context_limit) = chat.model_selector();
+            if let Err(error) = defaults.models.require_loaded(model, context_limit) {
+                return conn.error(&error);
             }
             if !await_startup(&mut conn, engine)? {
                 return Ok(());
@@ -233,6 +241,9 @@ fn serve_connection(
             if !conn.is_live() {
                 return Ok(());
             }
+            if let Err(error) = defaults.models.require_loaded(create.request.model(), None) {
+                return conn.error(&error);
+            }
             if !await_startup(&mut conn, engine)? {
                 return Ok(());
             }
@@ -246,6 +257,9 @@ fn serve_connection(
             if !conn.is_live() {
                 return Ok(());
             }
+            if let Err(error) = defaults.models.require_loaded(count.model(), None) {
+                return conn.error(&error);
+            }
             messages::count(&mut conn, engine, count)
         }
         Route::Responses => {
@@ -255,6 +269,9 @@ fn serve_connection(
             };
             if !conn.is_live() {
                 return Ok(());
+            }
+            if let Err(error) = defaults.models.require_loaded(create.model(), None) {
+                return conn.error(&error);
             }
             if !await_startup(&mut conn, engine)? {
                 return Ok(());
@@ -268,6 +285,9 @@ fn serve_connection(
             };
             if !conn.is_live() {
                 return Ok(());
+            }
+            if let Err(error) = defaults.models.require_loaded(&count.model, None) {
+                return conn.error(&error);
             }
             responses::count(&mut conn, engine, count)
         }

@@ -3,20 +3,30 @@ mod attention;
 mod budget;
 #[cfg(test)]
 mod checkpoint;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod eval_profile;
 mod gdn;
 mod hc;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod hc_qualification;
+mod image;
 mod moe;
 pub mod numa;
 mod packed;
 mod ple;
 mod ple_source;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod prefill;
 mod qsa;
+pub mod slices;
 
 use core::fmt;
 use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use crate::gpu_experts::{GdnDevice, GpuExperts, QsaDevice, QsaKernel};
+use crate::gpu_experts::{
+    GdnDevice, GpuExperts, HcDevice, HybridOptions, QsaDevice, QsaKernel, head::HeadDevice,
+};
 #[cfg(test)]
 use crate::manifest::TensorInfo;
 use crate::{
@@ -30,8 +40,12 @@ pub(crate) use checkpoint::{
     CpuCheckpoint, CpuCheckpointCounters, CpuCheckpointError, CpuCheckpointLayout, CpuGeneration,
     CpuStateSchema, RestoredCpu, checkpoint_cpu_counters, with_checkpoint_copy_hook,
 };
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use eval_profile::{Op, measure};
 use gdn::GdnState;
 use hc::{Mixer, scatter};
+use image::Cursor;
+pub(crate) use image::ImageRow;
 use moe::Moe;
 use numa::CpuExecution;
 #[cfg(test)]
@@ -66,6 +80,10 @@ pub enum CpuError {
     GpuQsa(String),
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     GpuGdn(String),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    GpuHc(String),
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    GpuRouter(String),
     Layer {
         index: usize,
         source: Box<CpuError>,
@@ -93,6 +111,10 @@ impl fmt::Display for CpuError {
             Self::GpuQsa(error) => write!(f, "CUDA QSA: {error}"),
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Self::GpuGdn(error) => write!(f, "CUDA GDN: {error}"),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::GpuHc(error) => write!(f, "CUDA HC: {error}"),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            Self::GpuRouter(error) => write!(f, "CUDA router: {error}"),
             Self::Layer { index, source } => write!(f, "QFN layer {index}: {source}"),
         }
     }
@@ -139,12 +161,15 @@ enum Pending {
     Qsa(QsaUpdate),
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     GdnDevice,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    QsaDevice,
 }
 
 struct PreparedStep {
     layers: Vec<Pending>,
     ple: PleUpdate,
     logits: Vec<f32>,
+    media: Option<Cursor>,
 }
 
 impl LayerState {
@@ -154,6 +179,8 @@ impl LayerState {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             (Self::Gdn(state), Pending::GdnDevice) => debug_assert_eq!(state.logical_f32_len(), 0),
             (Self::Qsa(state), Pending::Qsa(next)) => state.commit(next),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            (Self::Qsa(_), Pending::QsaDevice) => {}
             _ => unreachable!("state and prepared delta are paired by the graph"),
         }
     }
@@ -224,69 +251,177 @@ impl Layer {
         x: &mut [f32],
         width: usize,
         eps: f32,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] gpu: Option<(
+        media_axes: Option<[u32; 3]>,
+        mut slice: Option<&mut slices::LayerCapture<'_>>,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] mut gpu: Option<(
             usize,
             usize,
             EvalDevice<'_, '_>,
         )>,
     ) -> Result<Pending, CpuError> {
+        let (pending, mixed, injection) = self.prepare_expert_input::<false>(
+            state,
+            x,
+            width,
+            eps,
+            media_axes,
+            slice.as_deref_mut(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            gpu.as_mut()
+                .map(|(pos, index, gpu)| (*pos, *index, gpu.reborrow())),
+        )?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let (experts, qsa, gdn) = match gpu {
-            Some((_, layer, EvalDevice::Experts(device))) => (Some((layer, device)), None, None),
+        let y = match gpu {
+            Some((_, i, EvalDevice::Experts(experts))) => {
+                self.moe.run_gpu(&mixed, i, experts, None)
+            }
+            Some((_, i, EvalDevice::Mixers(devices))) => {
+                if let Some(experts) = devices.experts.as_mut() {
+                    self.moe.run_gpu(
+                        &mixed,
+                        i,
+                        experts,
+                        devices.hc.as_mut().filter(|hc| hc.has_router()),
+                    )
+                } else {
+                    self.moe.run(&mixed)
+                }
+            }
+            None => self.moe.run(&mixed),
+        }?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let y = self.moe.run(&mixed)?;
+        if let Some(slice) = slice {
+            slice.record("moe", &[&mixed, &y])?;
+        }
+        Self::scatter_expert(x, &y, &injection)?;
+        Ok(pending)
+    }
+
+    fn prepare_expert_input<const PREFILL: bool>(
+        &self,
+        state: &mut LayerState,
+        x: &mut [f32],
+        width: usize,
+        eps: f32,
+        media_axes: Option<[u32; 3]>,
+        mut slice: Option<&mut slices::LayerCapture<'_>>,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] gpu: Option<(
+            usize,
+            usize,
+            EvalDevice<'_, '_>,
+        )>,
+    ) -> Result<(Pending, Vec<f32>, Vec<f32>), CpuError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let (qsa, gdn, mut hc) = match gpu {
             Some((pos, layer, EvalDevice::Mixers(devices))) => {
                 let qsa = devices
                     .qsa
                     .as_mut()
                     .filter(|qsa| qsa.manages(layer))
-                    .map(|qsa| (layer, qsa));
+                    .map(|qsa| (pos, layer, qsa));
                 let gdn = devices
                     .gdn
                     .as_mut()
                     .filter(|gdn| gdn.manages(layer))
                     .map(|gdn| (pos, layer, gdn));
-                let experts = devices.experts.as_mut().map(|gpu| (layer, gpu));
-                (experts, qsa, gdn)
+                let hc = devices.hc.as_mut().map(|device| (layer, device));
+                (qsa, gdn, hc)
             }
-            None => (None, None, None),
+            Some((_, _, EvalDevice::Experts(_))) | None => (None, None, None),
         };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let (mixed, injection) = match hc.as_mut() {
+            Some((layer, device)) => {
+                measure(Op::CudaHc, || device.mix(*layer, false, x)).map_err(CpuError::GpuHc)
+            }
+            None => measure(Op::HcAttention, || self.attention.mix(x, width, eps)),
+        }?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let (mixed, injection) = self.attention.mix(x, width, eps)?;
+        if let Some(slice) = slice.as_deref_mut() {
+            slice.record("hc-attn", &[x, &mixed, &injection])?;
+        }
         let (y, pending) = match (&self.mixer, state) {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             (TokenMixer::Gdn(_), LayerState::Gdn(_)) if gdn.is_some() => {
                 let (pos, layer, device) = gdn.expect("matched a device-owned GDN layer");
-                let y = device
-                    .prepare(pos, layer, &mixed)
-                    .map_err(CpuError::GpuGdn)?;
+                let y = measure(Op::CudaGdn, || {
+                    if PREFILL {
+                        device.prepare_prefill(pos, layer, &mixed)
+                    } else {
+                        device.prepare(pos, layer, &mixed)
+                    }
+                })
+                .map_err(CpuError::GpuGdn)?;
                 (y, Pending::GdnDevice)
             }
             (TokenMixer::Gdn(m), LayerState::Gdn(s)) => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let (y, next) = measure(Op::CpuGdn, || m.prepare(s, &mixed))?;
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
                 let (y, next) = m.prepare(s, &mixed)?;
                 (y, Pending::Gdn(next))
             }
+            (TokenMixer::Qsa(m), LayerState::Qsa(s)) if media_axes.is_some() => {
+                let (y, next) = m.prepare_media(s, &mixed, media_axes.expect("matched media"))?;
+                (y, Pending::Qsa(next))
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            (TokenMixer::Qsa(_), LayerState::Qsa(_))
+                if qsa.as_ref().is_some_and(|(_, _, device)| device.is_full()) =>
+            {
+                let (pos, layer, device) = qsa.expect("matched a full QSA layer");
+                let y = measure(Op::CudaQsa, || {
+                    if PREFILL {
+                        device.prepare_prefill(pos, layer, &mixed)
+                    } else {
+                        device.prepare_full(layer, pos, &mixed)
+                    }
+                })
+                .map_err(CpuError::GpuQsa)?;
+                (y, Pending::QsaDevice)
+            }
             (TokenMixer::Qsa(m), LayerState::Qsa(s)) => {
-                let (y, next) = m.prepare(
-                    s,
-                    &mixed,
-                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                    qsa,
-                )?;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let (y, next) = measure(Op::CpuQsa, || {
+                    m.prepare(s, &mixed, qsa.map(|(_, layer, device)| (layer, device)))
+                })?;
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                let (y, next) = m.prepare(s, &mixed)?;
                 (y, Pending::Qsa(next))
             }
             _ => unreachable!("bound layer and state are paired by the graph"),
         };
+        if let Some(slice) = slice.as_deref_mut() {
+            slice.mixer(&mixed, &y, &pending)?;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        measure(Op::HcScatter, || scatter(x, &y, &injection));
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         scatter(x, &y, &injection);
 
-        let (mixed, injection) = self.ffn.mix(x, width, eps)?;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let y = match experts {
-            Some((layer, gpu)) => self.moe.run_gpu(&mixed, layer, gpu),
-            None => self.moe.run(&mixed),
+        let (mixed, injection) = match hc.as_mut() {
+            Some((layer, device)) => {
+                measure(Op::CudaHc, || device.mix(*layer, true, x)).map_err(CpuError::GpuHc)
+            }
+            None => measure(Op::HcFfn, || self.ffn.mix(x, width, eps)),
         }?;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let y = self.moe.run(&mixed)?;
-        scatter(x, &y, &injection);
-        finite(x, "HC residual")?;
-        Ok(pending)
+        let (mixed, injection) = self.ffn.mix(x, width, eps)?;
+        if let Some(slice) = slice.as_deref_mut() {
+            slice.record("hc-ffn", &[x, &mixed, &injection])?;
+        }
+        Ok((pending, mixed, injection))
+    }
+
+    fn scatter_expert(x: &mut [f32], y: &[f32], injection: &[f32]) -> Result<(), CpuError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        measure(Op::HcScatter, || scatter(x, y, injection));
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        scatter(x, y, injection);
+        finite(x, "HC residual")
     }
 }
 
@@ -319,6 +454,7 @@ struct Frontier {
     layers: Vec<LayerState>,
     ple: PleState,
     pos: u64,
+    media: Option<Cursor>,
 }
 
 /// Ordered state for one text sequence and one validated pinned QFN pack.
@@ -334,6 +470,8 @@ struct DeviceMixers<'pack> {
     experts: Option<GpuExperts<'pack>>,
     qsa: Option<QsaDevice>,
     gdn: Option<GdnDevice>,
+    hc: Option<HcDevice>,
+    head: Option<HeadDevice>,
 }
 
 /// Development eval with exclusive ownership of the CPU and CUDA token
@@ -342,6 +480,7 @@ struct DeviceMixers<'pack> {
 pub struct GpuMixerEval<'pack> {
     cpu: QfnCpu<'pack>,
     devices: DeviceMixers<'pack>,
+    dense_prompt: Option<prefill::Schedule>,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -364,8 +503,10 @@ impl<'pack> GpuMixerEval<'pack> {
         Self::open_hybrid(
             pack,
             tokens,
-            qsa.map(|(path, preset)| (path, preset, false)),
+            qsa.map(|(path, preset)| (path, preset, false, false)),
             gdn,
+            None,
+            None,
             None,
         )
     }
@@ -375,29 +516,292 @@ impl<'pack> GpuMixerEval<'pack> {
     pub fn open_hybrid(
         pack: &'pack QfnPack,
         tokens: usize,
-        qsa: Option<(&std::path::Path, &str, bool)>,
+        qsa: Option<(&std::path::Path, &str, bool, bool)>,
         gdn: Option<(&std::path::Path, bool)>,
+        hc: Option<&std::path::Path>,
         experts: Option<&std::path::Path>,
+        execution: Option<Arc<CpuExecution>>,
     ) -> Result<Self, String> {
-        use crate::gpu_experts::{mixer_cards, open_gdn, open_qsa};
-        let mut cpu = QfnCpu::new(pack).map_err(|error| error.to_string())?;
+        Self::open_devices(
+            pack, tokens, qsa, gdn, hc, experts, None, None, None, None, execution,
+        )
+    }
+
+    /// Eval-only head and optional routed-gate placement; serving is unchanged.
+    pub fn open_eval_with_head(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        options: &HybridOptions,
+        head: &std::path::Path,
+        router: Option<&std::path::Path>,
+        execution: Option<Arc<CpuExecution>>,
+    ) -> Result<Self, String> {
+        Self::open_prompt_eval(pack, tokens, options, head, router, None, execution)
+    }
+
+    /// Like the full eval constructor, but an explicit dense prompt width
+    /// reserves its chunk scratch before the expert arena sizes its cache.
+    /// A session admitted this way cannot execute scalar steps.
+    pub fn open_prompt_eval(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        options: &HybridOptions,
+        head: &std::path::Path,
+        router: Option<&std::path::Path>,
+        dense_width: Option<usize>,
+        execution: Option<Arc<CpuExecution>>,
+    ) -> Result<Self, String> {
+        Self::open_devices(
+            pack,
+            tokens,
+            options.qsa(),
+            options.gdn(),
+            options.hc(),
+            options.experts(),
+            Some(head),
+            None,
+            router,
+            dense_width.map(prefill::Schedule::Chunks),
+            execution,
+        )
+    }
+
+    /// Eval-only admission for one whole prompt over bounded mixer tiles.
+    #[doc(hidden)]
+    pub fn open_layer_prompt_eval(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        options: &HybridOptions,
+        head: &std::path::Path,
+        router: Option<&std::path::Path>,
+        tile: usize,
+        execution: Option<Arc<CpuExecution>>,
+    ) -> Result<Self, String> {
+        if !(1..=Self::LAYER_PROMPT_MAX).contains(&tokens) {
+            return Err("layer-major eval requires 1–4096 tokens".into());
+        }
+        Self::open_devices(
+            pack,
+            tokens,
+            options.qsa(),
+            options.gdn(),
+            options.hc(),
+            options.experts(),
+            Some(head),
+            None,
+            router,
+            Some(prefill::Schedule::LayerMajor {
+                tile,
+                decode_prompt: None,
+            }),
+            execution,
+        )
+    }
+
+    /// Serve the resolved startup graph without mutating the process environment.
+    pub fn open_configured(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        options: &HybridOptions,
+        execution: Option<Arc<CpuExecution>>,
+    ) -> Result<Self, String> {
+        Self::open_resolved(pack, tokens, options, None, execution)
+    }
+
+    /// Reserve dense prompt workspaces using a resolved serving configuration.
+    /// The returned session must complete `prefill_for_decode` before stepping.
+    pub fn open_configured_prefill(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        options: &HybridOptions,
+        width: usize,
+        execution: Option<Arc<CpuExecution>>,
+    ) -> Result<Self, String> {
+        Self::open_resolved(
+            pack,
+            tokens,
+            options,
+            Some(prefill::Schedule::Chunks(width)),
+            execution,
+        )
+    }
+
+    /// Admit one exact layer-major prompt and reserve mixer state for later
+    /// decode. `tokens` is total session capacity (prompt plus decode), while
+    /// `tile` only bounds mixer workspaces. Call `prefill_for_decode` once
+    /// with exactly `prompt_len` IDs and the same tile.
+    pub fn open_configured_layer_prefill(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        options: &HybridOptions,
+        prompt_len: usize,
+        tile: usize,
+        execution: Option<Arc<CpuExecution>>,
+    ) -> Result<Self, String> {
+        prefill::validate_layer_capacity(prompt_len, tokens, pack.schema().config.context_length)?;
+        if options.prefill().is_none() {
+            return Err(
+                "configured layer-major prefill requires a dense-capable serving configuration"
+                    .into(),
+            );
+        }
+        let schedule = prefill::Schedule::LayerMajor {
+            tile,
+            decode_prompt: Some(prompt_len),
+        };
+        Self::open_resolved(pack, tokens, options, Some(schedule), execution)
+    }
+
+    fn open_resolved(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        options: &HybridOptions,
+        dense_prompt: Option<prefill::Schedule>,
+        execution: Option<Arc<CpuExecution>>,
+    ) -> Result<Self, String> {
+        let policy = options
+            .expert_policy()
+            .ok_or("missing resolved expert policy")?;
+        Self::open_devices(
+            pack,
+            tokens,
+            options.qsa(),
+            options.gdn(),
+            options.hc(),
+            options.experts(),
+            options.head(),
+            Some(policy),
+            None,
+            dense_prompt,
+            execution,
+        )
+    }
+
+    fn open_devices(
+        pack: &'pack QfnPack,
+        tokens: usize,
+        qsa: Option<(&std::path::Path, &str, bool, bool)>,
+        gdn: Option<(&std::path::Path, bool)>,
+        hc: Option<&std::path::Path>,
+        experts: Option<&std::path::Path>,
+        head: Option<&std::path::Path>,
+        expert_policy: Option<crate::gpu_experts::ExpertOptions>,
+        router: Option<&std::path::Path>,
+        dense_prompt: Option<prefill::Schedule>,
+        execution: Option<Arc<CpuExecution>>,
+    ) -> Result<Self, String> {
+        let dense_width = dense_prompt.map(prefill::Schedule::tile);
+        use crate::gpu_experts::{
+            ExpertOptions, MixerContext, mixer_cards, open_gdn_in, open_qsa_in,
+        };
+        let layer_rows = dense_prompt.and_then(prefill::Schedule::decode_prompt);
+        let layer_policy = match dense_prompt {
+            Some(prefill::Schedule::LayerMajor { .. }) => Some(match expert_policy {
+                Some(policy) => policy,
+                None => ExpertOptions::from_env()?,
+            }),
+            _ => None,
+        };
+        if router.is_some() && (experts.is_none() || hc.is_none()) {
+            return Err("DAFLASH_ROUTER_CUBIN requires --gpu-experts and DAFLASH_HC_CUBIN".into());
+        }
+        if let Some(width) = dense_width
+            && (!(2..=Self::PREFILL_MAX_CHUNK).contains(&width)
+                || tokens == 0
+                || !qsa.is_some_and(|(_, _, all, full)| all && full)
+                || !gdn.is_some_and(|(_, all)| all)
+                || hc.is_none()
+                || experts.is_none()
+                || head.is_none())
+        {
+            return Err("dense prefill requires a bounded fresh prompt and all GPU mixers, head and experts".into());
+        }
+        let mut cpu = match execution {
+            Some(execution) => QfnCpu::with_execution(pack, execution),
+            None => QfnCpu::new(pack),
+        }
+        .map_err(|error| error.to_string())?;
         let cards = mixer_cards(experts.is_some())?;
         let first = cards[0];
-        let qsa = qsa
-            .map(|(path, preset, all)| {
+        // Use one owner for the enabled GPU0 mixers. Configured experts
+        // can also lease it after the mixer workspaces have been reserved.
+        let mixer_count = [qsa.is_some(), gdn.is_some(), hc.is_some(), head.is_some()]
+            .into_iter()
+            .filter(|&enabled| enabled)
+            .count();
+        let shared = (mixer_count > 1)
+            .then(|| MixerContext::open(first))
+            .transpose()?;
+        let owner = shared.as_ref();
+        let mut qsa = qsa
+            .map(|(path, preset, all, full)| {
                 let kernel = match preset {
                     "ordinary" => QsaKernel::Ordinary,
                     "online" => QsaKernel::Online,
                     _ => return Err("DAFLASH_QSA_KERNEL must be ordinary or online".into()),
                 };
-                open_qsa(pack, path, tokens, kernel, all, first)
+                open_qsa_in(pack, path, tokens, kernel, all, full, first, owner)
             })
             .transpose()?;
-        let gdn = gdn
-            .map(|(path, all)| open_gdn(pack, path, all, first))
+        let mut gdn = gdn
+            .map(|(path, all)| open_gdn_in(pack, path, all, first, owner))
             .transpose()?;
-        let experts = experts
-            .map(|path| GpuExperts::open_cards(pack, path, &cards, true))
+        let mut hc = hc
+            .map(|path| HcDevice::open_in(pack, path, first, owner))
+            .transpose()?;
+        // Charge head and router backing before the expert arena reads free VRAM.
+        let head = head
+            .map(|path| HeadDevice::open_in(pack, path, first, owner))
+            .transpose()?;
+        if let Some(path) = router {
+            hc.as_mut()
+                .expect("validated HC option")
+                .admit_router(pack, path)?;
+        }
+        if shared.is_some() {
+            println!(
+                "gpu_mixers context_count=1 devices={mixer_count} router={}",
+                router.is_some()
+            );
+        }
+        if let Some(width) = dense_width {
+            let capacity = width.min(layer_rows.unwrap_or(tokens));
+            gdn.as_mut()
+                .expect("dense GDN was validated")
+                .reserve_prefill(capacity)?;
+            qsa.as_mut()
+                .expect("dense QSA was validated")
+                .reserve_prefill(capacity)?;
+            hc.as_mut()
+                .expect("dense HC was validated")
+                .reserve_prefill(capacity)?;
+            println!("gpu_dense_prefill capacity={capacity} chunk={width}");
+        }
+        let experts_path = experts;
+        let experts = experts_path
+            .map(|path| match (layer_rows, layer_policy, expert_policy) {
+                (Some(rows), Some(policy), _) => GpuExperts::open_cards_long_for_decode(
+                    pack,
+                    path,
+                    &cards,
+                    rows,
+                    policy,
+                    owner.expect("validated GPU0 mixer owner"),
+                ),
+                (None, Some(policy), _) => {
+                    GpuExperts::open_cards_long(pack, path, &cards, tokens, policy)
+                }
+                (_, None, Some(policy)) => GpuExperts::open_cards_with_options(
+                    pack,
+                    path,
+                    &cards,
+                    true,
+                    policy,
+                    dense_width,
+                    owner,
+                ),
+                (_, None, None) => GpuExperts::open_cards_in(pack, path, &cards, true, owner),
+            })
             .transpose()?;
         if let Some(gdn) = &gdn {
             for (index, state) in cpu.frontier.layers.iter_mut().enumerate() {
@@ -410,20 +814,37 @@ impl<'pack> GpuMixerEval<'pack> {
         }
         Ok(Self {
             cpu,
-            devices: DeviceMixers { experts, qsa, gdn },
+            devices: DeviceMixers {
+                experts,
+                qsa,
+                gdn,
+                hc,
+                head,
+            },
+            dense_prompt,
         })
     }
 
     pub fn step(&mut self, token: u32) -> Result<Vec<f32>, CpuError> {
+        if self.dense_prompt.is_some() {
+            return Err(CpuError::Graph(
+                "dense prefill eval cannot execute scalar steps",
+            ));
+        }
         self.cpu
-            .step_inner(token, Some(EvalDevice::Mixers(&mut self.devices)))
+            .step_inner(token, None, Some(EvalDevice::Mixers(&mut self.devices)))
     }
 
     pub fn position(&self) -> u64 {
         self.cpu.position()
     }
 
+    pub fn profile_residual_cpu(&self) {
+        eval_profile::enable();
+    }
+
     pub fn finish(self) -> Result<(), String> {
+        eval_profile::emit();
         if let Some(experts) = self.devices.experts {
             experts.finish()?;
         }
@@ -432,6 +853,12 @@ impl<'pack> GpuMixerEval<'pack> {
         }
         if let Some(qsa) = self.devices.qsa {
             crate::gpu_experts::finish_qsa(qsa)?;
+        }
+        if let Some(hc) = self.devices.hc {
+            crate::gpu_experts::finish_hc(hc)?;
+        }
+        if let Some(head) = self.devices.head {
+            head.close()?;
         }
         Ok(())
     }
@@ -562,6 +989,7 @@ impl<'a> QfnCpu<'a> {
                 layers: states,
                 ple: ple_state,
                 pos: 0,
+                media: None,
             },
         })
     }
@@ -593,6 +1021,7 @@ impl<'a> QfnCpu<'a> {
     pub fn step(&mut self, token_id: u32) -> Result<Vec<f32>, CpuError> {
         self.step_inner(
             token_id,
+            None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             None,
         )
@@ -610,12 +1039,55 @@ impl<'a> QfnCpu<'a> {
                 "GPU experts belong to a different eval pack",
             ));
         }
-        self.step_inner(token_id, Some(EvalDevice::Experts(gpu)))
+        self.step_inner(token_id, None, Some(EvalDevice::Experts(gpu)))
+    }
+
+    /// Whether this session can enter a text-only wave or device route.
+    pub(crate) fn is_text_wave_eligible(&self) -> bool {
+        self.frontier.media.is_none()
+    }
+
+    /// Consume one projected image row on the CPU. The logical frontier and
+    /// rotary cursor advance together only after every layer and head succeed.
+    pub(crate) fn step_image(&mut self, row: ImageRow<'_>) -> Result<Vec<f32>, CpuError> {
+        #[cfg(test)]
+        checkpoint::instrumentation::step_attempt();
+        let cfg = self.cfg.as_ref();
+        if row.values.len() != cfg.embedding_width as usize {
+            return Err(CpuError::Graph("image embedding width does not match QFN"));
+        }
+        let (axes, next) = Cursor::image(
+            self.frontier.media,
+            self.frontier.pos,
+            &row,
+            cfg.context_length,
+        )?;
+        let token_id = cfg.ple.image_token_id;
+        let token_id = if token_id == 0 {
+            cfg.ple.eos_token_id
+        } else {
+            token_id
+        };
+        if token_id >= cfg.vocab_size {
+            return Err(CpuError::Graph("invalid image PLE token ID"));
+        }
+        let prepared = self.prepare_graph_step_inner(
+            token_id as u32,
+            Some(row.values),
+            Some((axes, next)),
+            None,
+            #[cfg(test)]
+            None,
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            None,
+        )?;
+        Ok(self.commit_step(prepared))
     }
 
     fn step_inner(
         &mut self,
         token_id: u32,
+        slice: Option<&mut slices::Capture>,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))] mut gpu: Option<
             EvalDevice<'_, '_>,
         >,
@@ -636,8 +1108,18 @@ impl<'a> QfnCpu<'a> {
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let pos = self.position() as usize;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if gpu.is_some() && !self.is_text_wave_eligible() {
+            return Err(CpuError::Graph(
+                "device step does not support image history",
+            ));
+        }
+        let media = self.frontier.media.map(Cursor::text).transpose()?;
         let prepared = self.prepare_graph_step_inner(
             token_id,
+            None,
+            media,
+            slice,
             #[cfg(test)]
             None,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -664,6 +1146,9 @@ impl<'a> QfnCpu<'a> {
                 gdn.commit(pos);
             }
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return Ok(measure(Op::Commit, || self.commit_step(prepared)));
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         Ok(self.commit_step(prepared))
     }
 
@@ -678,8 +1163,12 @@ impl<'a> QfnCpu<'a> {
         token_id: u32,
         capture: Option<&mut boundary_diff::Capture>,
     ) -> Result<PreparedStep, CpuError> {
+        let media = self.frontier.media.map(Cursor::text).transpose()?;
         self.prepare_graph_step_inner(
             token_id,
+            None,
+            media,
+            None,
             capture,
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             None,
@@ -689,6 +1178,9 @@ impl<'a> QfnCpu<'a> {
     fn prepare_graph_step_inner(
         &mut self,
         token_id: u32,
+        image: Option<&[f32]>,
+        media: Option<([u32; 3], Cursor)>,
+        mut slice: Option<&mut slices::Capture>,
         #[cfg(test)] mut capture: Option<&mut boundary_diff::Capture>,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))] mut gpu: Option<
             EvalDevice<'_, '_>,
@@ -699,11 +1191,21 @@ impl<'a> QfnCpu<'a> {
         let cfg = self.cfg.as_ref();
         let width = cfg.embedding_width as usize;
         let eps = cfg.rms_epsilon as f32;
-        let embedding = self.graph.embedding.read_row(token_id as usize)?;
-        finite(&embedding, "token embedding")?;
+        let text;
+        let embedding = if let Some(values) = image {
+            finite(values, "image embedding")?;
+            values
+        } else {
+            let read = || self.graph.embedding.read_row(token_id as usize);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            let read = || measure(Op::Embedding, read);
+            text = read()?;
+            finite(&text, "token embedding")?;
+            &text
+        };
         let mut x = zeros(width * cfg.hc_count as usize)?;
         for stream in x.chunks_exact_mut(width) {
-            stream.copy_from_slice(&embedding);
+            stream.copy_from_slice(embedding);
         }
         #[cfg(test)]
         if let Some(trace) = capture.as_deref_mut() {
@@ -723,17 +1225,34 @@ impl<'a> QfnCpu<'a> {
             .enumerate()
         {
             if i == cfg.ple.layer as usize {
-                ple_delta = Some(
+                let before = slice.as_ref().map(|_| x.clone());
+                let prepare = || {
                     self.graph
                         .ple
                         .prepare(&self.frontier.ple, token_id, &mut x, width, eps)
-                        .map_err(|source| layer_error(i, source))?,
-                );
+                };
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                let delta = measure(Op::Ple, prepare);
+                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+                let delta = prepare();
+                let delta = delta.map_err(|source| layer_error(i, source))?;
+                if let (Some(slice), Some(before)) = (slice.as_deref_mut(), before) {
+                    slice.record(
+                        self.frontier.pos as usize,
+                        "ple",
+                        &[&before, &x, delta.slice_row()],
+                    )?;
+                }
+                ple_delta = Some(delta);
                 #[cfg(test)]
                 if let Some(trace) = capture.as_deref_mut() {
                     trace.after_ple(i, &mut x);
                 }
             }
+            let before = slice.as_ref().map(|_| x.clone());
+            let mut layer_slice = slice
+                .as_deref_mut()
+                .map(|slice| slice.layer(i, self.frontier.pos as usize));
             deltas.push(
                 layer
                     .prepare(
@@ -741,24 +1260,44 @@ impl<'a> QfnCpu<'a> {
                         &mut x,
                         width,
                         eps,
+                        media.map(|(axes, _)| axes),
+                        layer_slice.as_mut(),
                         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                         gpu.as_mut()
                             .map(|gpu| (self.frontier.pos as usize, i, gpu.reborrow())),
                     )
                     .map_err(|source| layer_error(i, source))?,
             );
+            if let (Some(mut slice), Some(before)) = (layer_slice, before) {
+                slice.record("layer", &[&before, &x])?;
+            }
             #[cfg(test)]
             if let Some(trace) = capture.as_deref_mut() {
                 trace.record(boundary_diff::Stage::LayerResidual(i), &x);
             }
         }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let (mixed, _) = measure(Op::HeadMix, || self.graph.head.mix(&x, width, eps))?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let (mixed, _) = self.graph.head.mix(&x, width, eps)?;
         #[cfg(test)]
         if let Some(trace) = capture.as_deref_mut() {
             trace.record(boundary_diff::Stage::HeadInput, &mixed);
         }
-        let logits = self.graph.output.mv(&mixed)?;
-        finite(&logits, "output logits")?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let logits = self.graph.project_head(
+            &mixed,
+            cfg.vocab_size as usize,
+            gpu.and_then(|gpu| match gpu {
+                EvalDevice::Mixers(devices) => devices.head.as_mut(),
+                EvalDevice::Experts(_) => None,
+            }),
+        )?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let logits = self.graph.project_head(&mixed)?;
+        if let Some(slice) = slice {
+            slice.record(self.frontier.pos as usize, "head", &[&x, &logits])?;
+        }
         #[cfg(test)]
         if let Some(trace) = capture {
             trace.record(boundary_diff::Stage::Logits, &logits);
@@ -767,6 +1306,7 @@ impl<'a> QfnCpu<'a> {
             layers: deltas,
             ple: ple_delta.expect("the PLE layer was validated"),
             logits,
+            media: media.map(|(_, cursor)| cursor),
         })
     }
 
@@ -783,10 +1323,43 @@ impl<'a> QfnCpu<'a> {
             state.commit(delta);
         }
         self.frontier.ple.commit(prepared.ple);
+        self.frontier.media = prepared.media;
         self.frontier.pos += 1;
         #[cfg(test)]
         checkpoint::instrumentation::step_commit();
         prepared.logits
+    }
+}
+
+impl BoundGraph {
+    fn project_head(
+        &self,
+        mixed: &[f32],
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] vocab_size: usize,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))] head: Option<&mut HeadDevice>,
+    ) -> Result<Vec<f32>, CpuError> {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let logits = measure(Op::HeadProjection, || {
+            if let Some(head) = head {
+                let prepared =
+                    crate::kernels::prepare_projection_input(crate::manifest::DType::Q6K, mixed)
+                        .map_err(|error| self.output.error(error.to_string()))?;
+                let Some(crate::kernels::PreparedQ8::Q8K { bytes, .. }) = prepared.q8_blocks()
+                else {
+                    return Err(CpuError::Graph("Q6_K head requires prepared Q8_K"));
+                };
+                let mut logits = zeros(vocab_size)?;
+                head.project(bytes, &mut logits)
+                    .map_err(|error| self.output.error(error))?;
+                Ok(logits)
+            } else {
+                self.output.mv(mixed)
+            }
+        })?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let logits = self.output.mv(mixed)?;
+        finite(&logits, "output logits")?;
+        Ok(logits)
     }
 }
 
@@ -844,7 +1417,7 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn silu(x: f32) -> f32 {
+pub(crate) fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 

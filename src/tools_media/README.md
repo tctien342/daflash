@@ -1,12 +1,16 @@
-# Tool-call frames and execution fixtures
+# Client tool frames and private mini-tool execution
 
 `ToolCallFrame` assembles one QFN client tool call for Chat Completions ([API-01](../../modules/protocols/README.md)). Serving opens and closes the frame only on the pinned tool marker IDs after the CPU step succeeds. The parser holds at most 8 KiB, validates UTF-8 and checks the completed frame against the advertised definitions. It never executes the call, and ordinary tokens that spell a frame marker do not open a frame.
 
-## Private mini-tool fixtures
+## Private mini-tools
 
-Private frame assembly, mini-tool execution and journal replay ([AUX-01–04](../../modules/tools-media/README.md)) remain test-only. They share the bounded UTF-8 collector with the client frame parser but do not register a serving capability.
+`MiniBatchFrame` shares the bounded UTF-8 collector and QFN frame scanner with the client route. It checks the whole `engine_mini_batch` envelope before execution, rejects repeated object keys and item IDs, and supplies canonical JSON argument bytes for the durable digest.
 
-A single request owner holds `Journal`. `apply` accepts already classified `PrivateFrame`s addressed by `CallKey` (epoch and call ID). The upstream slot and grammar must establish provenance and classify private markers separately from public text and client tool calls. The journal does not scan text for markers or verify slot commitment itself. Rejected and speculative frames, and frames from any noncurrent epoch, cannot change its state. `advance_epoch` retires the old scope; it is not recovery or replay across generations.
+`MiniBatchRunner` creates an exclusive session file under an engine-issued scope and runs the validated batch with only calculator, datetime and regex enabled. Its caller checks live slot ownership before and between items and after the durable write. That caller alone renders and injects the resulting JSON as private continuation input. This module does not send deltas or parse ordinary output text.
+
+## Frame provenance fixtures
+
+A single request owner holds the fixture-only `Journal`. `apply` accepts already classified `PrivateFrame`s addressed by `CallKey` (epoch and call ID). The upstream slot and grammar must establish provenance and classify private markers separately from public text and client tool calls. The journal does not scan text for markers or verify slot commitment itself. Rejected and speculative frames, and frames from any noncurrent epoch, cannot change its state. `advance_epoch` retires the old scope; it is not recovery or replay across generations.
 
 - `Begin` opens a pending entry. `Arguments` appends up to 4,096 bytes in total, validating UTF-8 incrementally and checking the opening JSON object delimiter. Only an explicit committed `Finish` validates the entire JSON object with `serde_json` and records its exact-byte SHA-256 using `sha2`. Argument bytes are dropped at completion or terminal rejection; no payload is persisted or emitted.
 - Invalid, ambiguous (second `Begin`) and cancelled calls cannot be reopened under the same key. Authoritative `Cancel` can retire even an ID whose `Begin` has not yet arrived. The eight-entry limit includes terminal entries; exhaustion does not evict earlier receipts or tombstones.
@@ -28,4 +32,4 @@ The order is the contract. A reservation is synced before the effect may run, an
 
 Settings and scratchpad contents stay in memory; only the outcomes that refer to them are recorded. The retained file is the whole record: entries are neither compacted nor deleted, so a session's history grows with its replays.
 
-Run `cargo test --offline --locked --lib tools_media::` for frame and journal tests and `cargo test --offline --locked --lib wire::chat` for the client tool binding. Automatic mini-tool wiring, media encoding and journal compaction are outside this slice.
+Run `cargo test --offline --locked --lib tools_media::` for frame and journal tests and `cargo test --offline --locked --lib wire::chat` for the client tool binding. Run `cargo test --offline --locked --lib serving::tests` for private continuation and accounting fixtures. Media encoding and journal compaction are outside this slice.

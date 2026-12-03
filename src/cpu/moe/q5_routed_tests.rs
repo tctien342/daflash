@@ -275,6 +275,54 @@ fn dump(dir: &Path, name: &str, words: &[u32]) {
 }
 
 #[test]
+fn hybrid_mixed_hits_and_misses_preserve_rank_on_shared_pool() {
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir();
+    let dir = root.join(format!("daflash-hybrid-miss-test-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _remove = Remove(dir.clone());
+    let bytes = generated_bytes();
+    let path = dir.join("weights.gguf");
+    let hash = Sha256::digest(&bytes).into();
+    write_new(&path, &bytes);
+    let shard = VerifiedShard::open(&path, bytes.len() as u64, hash).unwrap();
+    let source = |name: &str| shard.tensor(name);
+    let cpu = Moe::load(Binding::serial(&source), 0, WIDTH, HIDDEN, 1, PLANES, 1).unwrap();
+    let mut x = vec![0.0; WIDTH];
+    x[MARK] = 1.0;
+    let jobs = [
+        (Some(1), 0.5, None),
+        (Some(0), 0.3, Some(vec![0.125; WIDTH])),
+        (Some(1), 0.2, None),
+        (None, 0.2, None),
+    ];
+    let mut expected = jobs.clone();
+    cpu.fill_gpu_misses(&x, &mut expected).unwrap();
+    assert_eq!(expected[1], jobs[1]);
+    assert_eq!(expected[0].2, expected[2].2);
+    let cpus = super::super::numa::allowed_cpus().unwrap();
+    for workers in 1..=cpus.len().min(2) {
+        let execution = Arc::new(super::CpuExecution::single_node(&cpus[..workers]).unwrap());
+        let binding = Binding {
+            source: &source,
+            execution: Some(&execution),
+            homes: None,
+        };
+        let pooled = Moe::load(binding, 0, WIDTH, HIDDEN, 1, PLANES, 1).unwrap();
+        let mut actual = jobs.clone();
+        pooled.fill_gpu_misses(&x, &mut actual).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 #[ignore = "requires an externally held singleton x86-64 Linux test process and private evidence directory"]
 fn q5_routed_down_uses_live_post_silu_on_held_worker() {
     let dir = std::path::PathBuf::from(

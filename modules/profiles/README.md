@@ -24,4 +24,21 @@ A resolution failure reaches the binding as the typed `ProfileError` through `St
 
 `cargo test --offline --locked --lib profiles` uses synthetic capabilities to exercise admission logic, not backend quality or capacity.
 
+## Looped adapter selectors (PRO-07)
+
+The resolver splits `<base>[<context-suffix>]:looped[:t<N>]` at the adapter suffix. The base and optional context suffix keep the existing PRO-01 route checks. A bare `:looped` uses the configured default. An explicit pass count uses canonical decimal syntax with no sign or leading zeros; 0, a count above the configured maximum, or numeric overflow is out of range. An in-range count absent from the qualification list is rejected, not changed to a nearby pass count.
+
+A resolved looped plan carries the declared SHA-256 digest and exact pass count as identity for future cache keys. It is not evidence that the overlay was loaded or verified. Chat, Messages and Responses refuse eligible unloaded plans before startup queueing, rendering or admission. The local code and message map is:
+
+| Condition | HTTP status | Chat and Responses code | Message |
+| --- | --- | --- | --- |
+| Unknown base or unqualified context alias | 404 | `model_not_found` | unknown model |
+| Unknown or unconfigured adapter | 404 | `unknown_adapter` | unknown adapter |
+| Invalid selector syntax | 400 | `invalid_adapter_selector` | invalid adapter selector |
+| Pass count out of range | 400 | `adapter_passes_out_of_range` | adapter passes out of range |
+| Pass count not qualified | 400 | `adapter_passes_unqualified` | adapter passes not qualified |
+| Valid plan; overlay not loaded | 503 | `adapter_not_loaded` | adapter not loaded |
+
+Messages uses the same status and message with `not_found_error`, `invalid_request_error` or `api_error`, respectively. `GET /v1/models` lists the base model; looped aliases require both a loaded overlay and qualification for the selected pass count. The [authenticated Panel](../../docs/panel-config.md#looped-adapter-metadata) shows configured adapters and qualified selectors separately from loaded state.
+
 **Acceptance.** Test context boundaries at ±1 token, aliases and operator limits. Run four slots using base, Swift, Uncen and a mix. Check projection against the sum of deltas, weight 0, weight changes and mid-request reload. Record actual K per slot and layer on the shared-KV path, on resume and across tools. Compare target logits between the two performance profiles with identical skip masks. Vary only tail skip or only the drafter prior in controlled runs. Measure quality on held-out long-context, reasoning, tool-use, code and repetition-resistance tasks. Set thresholds per model and quantization before the scheduler may use a combination.

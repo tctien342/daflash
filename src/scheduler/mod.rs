@@ -3,6 +3,8 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
+pub(crate) mod ragged;
+
 // Private policy and real-resource fixtures only: no production admission caller.
 #[cfg(test)]
 pub(crate) mod admission;

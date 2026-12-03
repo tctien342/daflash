@@ -7,18 +7,19 @@ use crate::{
     pack::QfnPack,
     profiles::ProfileError,
     request::{
-        ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Generation, Preflight,
-        PromptRequest, StartError, ToolCall, ToolChat, ToolChoice, ToolDefinition,
+        ChatEnd, ChatEngine, ChatRequest, Delta, FinishReason, Generation, ImageChat, ImagePrompt,
+        Preflight, PromptRequest, StartError, ToolCall, ToolChat, ToolChoice, ToolDefinition,
     },
     scheduler::CpuByteAdmissionError,
     slots::{SlotPool, SlotWriter, SubmitError},
-    tools_media::ToolCallFrame,
+    tools_media::{MiniBatchFrame, MiniBatchInput, MiniBatchRunner, ToolCallFrame},
 };
 #[cfg(test)]
 use std::sync::Arc;
 use std::{
     fmt::Display,
     num::NonZeroUsize,
+    path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -77,12 +78,41 @@ impl ChatEngine for CpuChat {
         self.0.offer(request, preflight)
     }
 
+    fn start_plain_chat_with(
+        &self,
+        request: ChatRequest,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        // Temporary development seam, default off. A production setting belongs
+        // to Runtime's CLI/YAML startup configuration, not a wire field.
+        match std::env::var_os("DAFLASH_MINI_TOOL_JOURNAL_DIR") {
+            Some(directory) => self.0.offer_mini_chat(request, preflight, directory.into()),
+            None => self.start_with(request, preflight),
+        }
+    }
+
     fn start_tool_chat_with(
         &self,
         request: ToolChat,
         preflight: Preflight,
     ) -> Result<Generation, StartError> {
         self.0.offer_tool_chat(request, preflight)
+    }
+
+    fn start_image_chat_with(
+        &self,
+        request: ImageChat,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        self.0.offer_image_chat(request, preflight)
+    }
+
+    fn count_image_tokens_with(
+        &self,
+        request: ImagePrompt,
+        preflight: Preflight,
+    ) -> Result<usize, StartError> {
+        self.0.count_image_tokens(request, preflight)
     }
 
     fn count_tokens(&self, request: PromptRequest) -> Result<usize, StartError> {
@@ -249,8 +279,189 @@ fn generate_tool_target<T: ChargedTarget>(
         tok,
         limit,
         slot,
-        Some(&mut calls),
+        CallMode::Client(&mut calls),
     )
+}
+
+/// Physical context reserved in addition to the client output allowance. The
+/// budget covers both sampled frame IDs and injected result/prefix IDs.
+const MINI_PRIVATE_TOKENS: usize = 512;
+const MINI_RESULT_TOKENS: usize = 128;
+const MINI_ROUNDS: usize = 2;
+
+/// Request-local mini-tool state. A plain answer that uses no private calls
+/// leaves no journal behind.
+struct MiniCalls<'tok> {
+    tokenizer: &'tok QfnTokenizer,
+    directory: PathBuf,
+    runner: Option<MiniBatchRunner>,
+    frame: Option<MiniBatchFrame>,
+    spent: usize,
+    rounds: usize,
+}
+
+impl<'tok> MiniCalls<'tok> {
+    fn new(tokenizer: &'tok QfnTokenizer, directory: PathBuf) -> Self {
+        Self {
+            tokenizer,
+            directory,
+            runner: None,
+            frame: None,
+            spent: 0,
+            rounds: 0,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    fn check_idle(&self) -> Result<(), String> {
+        if self.is_open() {
+            return Err("an unfinished private mini-tool frame was interrupted".into());
+        }
+        Ok(())
+    }
+
+    fn spend_frame_token(&mut self) -> Result<(), String> {
+        // Leave room for the result before accepting the next frame ID.
+        if self.spent >= MINI_PRIVATE_TOKENS - MINI_RESULT_TOKENS {
+            return Err("private mini-tool context allowance exhausted".into());
+        }
+        self.spent += 1;
+        Ok(())
+    }
+
+    fn open(&mut self, thinking: bool) -> Result<(), String> {
+        self.check_idle()?;
+        if !thinking {
+            return Err("a private mini-tool frame is only allowed during thinking".into());
+        }
+        if self.rounds == MINI_ROUNDS {
+            return Err("private mini-tool round allowance exhausted".into());
+        }
+        self.frame = Some(MiniBatchFrame::new());
+        Ok(())
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.frame
+            .as_mut()
+            .ok_or("private mini-tool frame is not open")?
+            .push(bytes)
+            .map_err(|error| format!("private mini-tool frame refused: {}", error.code()))
+    }
+
+    fn close(&mut self, slot: &mut Writer, boundary: u64) -> Result<Vec<u32>, String> {
+        let batch = self
+            .frame
+            .take()
+            .ok_or("private mini-tool frame is not open")?
+            .finish()
+            .map_err(|error| format!("private mini-tool frame refused: {}", error.code()))?;
+        let runner = match &mut self.runner {
+            Some(runner) => runner,
+            empty @ None => {
+                let runner = slot
+                    .step(|| MiniBatchRunner::create(&self.directory))
+                    .map_err(|e| e.to_string())?
+                    .map_err(|error| {
+                        format!("private mini-tool journal unavailable: {}", error.code())
+                    })?;
+                empty.insert(runner)
+            }
+        };
+        let unix_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|value| i64::try_from(value.as_secs()).ok())
+            .ok_or("private mini-tool clock is unavailable")?;
+        // This synchronous job keeps the slot's generation while the journal
+        // runs. A checked no-op tests ownership at each durable boundary.
+        let result = runner
+            .run(
+                &batch,
+                MiniBatchInput {
+                    boundary,
+                    unix_seconds,
+                },
+                || slot.step(|| ()).is_ok(),
+            )
+            .map_err(|error| format!("private mini-tool batch refused: {}", error.code()))?;
+        let mut continuation = crate::model::render_mini_continuation(self.tokenizer, &result)?;
+        if continuation.len() > MINI_RESULT_TOKENS {
+            continuation = crate::model::render_mini_continuation(
+                self.tokenizer,
+                &serde_json::json!({"error": "result_too_large"}),
+            )?;
+        }
+        if continuation.len() > MINI_RESULT_TOKENS {
+            return Err("private mini-tool response allowance exhausted".into());
+        }
+        self.spent += continuation.len();
+        self.rounds += 1;
+        Ok(continuation)
+    }
+}
+
+fn generate_mini_target<T: ChargedTarget>(
+    cpu: T,
+    tokenizer: &QfnTokenizer,
+    prompt: Vec<u32>,
+    limit: usize,
+    slot: &mut Writer,
+    directory: PathBuf,
+) -> Result<ChatEnd, String> {
+    let mut mini = MiniCalls::new(tokenizer, directory);
+    generate_with_tools(
+        Prefill::new(prompt, cpu)?,
+        tokenizer,
+        limit,
+        slot,
+        CallMode::Mini(&mut mini),
+    )
+}
+
+/// Admission chooses this mode once. A client's tool named `engine_mini_batch`
+/// never enters the engine-owned namespace, even during thinking.
+enum CallMode<'a, 'tok> {
+    Text,
+    Client(&'a mut ToolCalls),
+    Mini(&'a mut MiniCalls<'tok>),
+}
+
+impl CallMode<'_, '_> {
+    fn marker(&self, tok: &impl TargetText, id: u32) -> Option<ToolFrame> {
+        match self {
+            Self::Text => None,
+            Self::Client(_) | Self::Mini(_) => tok.tool_frame(id),
+        }
+    }
+
+    fn check_idle(&self) -> Result<(), String> {
+        match self {
+            Self::Text => Ok(()),
+            Self::Client(calls) => calls.check_idle(),
+            Self::Mini(calls) => calls.check_idle(),
+        }
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        match self {
+            Self::Client(calls) => calls.finish(),
+            _ => self.check_idle(),
+        }
+    }
+
+    /// Keep a frame out of the public byte stream until a committed close.
+    fn take_bytes(&mut self, bytes: &[u8]) -> Result<bool, String> {
+        match self {
+            Self::Client(calls) if calls.is_open() => calls.push(bytes)?,
+            Self::Mini(calls) if calls.is_open() => calls.push(bytes)?,
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
 }
 
 trait ChargedTarget {
@@ -287,6 +498,14 @@ trait TargetText {
     }
     fn text_bytes(&self, id: u32) -> Result<Vec<u8>, String>;
     fn starts_in_reasoning(&self) -> bool;
+
+    fn decision(&self, logits: &[f32]) -> Result<(u32, OutputToken), String> {
+        let id = self.select(logits).ok_or("no finite target decision")?;
+        let kind = self.classify(id).ok_or_else(|| {
+            format!("target selected unsupported control ID {id} on the text-only route")
+        })?;
+        Ok((id, kind))
+    }
 }
 
 impl TargetText for QfnTokenizer {
@@ -327,7 +546,7 @@ fn generate_from_prefill<T: ChargedTarget>(
     limit: usize,
     slot: &mut Writer,
 ) -> Result<ChatEnd, String> {
-    generate_with_tools(prefill, tok, limit, slot, None)
+    generate_with_tools(prefill, tok, limit, slot, CallMode::Text)
 }
 
 /// One sampled ID's meaning: a committed text route token or a reserved frame
@@ -337,6 +556,7 @@ enum Step {
     /// `true` opens thinking, `false` closes it.
     Think(bool),
     Text,
+    LiteralFrame(&'static [u8]),
     Frame(ToolFrame),
 }
 
@@ -345,27 +565,63 @@ fn generate_with_tools<T: ChargedTarget>(
     tok: &impl TargetText,
     limit: usize,
     slot: &mut Writer,
-    mut tools: Option<&mut ToolCalls>,
+    calls: CallMode<'_, '_>,
 ) -> Result<ChatEnd, String> {
     // Chunk boundaries are local to this worker; this isn't a scheduling yield.
-    let (mut cpu, mut logits) = loop {
+    let (cpu, logits) = loop {
         match prefill.advance(slot, PREFILL_QUANTUM)? {
             Progress::Pending(next) => prefill = next,
             Progress::Complete { cpu, logits } => break (cpu, logits),
         }
     };
+    generate_from_prompt_tail((cpu, logits), tok, limit, slot, calls)
+}
+
+fn generate_from_prompt_tail(
+    (cpu, logits): (impl ChargedTarget, Vec<f32>),
+    tok: &impl TargetText,
+    limit: usize,
+    slot: &mut Writer,
+    calls: CallMode<'_, '_>,
+) -> Result<ChatEnd, String> {
     crate::telemetry::serving::decode();
+    let is_mini = matches!(calls, CallMode::Mini(_));
+    let mut committed = 0;
+    match decode_with_tools(cpu, logits, tok, limit, slot, calls, &mut committed) {
+        Err(message) if is_mini => Ok(ChatEnd::FailedWithUsage {
+            message,
+            completion_tokens: committed,
+        }),
+        result => result,
+    }
+}
+
+fn decode_with_tools<T: ChargedTarget>(
+    mut cpu: T,
+    mut logits: Vec<f32>,
+    tok: &impl TargetText,
+    limit: usize,
+    slot: &mut Writer,
+    mut calls: CallMode<'_, '_>,
+    committed: &mut usize,
+) -> Result<ChatEnd, String> {
     let mut output = OutputText {
         reasoning: tok.starts_in_reasoning(),
         pending: Vec::new(),
     };
     // Text right after a closed frame is the format's separator, not answer text.
     let mut after_call = false;
-    for committed in 0..limit {
+    while *committed < limit {
         let id = tok.select(&logits).ok_or("no finite target decision")?;
-        // Only a tool-enabled generation may spend a reserved frame marker; every
-        // other route keeps refusing one as an unsupported control.
-        let step = match tools.as_ref().and_then(|_| tok.tool_frame(id)) {
+        let step = match calls.marker(tok, id) {
+            // Outside thinking these are public text on the mini route. Retire
+            // the original ID and count it once, not once per spelling byte.
+            Some(frame) if matches!(calls, CallMode::Mini(_)) && !output.reasoning => {
+                Step::LiteralFrame(match frame {
+                    ToolFrame::Open => b"<tool_call>",
+                    ToolFrame::Close => b"</tool_call>",
+                })
+            }
             Some(frame) => Step::Frame(frame),
             None => match tok.classify(id) {
                 Some(OutputToken::Stop) => Step::Stop,
@@ -381,14 +637,19 @@ fn generate_with_tools<T: ChargedTarget>(
         };
         if matches!(step, Step::Stop) {
             output.flush(slot)?;
-            if let Some(calls) = tools.as_deref() {
-                calls.finish()?;
-            }
+            calls.finish()?;
             return Ok(ChatEnd::Finished {
                 reason: FinishReason::Stop,
-                completion_tokens: committed,
+                completion_tokens: *committed,
             });
         }
+        let private = match &mut calls {
+            CallMode::Mini(mini) if mini.is_open() || matches!(step, Step::Frame(_)) => {
+                mini.spend_frame_token()?;
+                true
+            }
+            _ => false,
+        };
         // Keep materialized state at the same frontier as published tokens. A
         // canceled CPU call owns its old session until it returns; its logits
         // and its state cannot become a different request's output/checkpoint.
@@ -410,37 +671,57 @@ fn generate_with_tools<T: ChargedTarget>(
         match step {
             Step::Stop => unreachable!(),
             Step::Frame(ToolFrame::Open) => {
-                let calls = tools
-                    .as_deref_mut()
-                    .ok_or("a tool frame opened on the text-only route")?;
                 output.flush(slot)?;
-                calls.open()?;
+                match &mut calls {
+                    CallMode::Client(client) => client.open()?,
+                    CallMode::Mini(mini) => mini.open(output.reasoning)?,
+                    CallMode::Text => unreachable!("text cannot classify a frame marker"),
+                }
                 after_call = false;
             }
             Step::Frame(ToolFrame::Close) => {
-                let calls = tools
-                    .as_deref_mut()
-                    .ok_or("a tool frame closed on the text-only route")?;
-                let call = calls.close()?;
-                slot.commit(Delta::ToolCall(call))
-                    .map_err(|e| e.to_string())?;
-                after_call = true;
+                match &mut calls {
+                    CallMode::Client(client) => {
+                        let call = client.close()?;
+                        slot.commit(Delta::ToolCall(call))
+                            .map_err(|e| e.to_string())?;
+                        after_call = true;
+                    }
+                    CallMode::Mini(mini) => {
+                        // The close token has retired. Store the batch before
+                        // appending its result to this same slot's frontier.
+                        let boundary = cpu.position();
+                        let continuation = mini.close(slot, boundary)?;
+                        for token in continuation {
+                            drop(logits);
+                            logits = slot
+                                .step(|| cpu.step(token))
+                                .map_err(|e| e.to_string())?
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    CallMode::Text => unreachable!("text cannot classify a frame marker"),
+                }
             }
             Step::Think(thinking) => {
-                if let Some(calls) = tools.as_deref() {
-                    calls.check_idle()?;
+                calls.check_idle()?;
+                if let Some(delta) = output.switch_reasoning(thinking) {
+                    slot.commit(delta).map_err(|e| e.to_string())?;
                 }
-                output.flush(slot)?;
-                output.reasoning = thinking;
             }
-            Step::Text => {
-                let bytes = tok.text_bytes(id)?;
-                if let Some(calls) = tools.as_deref_mut().filter(|calls| calls.is_open()) {
-                    // A frame's bytes are parsed into a call, never published.
-                    calls.push(&bytes)?;
-                } else if !(after_call && bytes.iter().all(u8::is_ascii_whitespace)) {
+            Step::Text | Step::LiteralFrame(_) => {
+                let decoded;
+                let bytes = if let Step::LiteralFrame(bytes) = step {
+                    bytes
+                } else {
+                    decoded = tok.text_bytes(id)?;
+                    &decoded
+                };
+                if !calls.take_bytes(bytes)?
+                    && !(after_call && bytes.iter().all(u8::is_ascii_whitespace))
+                {
                     after_call = false;
-                    if let Some(text) = output.push(&bytes, false) {
+                    if let Some(text) = output.push(bytes, false) {
                         #[cfg(test)]
                         mod04_readiness::observe(|| mod04_readiness::Event::BeforeCommit {
                             id,
@@ -456,12 +737,13 @@ fn generate_with_tools<T: ChargedTarget>(
         }
         // Same successful non-stop token frontier as completion usage. A text
         // commit that fails above does not advance it; SSE can coalesce tokens.
-        crate::telemetry::serving::output();
+        if !private {
+            *committed += 1;
+            crate::telemetry::serving::output();
+        }
     }
     output.flush(slot)?;
-    if let Some(calls) = tools.as_deref() {
-        calls.finish()?;
-    }
+    calls.finish()?;
     Ok(ChatEnd::Finished {
         reason: FinishReason::Length,
         completion_tokens: limit,
@@ -500,6 +782,28 @@ struct OutputText {
 }
 
 impl OutputText {
+    /// Materialize one non-stop decision without owning transport credit.
+    fn materialize(
+        &mut self,
+        tok: &impl TargetText,
+        id: u32,
+        kind: OutputToken,
+    ) -> Result<Option<Delta>, String> {
+        match kind {
+            OutputToken::Stop => unreachable!("stop has no feedback row"),
+            OutputToken::ThinkStart | OutputToken::ThinkEnd => {
+                Ok(self.switch_reasoning(matches!(kind, OutputToken::ThinkStart)))
+            }
+            OutputToken::Text => Ok(self.push(&tok.text_bytes(id)?, false)),
+        }
+    }
+
+    fn switch_reasoning(&mut self, reasoning: bool) -> Option<Delta> {
+        let delta = self.push(&[], true);
+        self.reasoning = reasoning;
+        delta
+    }
+
     fn flush(&mut self, slot: &mut Writer) -> Result<(), String> {
         if let Some(text) = self.push(&[], true) {
             slot.commit(text).map_err(|e| e.to_string())?;
@@ -549,6 +853,9 @@ impl OutputText {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::script_mini_for_wire;
 
 #[cfg(test)]
 mod tests {
@@ -656,6 +963,7 @@ mod tests {
     /// hand it frame markers and one-byte pieces exactly as a decode would.
     struct ScriptedCpu {
         position: u64,
+        stepped: Option<std::sync::Arc<std::sync::Mutex<Vec<u32>>>>,
     }
 
     impl ChargedTarget for ScriptedCpu {
@@ -665,8 +973,11 @@ mod tests {
             self.position
         }
 
-        fn step(&mut self, _id: u32) -> Result<Vec<f32>, String> {
+        fn step(&mut self, id: u32) -> Result<Vec<f32>, String> {
             self.position += 1;
+            if let Some(stepped) = &self.stepped {
+                stepped.lock().unwrap().push(id);
+            }
             Ok(vec![0.0])
         }
     }
@@ -700,6 +1011,48 @@ mod tests {
         }
     }
 
+    /// Use the real mini decoder and slot, but script QFN's choices so wire
+    /// fixtures can check all projections without opening a pack.
+    pub(crate) fn script_mini_for_wire(
+        slot: &mut Writer,
+        directory: PathBuf,
+        after_thinking: bool,
+        body: &str,
+    ) -> ChatEnd {
+        let tokenizer = QfnTokenizer::for_reduced_cpu(*b"ABC");
+        let mut ids = vec![crate::model::THINK_START_ID];
+        ids.extend(tokenizer.encode("thinking").unwrap());
+        if after_thinking {
+            ids.push(crate::model::THINK_END_ID);
+        }
+        ids.push(TOOL_CALL_OPEN_ID);
+        ids.extend(tokenizer.encode(body).unwrap());
+        if after_thinking {
+            ids.push(TOOL_CALL_CLOSE_ID);
+            ids.extend(tokenizer.encode(" answer").unwrap());
+        }
+        ids.push(EOT_ID);
+        let limit = ids.len();
+        let tok = ScriptedText {
+            ids,
+            at: AtomicUsize::new(0),
+            tokenizer,
+        };
+        let mut mini = MiniCalls::new(&tok.tokenizer, directory);
+        let cpu = ScriptedCpu {
+            position: 0,
+            stepped: None,
+        };
+        generate_with_tools(
+            Prefill::new(vec![0, 2], cpu).unwrap(),
+            &tok,
+            limit,
+            slot,
+            CallMode::Mini(&mut mini),
+        )
+        .unwrap()
+    }
+
     /// Drive the tool-enabled loop over one scripted token list through the real
     /// slot pool, then answer its committed events and terminal.
     fn run_script(ids: Vec<u32>, calls: ToolCalls) -> (Vec<Delta>, ChatEnd) {
@@ -714,11 +1067,18 @@ mod tests {
             .try_submit(move |slot| {
                 let mut calls = calls;
                 generate_with_tools(
-                    Prefill::new(vec![0, 2], ScriptedCpu { position: 0 }).unwrap(),
+                    Prefill::new(
+                        vec![0, 2],
+                        ScriptedCpu {
+                            position: 0,
+                            stepped: None,
+                        },
+                    )
+                    .unwrap(),
                     &tok,
                     limit,
                     slot,
-                    Some(&mut calls),
+                    CallMode::Client(&mut calls),
                 )
                 .unwrap_or_else(ChatEnd::Failed)
             })
@@ -733,6 +1093,174 @@ mod tests {
                 SlotEvent::End(end) => return (deltas, end),
             }
         }
+    }
+
+    #[test]
+    fn prompt_tail_drives_decode_without_replaying_the_prompt() {
+        use std::sync::{Arc, Mutex};
+
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let cpu = ScriptedCpu {
+            position: 33,
+            stepped: Some(Arc::clone(&trace)),
+        };
+        let pool = SlotPool::<Delta, ChatEnd>::new(1, 8);
+        let mut events = pool
+            .try_submit(move |slot| {
+                let tok = QfnTokenizer::for_reduced_cpu(*b"ABC");
+                generate_from_prompt_tail(
+                    (cpu, vec![0.0, 1.0, -1.0]),
+                    &tok,
+                    1,
+                    slot,
+                    CallMode::Text,
+                )
+                .unwrap_or_else(ChatEnd::Failed)
+            })
+            .unwrap();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SlotEvent::Delta(Delta::Reasoning(text)) if text == "B"
+        ));
+        events.ack();
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            SlotEvent::End(ChatEnd::Finished {
+                reason: FinishReason::Length,
+                completion_tokens: 1
+            })
+        ));
+        assert_eq!(*trace.lock().unwrap(), [1]);
+    }
+
+    #[test]
+    fn a_private_batch_injects_only_model_input_and_excludes_private_output_usage() {
+        use crate::model::{
+            THINK_END_ID, THINK_START_ID, TOOL_RESPONSE_CLOSE_ID, TOOL_RESPONSE_OPEN_ID,
+        };
+        use std::sync::{Arc, Mutex};
+
+        // A new trusted directory, not an HTTP/client-supplied path or identity.
+        let directory =
+            std::env::temp_dir().join(format!("daflash-private-serving-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = Cleanup(directory.clone());
+        let tokenizer = QfnTokenizer::for_reduced_cpu(*b"ABC");
+        let body = concat!(
+            "\n<function=engine_mini_batch>\n<parameter=items>\n",
+            r#"[{"id":1,"tool":"calculator","arguments":{"expression":"8*9"}},{"id":2,"tool":"calculator","arguments":{"expression":"$1/4"}}]"#,
+            "\n</parameter>\n</function>\n",
+        );
+        let mut ids = vec![THINK_START_ID, TOOL_CALL_OPEN_ID];
+        ids.extend(tokenizer.encode(body).unwrap());
+        ids.extend([TOOL_CALL_CLOSE_ID, THINK_END_ID]);
+        ids.extend(tokenizer.encode("OK").unwrap());
+        ids.push(EOT_ID);
+        let trace = Arc::new(Mutex::new(Vec::new()));
+        let cpu = ScriptedCpu {
+            position: 0,
+            stepped: Some(Arc::clone(&trace)),
+        };
+        let pool = SlotPool::<Delta, ChatEnd>::new(1, 8);
+        let mut events = pool
+            .try_submit(move |slot| {
+                let tok = ScriptedText {
+                    ids,
+                    at: AtomicUsize::new(0),
+                    tokenizer,
+                };
+                let mut mini = MiniCalls::new(&tok.tokenizer, directory);
+                generate_with_tools(
+                    Prefill::new(vec![0, 2], cpu).unwrap(),
+                    &tok,
+                    8,
+                    slot,
+                    CallMode::Mini(&mut mini),
+                )
+                .unwrap_or_else(ChatEnd::Failed)
+            })
+            .unwrap();
+        let mut text = String::new();
+        loop {
+            let event = events.recv_timeout(Duration::from_secs(5)).unwrap();
+            events.ack();
+            match event {
+                SlotEvent::Delta(Delta::Content(chunk)) => text.push_str(&chunk),
+                SlotEvent::Delta(delta) => {
+                    panic!("private data reached the public slot: {delta:?}")
+                }
+                SlotEvent::End(end) => {
+                    assert!(
+                        matches!(
+                            end,
+                            ChatEnd::Finished {
+                                reason: FinishReason::Stop,
+                                completion_tokens: 4
+                            }
+                        ),
+                        "{end:?}"
+                    );
+                    break;
+                }
+            }
+        }
+        assert_eq!(text, "OK");
+        let ids = trace.lock().unwrap();
+        let at = |marker| ids.iter().position(|id| *id == marker).unwrap();
+        assert!(at(TOOL_CALL_CLOSE_ID) < at(TOOL_RESPONSE_OPEN_ID));
+        let after_result = &ids[at(TOOL_RESPONSE_CLOSE_ID) + 1..];
+        let resumed = after_result
+            .iter()
+            .position(|id| *id == THINK_START_ID)
+            .unwrap();
+        assert!(after_result[resumed + 1..].contains(&THINK_END_ID));
+        let tokenizer = QfnTokenizer::for_reduced_cpu(*b"ABC");
+        let bytes = tokenizer
+            .decode_bytes(&ids[at(TOOL_RESPONSE_OPEN_ID) + 1..at(TOOL_RESPONSE_CLOSE_ID)])
+            .unwrap();
+        let payload = std::str::from_utf8(&bytes).unwrap();
+        assert!(
+            serde_json::from_str::<serde_json::Value>(payload).is_ok(),
+            "{payload}"
+        );
+        assert!(
+            payload.contains("72") && payload.contains("18"),
+            "{payload}"
+        );
+        assert_eq!(std::fs::read_dir(&_cleanup.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_client_function_named_like_the_engine_batch_stays_client_owned() {
+        let name = crate::tools_media::ENGINE_MINI_BATCH;
+        let tokenizer = QfnTokenizer::for_reduced_cpu(*b"ABC");
+        let mut ids = vec![TOOL_CALL_OPEN_ID];
+        ids.extend(
+            tokenizer
+                .encode(&FRAME.replace("get_weather", name))
+                .unwrap(),
+        );
+        ids.extend([TOOL_CALL_CLOSE_ID, EOT_ID]);
+        let mut calls = tool_calls(ToolChoice::Named(name.into()), true);
+        calls.tools = vec![definition(name)];
+        let (deltas, end) = run_script(ids, calls);
+        let [Delta::ToolCall(call)] = deltas.as_slice() else {
+            panic!("expected a client tool delta: {deltas:?}")
+        };
+        assert_eq!(call.name, name);
+        assert!(matches!(
+            end,
+            ChatEnd::Finished {
+                reason: FinishReason::Stop,
+                ..
+            }
+        ));
     }
 
     #[test]

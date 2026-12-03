@@ -15,9 +15,15 @@
 
 Run `cargo test --offline --locked --lib wire` for the wire suite; `wire::panel` adds the boot and Panel fixtures. Its HTTP fixtures use real loopback sockets and the real slot lifetime/credit implementation, with deterministic test-only generation instead of a loaded model. The Panel fixtures script the producer envelope and count its reads, so a rejected request provably never reaches it. `web/panel/model.test.mjs` (`node --test`) drives the packaged page's read model and poll session offline: row mapping, a measured zero against an unknown `null`, and stale, unavailable, mismatched, refused and late responses. The Messages and Responses fixtures additionally render with the real synthetic tokenizer and BPE, so string, block and input-item forms are compared against the existing count goldens.
 
+## Model discovery and looped selectors (PRO-07)
+
+`GET /v1/models` is a body-free, exact-path loopback route. It returns the local base model ID in an OpenAI-shaped list (`object:"list"`, `data` of models; `created:0` means no publication timestamp). It does not check model readiness or reserve a slot. Configured but unloaded overlays do not add entries. The authenticated Panel shows their read-only configured/loaded state and qualified pass selectors.
+
+Chat, Messages and Responses create/count decode their ordinary schema first. A looped selector then resolves against the configured base, its context qualification, and the adapter pass policy before the engine is called. A valid unloaded plan is `503 adapter_not_loaded` (`api_error` with message `adapter not loaded` in Messages). See [PRO-07](../../modules/profiles/README.md) for the error matrix and [startup configuration](../../docs/panel-config.md#looped-adapter-metadata) for YAML.
+
 ## Messages subset (API-03, API-04, API-05)
 
-`POST /v1/messages` and `POST /v1/messages/count_tokens` are served on the same listener as Chat, but do not accept tools. There is still no Models discovery, authentication or TLS: `x-api-key` is ignored because this local route has no principal, so use a local native client. Models endpoints and the API-03 host/header disambiguation remain open.
+`POST /v1/messages` and `POST /v1/messages/count_tokens` are served on the same listener as Chat, but do not accept tools. This binding has no Anthropic Models discovery, authentication or TLS: `x-api-key` is ignored because this local route has no principal, so use a local native client. The API-03 host/header disambiguation remains open.
 
 | Surface | Accepted or rejected |
 | --- | --- |
@@ -33,7 +39,7 @@ Success bodies use the Anthropic shapes. Non-streaming create returns `{id, type
 
 Failures use `{type:"error", error:{type, message}, request_id}` with the same `request-id` response header, including transport rejections after the target is recognized (`413 request_too_large` for a body over 1 MiB). A failure after SSE headers is an `event: error` frame carrying `{type:"error", error:{type, message}}` without `request_id`, and the stream then closes without `message_delta` or `message_stop`. A disconnect or shutdown closes the socket without fabricating a terminal event.
 
-The [API-05 matrix](../../modules/protocols/api-matrix.md) links the version-matched scripted wire goldens. No vendored SDK replay or provider capture qualifies them. `/v1/models`, thinking signatures, prompt caching, tools, images, documents and multi-turn history remain open under API-03/API-05.
+The [API-05 matrix](../../modules/protocols/api-matrix.md) links the version-matched scripted wire goldens. No vendored SDK replay or provider capture qualifies them. Local `GET /v1/models` uses an OpenAI list envelope; Anthropic Models discovery, thinking signatures, prompt caching, tools, images, documents and multi-turn history remain open on the Messages binding.
 
 ## Wire preflight (API-06, M5 CPU subset)
 

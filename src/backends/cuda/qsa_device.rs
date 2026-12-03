@@ -33,6 +33,13 @@
 //! public for the whole schedule or for none of it, and publication cannot fail
 //! after a successful prepare. No step uploads the prefix again.
 //!
+//! **Prompt prefill.** `begin_prefill` arms an eval-private mode on a fresh full
+//! session: the same stage math and the same one-cell append, but the layer that
+//! just staged publishes its own cursor, so the schedule may run one layer ahead
+//! of another and `committed()` reports the prefix every layer reached. The
+//! collective transaction stays closed for the rest of the session and a failed
+//! device step retires the context, so the mode never returns to it.
+//!
 //! **One scratch, disjoint banks.** The query row, context row, score span,
 //! status span and descriptor span are allocated once and shared by every
 //! layer, so the fixed scratch does not grow with the schedule; each layer owns
@@ -47,26 +54,31 @@
 //! magnitude of some captured fixture. The Rust side validates the operands,
 //! the selection, every logical-to-physical pair and each byte span
 //! independently of the device guards, and refuses before any device state
-//! changes. A driver step that fails after staging retires the card and
-//! poisons the route; a refused request leaves it usable.
+//! changes. A driver step that fails after staging poisons the mixer context;
+//! a refused request leaves it usable.
 //!
-//! One thread owns the device: every entry point enters the private context and
-//! leaves a null current context behind, and a foreign current context is
-//! refused. `close` and `Drop` share one idempotent retirement.
+//! One thread owns the device: every call enters the mixer context and leaves
+//! a null current context behind; a foreign current context is refused. A
+//! standalone QSA device owns its context alone. `close` and `Drop` share the
+//! same path for releasing the context lease.
 
 use super::{
     CAPABILITY_MAJOR, CAPABILITY_MINOR, CU_LAUNCH_PARAM_BUFFER_POINTER,
-    CU_LAUNCH_PARAM_BUFFER_SIZE, CUDA_SUCCESS, CUcontext, CUdevice, CUdeviceptr, CUfunction,
-    CUmodule, Driver, HEADROOM, MAX_DEVICES, REQUIRED_SM, allocate, check, device_handle,
-    free_bytes, load, no_foreign_context, scoped,
+    CU_LAUNCH_PARAM_BUFFER_SIZE, CUcontext, CUdevice, CUdeviceptr, CUfunction, CUmodule, Driver,
+    HEADROOM, MAX_DEVICES, REQUIRED_SM, allocate, check, device_handle, free_bytes,
+    qsa_context::MixerContext, scoped,
 };
 use libc::{c_int, c_uint, c_void, size_t};
 use std::{
     ffi::{CStr, CString},
-    mem::{self, size_of},
+    mem::size_of,
     path::Path,
     ptr,
+    rc::Rc,
 };
+
+#[path = "qsa_full_device.rs"]
+mod full;
 
 /// The pinned layer's geometry, mirroring `qsa_selected_f32.cuh`.
 const Q_HEADS: usize = 24;
@@ -162,6 +174,9 @@ pub(crate) struct QsaStats {
     pub(crate) scratch_bytes: u64,
     /// Accepted launches.
     pub(crate) launches: u64,
+    pub(crate) full_prepares: u64,
+    pub(crate) weights_bytes: u64,
+    pub(crate) index_bytes: u64,
 }
 
 /// One query row's descriptor, as the entry reads it.
@@ -260,6 +275,21 @@ impl Cursor {
         self.pending = None;
         self.committed = pos + 1;
     }
+
+    /// Publishes the layer's own staged position, the prompt-prefill path.
+    ///
+    /// The scalar transaction moves every cursor together; prompt prefill stages
+    /// and publishes one layer at a time, so this moves the one cursor whose
+    /// prepare succeeded and leaves the other layers where they are.
+    fn advance(&mut self, pos: usize) {
+        assert_eq!(
+            self.pending,
+            Some(pos),
+            "prompt advance of token {pos} without a successful prepare"
+        );
+        self.pending = None;
+        self.committed = pos + 1;
+    }
 }
 
 /// The publication frontier of every layer this session serves.
@@ -320,19 +350,64 @@ impl Frontier {
         }
     }
 
-    /// The published length: every layer advances together, so the first
-    /// cursor is the session's reader bound.
-    fn committed(&self) -> usize {
-        let Some(first) = self.cursors.first() else {
-            return 0;
-        };
-        debug_assert!(
-            self.cursors
-                .iter()
-                .all(|cursor| cursor.committed == first.committed),
-            "the layers publish one token together"
+    /// Publishes the layer at `slot` alone, for prompt prefill.
+    ///
+    /// The cursor must be the one `prepare` just staged, so this cannot publish
+    /// an unwritten cell or another layer's progress.
+    fn advance(&mut self, slot: usize, pos: usize) {
+        self.cursors[slot].advance(pos);
+    }
+
+    /// Publishes the run of positions one prompt chunk staged for one layer.
+    ///
+    /// A chunk appends its positions and publishes them in one step, so there is
+    /// never a staged successor to consume: this requires a cursor that sits
+    /// exactly on `first` with nothing pending, which is what makes a chunk that
+    /// skipped a position, staged past its own row count or repeated a published
+    /// one a refusal instead of a silently adopted prefix.
+    fn advance_rows(&mut self, slot: usize, first: usize, rows: usize) {
+        let cursor = &mut self.cursors[slot];
+        assert_eq!(
+            (cursor.committed, cursor.pending),
+            (first, None),
+            "prompt chunk of {rows} rows at {first} without the matching frontier"
         );
-        first.committed
+        cursor.committed = first + rows;
+    }
+
+    /// Whether no layer has staged or published anything: the only state prompt
+    /// prefill may arm on.
+    fn fresh(&self) -> bool {
+        !self.cursors.is_empty()
+            && self
+                .cursors
+                .iter()
+                .all(|cursor| *cursor == Cursor::default())
+    }
+
+    /// Whether every layer published exactly `pos` and staged nothing after it:
+    /// the state prompt prefill reports once the whole schedule passed `pos`.
+    ///
+    /// Exact, not a bound, and no layer may hold a staged successor: the private
+    /// stage of `pos` leaves every cursor at `pos + 1`, so a schedule that
+    /// skipped, repeated or half-published a position is never reported ready.
+    fn settled(&self, pos: usize) -> bool {
+        !self.cursors.is_empty()
+            && self
+                .cursors
+                .iter()
+                .all(|cursor| cursor.committed == pos + 1 && cursor.pending.is_none())
+    }
+
+    /// The published prefix: every layer advances together in the scalar
+    /// transaction, while prompt prefill advances one layer at a time, so the
+    /// prefix every layer published is the slowest cursor.
+    fn committed(&self) -> usize {
+        self.cursors
+            .iter()
+            .map(|cursor| cursor.committed)
+            .min()
+            .unwrap_or(0)
     }
 }
 
@@ -423,8 +498,7 @@ impl Arena {
 /// Every selected QSA layer of one evaluation over one approved card.
 pub(crate) struct QsaDevice {
     driver: Driver,
-    /// The loaded `libcuda.so.1` handle; null once unloaded or abandoned.
-    library: *mut c_void,
+    owner: Option<Rc<MixerContext>>,
     context: CUcontext,
     module: CUmodule,
     /// Both entries, resolved at `open` so an image missing one is refused
@@ -439,6 +513,7 @@ pub(crate) struct QsaDevice {
     layers: Vec<Layer>,
     /// One cursor per layer, published together.
     frontier: Frontier,
+    full: Option<full::Full>,
     /// One query row, `ROW_WORDS` f32.
     query: CUdeviceptr,
     /// One pre-gate context row, `ROW_WORDS` f32.
@@ -453,8 +528,9 @@ pub(crate) struct QsaDevice {
     /// The descriptor bytes of the call being staged, reused every call.
     staged: Vec<u8>,
     stats: QsaStats,
-    /// A driver step failed; this session issues no further work.
-    poisoned: bool,
+    /// Armed once by `begin_prefill`; the collective `ready`/`commit` stay closed
+    /// after that.
+    prefill: bool,
 }
 
 impl QsaDevice {
@@ -490,6 +566,17 @@ impl QsaDevice {
         kernel: QsaKernel,
         layers: &[usize],
     ) -> Result<Self, String> {
+        Self::open_layers_in(cubin, uuid, capacity_tokens, kernel, layers, None)
+    }
+
+    pub(crate) fn open_layers_in(
+        cubin: &Path,
+        uuid: [u8; 16],
+        capacity_tokens: usize,
+        kernel: QsaKernel,
+        layers: &[usize],
+        shared: Option<&Rc<MixerContext>>,
+    ) -> Result<Self, String> {
         if uuid == [0; 16] {
             return Err("no device uuid".to_owned());
         }
@@ -497,49 +584,12 @@ impl QsaDevice {
         let arena = Arena::new(capacity_tokens)?;
         let image = CString::new(cubin.as_os_str().as_encoded_bytes())
             .map_err(|_| "cubin path contains a NUL byte".to_owned())?;
-        let library = load()?;
-        // Safety: `library` is the live handle and this is its first use.
-        let driver = match unsafe { Driver::resolve(library) } {
-            Ok(driver) => driver,
-            Err(error) => {
-                // Safety: nothing was resolved from the handle to keep alive.
-                unsafe { libc::dlclose(library) };
-                return Err(error);
-            }
-        };
-        // A foreign current context belongs to another owner: refuse before the
-        // first `cuCtxCreate_v2` instead of adopting it.
-        let mut created: CUcontext = ptr::null_mut();
-        let made = unsafe { find(&driver, uuid) }.and_then(|device| {
-            no_foreign_context(&driver)?;
-            // Safety: the out parameter points at one live context slot for this
-            // thread's private context on the verified device.
-            check(
-                unsafe { (driver.ctx_create)(&mut created, 0, device) },
-                "context create",
-            )
-        });
-        let made = made.and_then(|()| {
-            if created.is_null() {
-                Err("context create reported success without a context".to_owned())
-            } else {
-                Ok(())
-            }
-        });
-        if let Err(error) = made {
-            if !created.is_null() {
-                // Safety: the context was created by this driver on this thread
-                // and nothing of this session refers to it.
-                unsafe { (driver.ctx_destroy)(created) };
-            }
-            // Safety: no context exists, so the handle owns nothing.
-            unsafe { libc::dlclose(library) };
-            return Err(error);
-        }
+        let owner = MixerContext::attach(uuid, shared)?;
+        let driver = owner.driver();
         let mut device = Self {
             driver,
-            library,
-            context: created,
+            context: owner.raw(),
+            owner: Some(owner),
             module: ptr::null_mut(),
             ordinary: ptr::null_mut(),
             online: ptr::null_mut(),
@@ -547,6 +597,7 @@ impl QsaDevice {
             arena,
             layers: Vec::with_capacity(layers.len()),
             frontier: Frontier::new(layers.len()),
+            full: None,
             query: 0,
             context_row: 0,
             scores: 0,
@@ -554,19 +605,11 @@ impl QsaDevice {
             descriptors: 0,
             staged: Vec::new(),
             stats: QsaStats::default(),
-            poisoned: false,
+            prefill: false,
         };
-        // `cuCtxCreate_v2` leaves the new context current; the null boundary is
-        // restored before `scoped` re-enters it for the remaining steps.
-        let opened = check(
-            unsafe { (driver.ctx_set_current)(ptr::null_mut()) },
-            "detach new context",
-        )
-        .and_then(|()| {
-            // Safety: the context is this session's own; the module, entries and
-            // allocations it creates are owned through one retirement.
-            unsafe { scoped(&driver, device.context, || device.acquire(&image, layers)) }
-        });
+        // SAFETY: the device's lease keeps the context, module and spans live;
+        // no mixer works concurrently in this context.
+        let opened = unsafe { scoped(&driver, device.context, || device.acquire(&image, layers)) };
         match opened {
             Ok(()) => Ok(device),
             Err(error) => Err(device.fail(error)),
@@ -598,6 +641,10 @@ impl QsaDevice {
         self.layers.len()
     }
 
+    pub(crate) fn is_full(&self) -> bool {
+        self.full.is_some()
+    }
+
     /// Stages one token's cell into `layer` and scores it against the caller's
     /// selection.
     ///
@@ -622,6 +669,12 @@ impl QsaDevice {
         selected: &[usize],
     ) -> Result<Vec<f32>, String> {
         self.usable()?;
+        if self.prefill {
+            return Err("QSA prompt prefill is armed; the scalar prepare is closed".into());
+        }
+        if self.full.is_some() {
+            return Err("full QSA must prepare from the layer input".into());
+        }
         let slot = self
             .slot(layer)
             .ok_or_else(|| format!("QSA layer {layer} is not on this session"))?;
@@ -652,7 +705,79 @@ impl QsaDevice {
     /// True only when every managed layer has settled the append for this
     /// position: publication is one token across the whole schedule.
     pub(crate) fn ready(&self, pos: usize) -> bool {
-        !self.poisoned && self.frontier.ready(pos)
+        self.usable().is_ok() && !self.prefill && self.frontier.ready(pos)
+    }
+
+    /// Arms the eval-private prompt cursors on a fresh full session.
+    ///
+    /// Prompt prefill stages each layer's own positions, so it publishes that
+    /// layer's cursor instead of the whole schedule's. The modes are mutually
+    /// exclusive: this needs a session that has neither staged nor published a
+    /// token, needs the full resident path (the selected path takes the caller's
+    /// K/V and selection, which the private input row does not carry), and arms
+    /// at most once. `prepare_layer` and the collective `ready`/`commit` stay
+    /// closed after it returns `Ok`.
+    pub(crate) fn begin_prefill(&mut self) -> Result<(), String> {
+        self.usable()?;
+        if self.prefill {
+            return Err("QSA prompt prefill is already armed".into());
+        }
+        if self.full.is_none() {
+            return Err("QSA prompt prefill requires the full resident path".into());
+        }
+        if !self.frontier.fresh() {
+            return Err(format!(
+                "QSA prompt prefill requires a fresh session, committed {}",
+                self.frontier.committed(),
+            ));
+        }
+        self.prefill = true;
+        Ok(())
+    }
+
+    /// Stages `pos` of layer `layer` from its own input row, then publishes that
+    /// layer alone.
+    ///
+    /// This is `prepare_full`'s stage math and its one-cell append; only the
+    /// cursor bookkeeping differs, so a layer may run any number of positions
+    /// ahead of the schedule's slowest layer. A refused input row changes
+    /// nothing on the card or in a cursor and leaves the same `pos` retryable; a
+    /// device failure retires the context, and every later call refuses.
+    pub(crate) fn prepare_prefill(
+        &mut self,
+        pos: usize,
+        layer: usize,
+        x: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        self.usable()?;
+        if !self.prefill {
+            return Err("QSA prompt prefill is not armed".into());
+        }
+        let slot = self
+            .slot(layer)
+            .ok_or_else(|| format!("QSA layer {layer} is not on this session"))?;
+        let y = self.prepare_full(layer, pos, x)?;
+        self.frontier.advance(slot, pos);
+        Ok(y)
+    }
+
+    /// Whether every managed layer staged the tokens before the exclusive `pos`
+    /// under the private prompt cursors.
+    pub(crate) fn prefill_ready(&self, pos: usize) -> bool {
+        self.prefill && self.usable().is_ok() && self.frontier.settled(pos)
+    }
+
+    /// Change publication mode without moving cells. Every layer already
+    /// committed exactly `end` under the private cursor and has no pending append.
+    pub(crate) fn promote_prefill(&mut self, end: usize) -> Result<(), String> {
+        if !end
+            .checked_sub(1)
+            .is_some_and(|last| self.prefill_ready(last))
+        {
+            return Err("cannot promote an unsettled QSA prompt".into());
+        }
+        self.prefill = false;
+        Ok(())
     }
 
     /// Publishes the position every managed layer staged, moving cursors only.
@@ -660,6 +785,7 @@ impl QsaDevice {
     /// No device work happens here, so this cannot fail; a position that any
     /// layer did not stage panics instead of publishing an unwritten cell.
     pub(crate) fn commit(&mut self, pos: usize) {
+        assert!(self.ready(pos));
         self.frontier.commit(pos);
     }
 
@@ -668,8 +794,7 @@ impl QsaDevice {
         self.stats
     }
 
-    /// Retires the context and unloads the driver when the destroy was
-    /// confirmed; a consuming close leaves `Drop` nothing to do.
+    /// Releases this device's lease; its allocations retire with the context.
     pub(crate) fn close(mut self) -> Result<(), String> {
         self.retire()
     }
@@ -910,13 +1035,50 @@ impl QsaDevice {
 
     /// Launches the selected entry with the descriptors just staged.
     fn launch(&mut self, slot: usize, call: &Call) -> Result<(), String> {
+        self.launch_selected(
+            slot,
+            call.cells.len(),
+            [call.q_limit, call.k_limit, call.v_limit],
+            self.status,
+        )
+    }
+
+    fn launch_selected(
+        &mut self,
+        slot: usize,
+        count: usize,
+        limits: [f32; 3],
+        status: CUdeviceptr,
+    ) -> Result<(), String> {
+        let (query, context, descriptors) = (self.query, self.context_row, self.descriptors);
+        self.launch_selected_into(slot, descriptors, query, context, count, limits, status)
+    }
+
+    /// Launches the selected entry over the one row whose query, context and
+    /// descriptor spans the caller names.
+    ///
+    /// A prompt chunk keeps one row of each per position, so the entry reads the
+    /// same three spans at their own offsets while the physical arena, the
+    /// selection rule and the entry's geometry stay exactly what the scalar path
+    /// uses.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_selected_into(
+        &mut self,
+        slot: usize,
+        descriptors: CUdeviceptr,
+        query: CUdeviceptr,
+        context: CUdeviceptr,
+        count: usize,
+        limits: [f32; 3],
+        status: CUdeviceptr,
+    ) -> Result<(), String> {
         let driver = self.driver;
         let layer = &self.layers[slot];
         let (grid, block) = (self.grid(), self.block());
         let extents = Extents {
             rows: 1,
             row_records: 1,
-            cell_records: u32::try_from(call.cells.len()).expect("the selection is bounded"),
+            cell_records: u32::try_from(count).expect("the selection is bounded"),
             key_cells: u32::try_from(self.arena.cells).expect("the arena is bounded"),
             value_cells: u32::try_from(self.arena.cells).expect("the arena is bounded"),
             query_f32: u32::try_from(ROW_WORDS).expect("the row is fixed"),
@@ -927,29 +1089,22 @@ impl QsaDevice {
                 0
             },
             status_u32: u32::try_from(grid).expect("the grid is fixed"),
-            q_limit: call.q_limit,
-            k_limit: call.k_limit,
-            v_limit: call.v_limit,
+            q_limit: limits[0],
+            k_limit: limits[1],
+            v_limit: limits[2],
         };
-        let cells = self.descriptors + size_of::<Row>() as u64;
+        let cells = descriptors + size_of::<Row>() as u64;
         // The entry's parameters are the descriptor followed by its spans: the
         // online entry stops at the status word, the ordinary entry inserts its
         // global score scratch before it.
         let mut spans = [0u64; 8];
-        spans[..6].copy_from_slice(&[
-            self.descriptors,
-            cells,
-            self.query,
-            layer.key,
-            layer.value,
-            self.context_row,
-        ]);
+        spans[..6].copy_from_slice(&[descriptors, cells, query, layer.key, layer.value, context]);
         let mut count = 6;
         if self.kernel.scores() {
             spans[count] = self.scores;
             count += 1;
         }
-        spans[count] = self.status;
+        spans[count] = status;
         count += 1;
         let function = match self.kernel {
             QsaKernel::Ordinary => self.ordinary,
@@ -1039,46 +1194,27 @@ impl QsaDevice {
     }
 
     fn usable(&self) -> Result<(), String> {
-        if self.poisoned {
-            Err("the QSA route is poisoned by an earlier error".to_owned())
-        } else {
+        if self.owner.as_ref().is_some_and(|owner| owner.is_live()) {
             Ok(())
+        } else {
+            Err("the QSA route has a poisoned or retired mixer context".into())
         }
     }
 
-    /// Retires a failed session and returns its error with the retire error.
+    /// Refuse all further shared work after an uncertain CUDA operation.
     fn fail(&mut self, error: String) -> String {
-        self.poisoned = true;
+        if let Some(owner) = &self.owner {
+            owner.poison();
+        }
         match self.retire() {
             Ok(()) => error,
             Err(destroy) => format!("{error}; {destroy}; driver library stays loaded"),
         }
     }
 
-    /// Destroys the context once and unloads the driver when confirmed.
     fn retire(&mut self) -> Result<(), String> {
-        let driver = self.driver;
-        let context = mem::replace(&mut self.context, ptr::null_mut());
-        let mut failure = Ok(());
-        if !context.is_null() {
-            // Safety: this session created the context on this thread and uses
-            // it from no entry point afterwards; its allocations go with it.
-            let status = unsafe { (driver.ctx_destroy)(context) };
-            if status != CUDA_SUCCESS {
-                failure = Err(format!("context destroy: CUresult {status}"));
-            }
-        }
-        // The handle is taken once, so a second retirement unloads nothing and
-        // an unconfirmed destroy forgets it instead of unloading driver state it
-        // could not retire.
-        let library = mem::replace(&mut self.library, ptr::null_mut());
-        failure?;
-        if !library.is_null() {
-            // Safety: the context this handle created is gone and no resolved
-            // entry point is used after this point.
-            unsafe { libc::dlclose(library) };
-        }
-        Ok(())
+        self.context = ptr::null_mut();
+        self.owner.take().map_or(Ok(()), MixerContext::release)
     }
 }
 
@@ -1348,6 +1484,7 @@ unsafe fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::mem;
 
     /// One layer with no device addresses: only the schedule and the lookup are
     /// under test here.
@@ -1359,6 +1496,113 @@ mod tests {
             key_peak: 0.0,
             value_peak: 0.0,
         }
+    }
+
+    #[test]
+    fn frontier_advances_one_layer_for_prompt_prefill() {
+        let mut frontier = Frontier::new(2);
+        assert!(frontier.fresh());
+        frontier.stage(0, 0);
+        assert!(!frontier.fresh());
+        // A prefill append is not a collective publication.
+        assert!(!frontier.ready(0));
+        frontier.advance(0, 0);
+        assert_eq!(frontier.committed(), 0);
+        // The published layer admits its next token; the other still owes zero.
+        assert!(frontier.admits(0, 1) && !frontier.admits(0, 0));
+        assert!(frontier.admits(1, 0));
+        frontier.stage(1, 0);
+        // A staged successor is not a published one.
+        assert!(!frontier.settled(0));
+        frontier.advance(1, 0);
+        assert_eq!(frontier.committed(), 1);
+        assert!(frontier.settled(0));
+        // One layer running ahead does not publish the slow layer's token.
+        frontier.stage(0, 1);
+        frontier.advance(0, 1);
+        assert_eq!(frontier.committed(), 1);
+        assert!(!frontier.settled(0) && !frontier.settled(1));
+        assert!(!frontier.ready(1));
+    }
+
+    #[test]
+    fn frontier_advances_a_prompt_chunk_as_one_run() {
+        let mut frontier = Frontier::new(2);
+        // Two chunks of three rows on the first layer, the second still at zero.
+        frontier.advance_rows(0, 0, 3);
+        assert_eq!(frontier.open(0), 3);
+        assert_eq!(
+            frontier.committed(),
+            0,
+            "one layer does not publish a chunk"
+        );
+        assert!(!frontier.settled(2));
+        frontier.advance_rows(1, 0, 3);
+        assert_eq!(frontier.committed(), 3);
+        assert!(frontier.settled(2), "the two layers now agree on the chunk");
+        assert!(!frontier.settled(3));
+        frontier.advance_rows(0, 3, 1);
+        frontier.advance_rows(1, 3, 1);
+        assert!(frontier.settled(3));
+        assert_eq!(frontier.committed(), 4);
+        // A settled chunk is exactly what the prompt schedule reports ready.
+        assert!(!frontier.fresh());
+    }
+
+    #[test]
+    #[should_panic(expected = "without the matching frontier")]
+    fn frontier_refuses_a_chunk_that_skips_a_position() {
+        // A chunk starting past the cursor would leave the skipped cell
+        // unpublished while moving the reader bound over it.
+        Frontier::new(1).advance_rows(0, 4, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "without the matching frontier")]
+    fn frontier_refuses_a_chunk_over_a_staged_position() {
+        let mut frontier = Frontier::new(1);
+        frontier.stage(0, 0);
+        // The scalar prepare staged token zero; a chunk may not adopt it.
+        frontier.advance_rows(0, 0, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "without the matching frontier")]
+    fn frontier_refuses_a_chunk_after_the_cursor_moved() {
+        let mut frontier = Frontier::new(1);
+        frontier.advance_rows(0, 0, 2);
+        // Repeating a published run would move the bound over cells twice.
+        frontier.advance_rows(0, 0, 2);
+    }
+
+    #[test]
+    fn frontier_advance_needs_the_staged_position() {
+        let mut frontier = Frontier::new(1);
+        let unstaged =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| frontier.advance(0, 0)));
+        assert!(unstaged.is_err(), "an unstaged position must not publish");
+        assert!(frontier.fresh());
+        // Staging zero does not license publishing one, and the refusal moves no
+        // cursor, so the layer's own append stays publishable.
+        frontier.stage(0, 0);
+        let early =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| frontier.advance(0, 1)));
+        assert!(early.is_err(), "only the staged position publishes");
+        assert_eq!(
+            frontier.cursors[0],
+            Cursor {
+                committed: 0,
+                pending: Some(0)
+            }
+        );
+        frontier.advance(0, 0);
+        assert_eq!(
+            frontier.cursors[0],
+            Cursor {
+                committed: 1,
+                pending: None
+            }
+        );
     }
 
     #[test]

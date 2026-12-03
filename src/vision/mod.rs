@@ -4,8 +4,9 @@
 //! `mmproj-F16.gguf` tower of `unsloth/Qwen3.8-Flash-Next-GGUF`: preprocessing
 //! (`image`), the pinned graph (`graph`) over packed F16 tensors
 //! (`gguf`), the embedding cache key (`key`) and the verification checkpoints
-//! (`tap`). There is no serving caller yet, no GPU path, no video path and no
-//! public API; the asset-dependent entry is an ignored test in `reference`.
+//! (`tap`). Client PNG bytes become that RGB8 buffer in `png_input`, under the
+//! caller's pixel cap. The opt-in CPU serving route uses `service`; there is
+//! no GPU or video path. Asset-dependent probes are ignored tests in `reference`.
 //!
 //! Numerical contract: F16 operands are decoded exactly and accumulated in
 //! `f32`. Where the pinned CPU reference narrows to F16 — the patch
@@ -16,8 +17,8 @@
 //! pinned workers. Each encode carries its own cooperative cancellation token;
 //! the kernel team lends request buffers only until the next join.
 
-// The serving pipeline (AUX-05 leases and the image embedding cache) is a later
-// slice; until then nothing outside this module and its tests names these items.
+// Some internal entry points are only used by reference probes or future
+// backend composition. No embedding cache is used by serving.
 #![allow(dead_code)]
 
 pub(crate) mod budget;
@@ -27,7 +28,9 @@ mod half;
 mod image;
 mod kernels;
 mod key;
+pub(crate) mod png_input;
 mod pool;
+pub(crate) mod service;
 mod tap;
 
 #[cfg(test)]

@@ -21,13 +21,15 @@ use super::{
     coordinator::CpuCoordinator,
     cpu_pools::{CpuPoolConfig, CpuSelection},
 };
+pub use crate::vision::service::{VisionConfig, VisionPlacement};
 use crate::{
     pack::{QfnPack, WarmStop},
     request::{
-        ChatEngine, ChatRequest, Generation, Preflight, PromptRequest, Readiness, StartError,
-        ToolChat,
+        ChatEngine, ChatRequest, Generation, ImageChat, ImagePrompt, Preflight, PromptRequest,
+        Readiness, StartError, ToolChat,
     },
     telemetry::stats::{self, Event, ExecutionReport, LifecycleReport, PoolReport, Stats, Warmup},
+    vision::service::VisionService,
 };
 use std::{
     sync::{
@@ -196,6 +198,29 @@ impl Startup {
         )
     }
 
+    /// Build the opted-in projector before the shared counting stage is published.
+    pub fn start_cpu_vision(
+        self: &Arc<Self>,
+        pack: QfnPack,
+        slots: usize,
+        context_limit: usize,
+        state_budget_bytes: usize,
+        selection: CpuSelection,
+        vision: VisionPlacement,
+    ) -> Result<(), String> {
+        self.start_with(
+            pack,
+            slots,
+            context_limit,
+            state_budget_bytes,
+            selection,
+            |route| {
+                route.attach_vision(VisionService::open(vision)?);
+                Ok(())
+            },
+        )
+    }
+
     fn start_cpu_with(
         self: &Arc<Self>,
         pack: QfnPack,
@@ -203,6 +228,50 @@ impl Startup {
         context_limit: usize,
         state_budget_bytes: usize,
         selection: CpuSelection,
+    ) -> Result<(), String> {
+        self.start_with(
+            pack,
+            slots,
+            context_limit,
+            state_budget_bytes,
+            selection,
+            |_| Ok(()),
+        )
+    }
+
+    /// Start an explicitly selected single-slot hybrid route. GPU state belongs
+    /// to the startup canary or the slot worker, never to the startup shell.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn start_hybrid(
+        self: &Arc<Self>,
+        pack: QfnPack,
+        context_limit: usize,
+        state_budget_bytes: usize,
+        selection: CpuSelection,
+        options: crate::gpu_experts::HybridOptions,
+    ) -> Result<(), String> {
+        let selection = match selection {
+            CpuSelection::Auto => CpuSelection::Serial,
+            selection => selection,
+        };
+        self.start_with(
+            pack,
+            1,
+            context_limit,
+            state_budget_bytes,
+            selection,
+            |route| route.enable_hybrid(options, context_limit),
+        )
+    }
+
+    fn start_with(
+        self: &Arc<Self>,
+        pack: QfnPack,
+        slots: usize,
+        context_limit: usize,
+        state_budget_bytes: usize,
+        selection: CpuSelection,
+        configure: impl FnOnce(&mut CpuCoordinator) -> Result<(), String>,
     ) -> Result<(), String> {
         let set = selection.build()?;
         let (execution, cpu_execution) = match &set {
@@ -225,6 +294,7 @@ impl Startup {
         };
         let mut coordinator =
             CpuCoordinator::build(pack, slots, context_limit, state_budget_bytes, execution)?;
+        configure(&mut coordinator)?;
         coordinator.observe_with(self.stats.clone());
         let built = Arc::new(CpuChat(coordinator));
         let pack = built
@@ -407,6 +477,15 @@ impl ChatEngine for Startup {
         self.ready_engine()?.start_with(request, preflight)
     }
 
+    fn start_plain_chat_with(
+        &self,
+        request: ChatRequest,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        self.ready_engine()?
+            .start_plain_chat_with(request, preflight)
+    }
+
     fn start_tool_chat_with(
         &self,
         request: ToolChat,
@@ -414,6 +493,24 @@ impl ChatEngine for Startup {
     ) -> Result<Generation, StartError> {
         self.ready_engine()?
             .start_tool_chat_with(request, preflight)
+    }
+
+    fn start_image_chat_with(
+        &self,
+        request: ImageChat,
+        preflight: Preflight,
+    ) -> Result<Generation, StartError> {
+        self.ready_engine()?
+            .start_image_chat_with(request, preflight)
+    }
+
+    fn count_image_tokens_with(
+        &self,
+        request: ImagePrompt,
+        preflight: Preflight,
+    ) -> Result<usize, StartError> {
+        self.counting_engine()?
+            .count_image_tokens_with(request, preflight)
     }
 
     fn count_tokens(&self, request: PromptRequest) -> Result<usize, StartError> {
@@ -537,6 +634,7 @@ mod tests {
         starts: AtomicUsize,
         counts: AtomicUsize,
         tools: AtomicUsize,
+        plain_chat: AtomicUsize,
         deadline: Mutex<Option<Instant>>,
     }
 
@@ -547,6 +645,7 @@ mod tests {
                 starts: AtomicUsize::new(0),
                 counts: AtomicUsize::new(0),
                 tools: AtomicUsize::new(0),
+                plain_chat: AtomicUsize::new(0),
                 deadline: Mutex::new(None),
             })
         }
@@ -608,6 +707,15 @@ mod tests {
         ) -> Result<Generation, StartError> {
             self.starts.fetch_add(1, Ordering::Relaxed);
             self.generation(request.messages.len(), preflight)
+        }
+
+        fn start_plain_chat_with(
+            &self,
+            request: ChatRequest,
+            preflight: Preflight,
+        ) -> Result<Generation, StartError> {
+            self.plain_chat.fetch_add(1, Ordering::Relaxed);
+            self.start_with(request, preflight)
         }
 
         fn start_tool_chat_with(
@@ -796,6 +904,7 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         assert!(response.contains("ok"), "{response}");
         assert_eq!(fixture.starts(), 1);
+        assert_eq!(fixture.plain_chat.load(Ordering::Relaxed), 1);
         assert_eq!(
             listener.health(),
             json!({"live": true, "count_ready": true, "text_ready": true})
@@ -853,6 +962,7 @@ mod tests {
             "the shell did not dispatch the tool chat"
         );
         assert_eq!(fixture.starts(), 0, "the tool chat took the text route");
+        assert_eq!(fixture.plain_chat.load(Ordering::Relaxed), 0);
 
         // A failed startup refuses a tool request with the shell's own generic
         // message, not with the default engine's "tool calling is not available".

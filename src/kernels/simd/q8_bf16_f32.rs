@@ -164,6 +164,52 @@ pub(super) unsafe fn f32(weights: &[u8], input: &[f32]) -> f32 {
     }
 }
 
+/// Project paired rows from exact F32 high words. The upper 16 bits in
+/// each word are row A; the lower 16 are row B. Both keep four independent
+/// FMA chains and the same reduction tree as the ordinary F32 dot.
+///
+/// # Safety
+/// AVX2/FMA must be available. Input width is a positive multiple of 32.
+/// Packed holds input.len() words per pair, and out has two slots per pair.
+#[target_feature(enable = "avx2,fma")]
+pub(super) unsafe fn f32_high_words(packed: &[u32], input: &[f32], out: &mut [f32]) {
+    use std::arch::x86_64::*;
+    debug_assert!(input.len() > 0 && input.len().is_multiple_of(32));
+    debug_assert_eq!(packed.len() / input.len() * 2, out.len());
+    let mask = _mm256_set1_epi32(0xffff_0000u32 as i32);
+    let fold = |acc: [__m256; 4]| {
+        // SAFETY: called only from this AVX2+FMA leaf.
+        unsafe {
+            let sum = _mm256_add_ps(_mm256_add_ps(acc[0], acc[2]), _mm256_add_ps(acc[1], acc[3]));
+            let lanes = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps(sum, 1));
+            let halves = _mm_hadd_ps(lanes, lanes);
+            _mm_cvtss_f32(_mm_add_ss(halves, _mm_shuffle_ps::<0x55>(halves, halves)))
+        }
+    };
+    for (weights, output) in packed
+        .chunks_exact(input.len())
+        .zip(out.chunks_exact_mut(2))
+    {
+        let mut a = [_mm256_setzero_ps(); 4];
+        let mut b = [_mm256_setzero_ps(); 4];
+        for (x, w) in input.chunks_exact(32).zip(weights.chunks_exact(32)) {
+            for lane in 0..4 {
+                // SAFETY: lane is one of four 8-wide groups in these whole chunks.
+                unsafe {
+                    let words = _mm256_loadu_si256(w.as_ptr().add(lane * 8).cast());
+                    let x = _mm256_loadu_ps(x.as_ptr().add(lane * 8));
+                    let wa = _mm256_castsi256_ps(_mm256_and_si256(words, mask));
+                    let wb = _mm256_castsi256_ps(_mm256_slli_epi32(words, 16));
+                    a[lane] = _mm256_fmadd_ps(wa, x, a[lane]);
+                    b[lane] = _mm256_fmadd_ps(wb, x, b[lane]);
+                }
+            }
+        }
+        output[0] = fold(a);
+        output[1] = fold(b);
+    }
+}
+
 /// Expand one little-endian binary16 lane of a BF16 row.
 fn bf16_lane(row: &[u8], lane: usize) -> f32 {
     let bytes = [row[2 * lane], row[2 * lane + 1]];

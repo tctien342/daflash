@@ -1,10 +1,14 @@
-//! PRO-01/PRO-05: resolve context and lossless route eligibility before slot admission.
+//! PRO-01/PRO-05/PRO-07: resolve context, lossless route and looped-adapter
+//! eligibility before slot admission.
 
 use std::fmt;
 
 const K256: usize = 256 * 1024;
 const K512: usize = 512 * 1024;
 const ONE_M: usize = 1024 * 1024;
+
+/// Bound the qualified pass list published by the authenticated Panel.
+pub const MAX_QUALIFIED_PASSES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextAlias {
@@ -161,7 +165,194 @@ impl OperatorPolicy {
         Ok(ResolvedProfile {
             context_limit,
             rope_scale,
+            looped: None,
         })
+    }
+
+    /// Resolve `<base>[<context-suffix>]:looped[:t<N>]`. A name without the
+    /// selector resolves exactly as [`Self::resolve`]. A looped name also
+    /// requires a configured adapter, a pass count inside its maximum and a
+    /// qualified count; the count is never clamped and nothing defaults beyond
+    /// the adapter's own default. Success still selects lossless and does not
+    /// load, hash or execute the overlay.
+    pub fn resolve_looped(
+        &self,
+        model: &str,
+        context_limit: Option<usize>,
+        quality: Option<&str>,
+        adapter: Option<&LoopedAdapterPolicy>,
+    ) -> Result<ResolvedProfile, LoopedError> {
+        // A configured base can contain a tag delimiter of its own. Only a
+        // colon after that exact prefix can start its adapter selector.
+        let start = if model.starts_with(self.model.as_ref()) {
+            self.model.len()
+        } else {
+            0
+        };
+        let Some(offset) = model[start..].find(':') else {
+            return Ok(self.resolve(model, context_limit, quality)?);
+        };
+        let split = start + offset;
+        let (base, suffix) = (&model[..split], &model[split + 1..]);
+        if base.is_empty() || suffix.is_empty() {
+            return Err(LoopedError::InvalidSelector);
+        }
+        let (name, selection) = suffix
+            .split_once(':')
+            .map_or((suffix, None), |(name, selection)| (name, Some(selection)));
+        if name.is_empty() {
+            return Err(LoopedError::InvalidSelector);
+        }
+        let mut resolved = self.resolve(base, context_limit, quality)?;
+        if name != "looped" {
+            return Err(LoopedError::UnknownAdapter);
+        }
+        let requested = selection.map(pass_digits).transpose()?;
+        let adapter = adapter.ok_or(LoopedError::UnknownAdapter)?;
+        let max = adapter.max_passes();
+        let passes = match requested {
+            None => adapter.default_passes(),
+            Some(digits) => digits
+                .parse::<u32>()
+                .map_err(|_| LoopedError::PassesOutOfRange { passes: None, max })?,
+        };
+        if !(1..=max).contains(&passes) {
+            return Err(LoopedError::PassesOutOfRange {
+                passes: Some(passes),
+                max,
+            });
+        }
+        if !adapter.qualified_passes().contains(&passes) {
+            return Err(LoopedError::UnqualifiedPasses { passes });
+        }
+        resolved.looped = Some(LoopedPlan {
+            digest: adapter.digest(),
+            passes,
+        });
+        Ok(resolved)
+    }
+}
+
+/// Validate syntax before converting the digits, so numeric overflow is an
+/// out-of-range count rather than a malformed selector.
+fn pass_digits(selection: &str) -> Result<&str, LoopedError> {
+    let digits = selection
+        .strip_prefix('t')
+        .ok_or(LoopedError::InvalidSelector)?;
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return Err(LoopedError::InvalidSelector);
+    }
+    Ok(digits)
+}
+
+/// The configured recurrent-depth adapter (PRO-07) as one route may serve it.
+/// The digest pins the overlay; the bounds say which pass counts are allowed
+/// and the qualified list says which have passed their gate. Hold it
+/// immutably; a replacement is a new revision for subsequent requests.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LoopedAdapterPolicy {
+    digest: [u8; 32],
+    default_passes: u32,
+    max_passes: u32,
+    qualified_passes: Vec<u32>,
+}
+
+impl LoopedAdapterPolicy {
+    /// `max_passes` is positive, the default is inside `1..=max_passes`, and the
+    /// qualified list is strictly ascending, unique, within that range and at
+    /// most [`MAX_QUALIFIED_PASSES`] long. An unordered, repeated or out-of-range
+    /// entry is rejected, not sorted or clamped.
+    pub fn new(
+        digest: [u8; 32],
+        default_passes: u32,
+        max_passes: u32,
+        qualified_passes: Vec<u32>,
+    ) -> Result<Self, PolicyError> {
+        if max_passes == 0 || !(1..=max_passes).contains(&default_passes) {
+            return Err(PolicyError::InvalidPassBounds {
+                default_passes,
+                max_passes,
+            });
+        }
+        if qualified_passes.len() > MAX_QUALIFIED_PASSES {
+            return Err(PolicyError::TooManyQualifiedPasses {
+                limit: MAX_QUALIFIED_PASSES,
+            });
+        }
+        if qualified_passes.windows(2).any(|pair| pair[0] >= pair[1])
+            || !qualified_passes
+                .iter()
+                .all(|passes| (1..=max_passes).contains(passes))
+        {
+            return Err(PolicyError::InvalidQualifiedPasses { max_passes });
+        }
+        Ok(Self {
+            digest,
+            default_passes,
+            max_passes,
+            qualified_passes,
+        })
+    }
+
+    /// Overlay SHA-256, as the cache and checkpoint identity records it.
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    /// Pass count a `:looped` name selects when it names none.
+    pub fn default_passes(&self) -> u32 {
+        self.default_passes
+    }
+
+    /// Largest pass count this route may be asked for.
+    pub fn max_passes(&self) -> u32 {
+        self.max_passes
+    }
+
+    /// Pass counts this route advertises, in ascending order.
+    pub fn qualified_passes(&self) -> &[u32] {
+        &self.qualified_passes
+    }
+}
+
+impl fmt::Debug for LoopedAdapterPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoopedAdapterPolicy")
+            .field("digest", &"[redacted]")
+            .field("default_passes", &self.default_passes)
+            .field("max_passes", &self.max_passes)
+            .field("qualified_passes", &self.qualified_passes)
+            .finish()
+    }
+}
+
+/// What one resolved request runs: the pinned overlay and its pass count.
+/// A plan without one is the base model's path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LoopedPlan {
+    digest: [u8; 32],
+    passes: u32,
+}
+
+impl LoopedPlan {
+    pub fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub fn passes(&self) -> u32 {
+        self.passes
+    }
+}
+
+impl fmt::Debug for LoopedPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoopedPlan")
+            .field("digest", &"[redacted]")
+            .field("passes", &self.passes)
+            .finish()
     }
 }
 
@@ -169,6 +360,7 @@ impl OperatorPolicy {
 pub struct ResolvedProfile {
     context_limit: usize,
     rope_scale: RopeScale,
+    looped: Option<LoopedPlan>,
 }
 
 impl ResolvedProfile {
@@ -178,6 +370,11 @@ impl ResolvedProfile {
 
     pub fn rope_scale(&self) -> RopeScale {
         self.rope_scale
+    }
+
+    /// The looped plan this resolution selected, or `None` on the base path.
+    pub fn looped(&self) -> Option<LoopedPlan> {
+        self.looped
     }
 
     /// Check the rendered prompt length plus the full requested output allowance.
@@ -214,6 +411,16 @@ pub enum PolicyError {
     InvalidOperatorContextLimit {
         max_context: usize,
     },
+    InvalidPassBounds {
+        default_passes: u32,
+        max_passes: u32,
+    },
+    TooManyQualifiedPasses {
+        limit: usize,
+    },
+    InvalidQualifiedPasses {
+        max_passes: u32,
+    },
 }
 
 impl fmt::Display for PolicyError {
@@ -231,6 +438,20 @@ impl fmt::Display for PolicyError {
                     "operator context limit must be in 1..={max_context} for this route"
                 )
             }
+            Self::InvalidPassBounds {
+                default_passes,
+                max_passes,
+            } => write!(
+                f,
+                "looped default passes {default_passes} must be in 1..={max_passes}"
+            ),
+            Self::TooManyQualifiedPasses { limit } => {
+                write!(f, "at most {limit} qualified pass counts are supported")
+            }
+            Self::InvalidQualifiedPasses { max_passes } => write!(
+                f,
+                "qualified passes must ascend without repeats inside 1..={max_passes}"
+            ),
         }
     }
 }
@@ -278,6 +499,60 @@ impl fmt::Display for ProfileError {
 }
 
 impl std::error::Error for ProfileError {}
+
+/// A looped resolution failure. A base-resolution failure keeps its own
+/// [`ProfileError`], so the binding's variant-to-status map does not change.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LoopedError {
+    Profile(ProfileError),
+    UnknownAdapter,
+    InvalidSelector,
+    /// An explicit count overflowed the representation (`None`) or was not in range.
+    PassesOutOfRange {
+        passes: Option<u32>,
+        max: u32,
+    },
+    UnqualifiedPasses {
+        passes: u32,
+    },
+}
+
+impl fmt::Display for LoopedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Profile(error) => error.fmt(f),
+            Self::UnknownAdapter => f.write_str("unknown adapter"),
+            Self::InvalidSelector => f.write_str("the :looped selector is malformed"),
+            Self::PassesOutOfRange {
+                passes: Some(passes),
+                max,
+            } => {
+                write!(f, "requested {passes} passes, outside 1..={max}")
+            }
+            Self::PassesOutOfRange { passes: None, max } => {
+                write!(f, "requested passes exceed 1..={max}")
+            }
+            Self::UnqualifiedPasses { passes } => {
+                write!(f, "{passes} passes are not qualified on this route")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LoopedError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Profile(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<ProfileError> for LoopedError {
+    fn from(error: ProfileError) -> Self {
+        Self::Profile(error)
+    }
+}
 
 #[cfg(test)]
 mod tests;

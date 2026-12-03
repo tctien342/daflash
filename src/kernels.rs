@@ -1,11 +1,14 @@
 //! Portable scalar decode and dot for packed GGML rows (KER-01, KER-04).
 
 mod activation;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod exact_f32;
 mod ggml_tables;
 pub(crate) mod q5_linked;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod simd;
 
+pub(crate) use activation::PreparedQ8;
 pub use activation::{ActivationError, PreparedInput, prepare_projection_input};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

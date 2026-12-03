@@ -26,14 +26,19 @@ use crate::{
     slots::{SlotEvent, SlotPool},
 };
 
-use super::{Bits, Fixture, PROMPT, bits, expected, oracle_rows, row_bytes, row_values, slot_job};
+use super::{
+    Bits, Fixture, PROMPT, SLOT_EVENT_LIMIT, bits, expected, oracle_rows, row_bytes, row_values,
+    slot_job,
+};
 
 const CAP: usize = 4_128 + 4 * 18;
 const HELPER: &str = "cpu::ple_source_tests::restart::ple_restart_child";
 const SPEC_ENV: &str = "DAFLASH_GENERATED_PLE_RESTART_SPEC";
 const STARTUP_ENV: &str = "DAFLASH_GENERATED_PLE_STARTUP_ONLY";
 const CHILD_OUTPUT_ENV: &str = "DAFLASH_GENERATED_PLE_CHILD_OUTPUT";
-const CHILD_LIMIT: Duration = Duration::from_secs(60);
+// The reduced child runs multiple slot jobs. Leave their event watchdogs
+// time to fire and report which publication was missing before killing it.
+const CHILD_LIMIT: Duration = Duration::from_secs(360);
 
 #[derive(Serialize, Deserialize)]
 struct Probe {
@@ -468,15 +473,17 @@ fn check_first_served(pack: Arc<CachedDiskPlePack>, id: u32) -> crate::cache::pl
             }
         })
         .unwrap();
-    let timeout = std::time::Duration::from_secs(15);
     let output_id = usize::try_from(id).unwrap();
     let text = char::from(b"ABC"[output_id]).to_string();
-    assert!(matches!(rx.recv_timeout(timeout).unwrap(),
-        SlotEvent::Delta(Delta::Reasoning(actual)) if actual == text));
+    assert!(matches!(
+        rx.recv_timeout(SLOT_EVENT_LIMIT).expect("restart must publish its first delta"),
+        SlotEvent::Delta(Delta::Reasoning(actual)) if actual == text
+    ));
     let first = pack.cache().stats();
     rx.ack();
     assert!(matches!(
-        rx.recv_timeout(timeout).unwrap(),
+        rx.recv_timeout(SLOT_EVENT_LIMIT)
+            .expect("restart must publish its terminal event"),
         SlotEvent::End(ChatEnd::Finished {
             reason: FinishReason::Length,
             completion_tokens: 1

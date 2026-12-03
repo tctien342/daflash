@@ -1,4 +1,4 @@
-//! API-03/API-04/API-05: local text-only Anthropic Messages create and count.
+//! API-03/API-04/API-05: local Anthropic Messages create and count.
 //!
 //! This route is unauthenticated and greedy. Thinking output is exposed as an
 //! unsigned local reasoning block: the provider requires an integrity signature
@@ -7,8 +7,12 @@
 //! Anthropic reasoning.
 use super::body::{reject_extra, take_bool, take_string, text_content};
 use super::http::{Connection, HttpError, start_error};
+use super::image::{self, Format};
 use super::pump::{self, Delivery};
-use crate::request::{ChatEngine, ChatRequest, Delta, FinishReason, Message, PromptRequest, Role};
+use crate::request::{
+    ChatEngine, ChatRequest, Delta, FinishReason, ImageChat, ImagePrompt, Message, PromptRequest,
+    Role,
+};
 use serde_json::{Map, Value, json};
 use std::io;
 
@@ -41,16 +45,12 @@ impl Version {
 
 /// A decoded `POST /v1/messages` body.
 pub(super) struct Create {
-    pub(super) request: ChatRequest,
+    pub(super) request: Prompt,
     pub(super) stream: bool,
 }
 
 pub(super) fn decode_create(version: Version, body: &[u8]) -> Result<Create, HttpError> {
-    let Envelope {
-        model,
-        messages,
-        mut rest,
-    } = decode_envelope(body)?;
+    let (prompt, mut rest) = decode_envelope(body)?;
     let sampling = (
         rest.remove("temperature"),
         rest.remove("top_p"),
@@ -85,36 +85,48 @@ pub(super) fn decode_create(version: Version, body: &[u8]) -> Result<Create, Htt
     let stream = take_bool(&mut rest, "stream")?;
     reject_extra(&rest, "Messages")?;
     Ok(Create {
-        request: ChatRequest {
-            model,
-            messages,
+        request: Prompt {
+            input: prompt,
             max_tokens,
-            context_limit: None,
         },
         stream,
     })
 }
 
 /// A count takes no sampling or generation field: both are rejected by name.
-pub(super) fn decode_count(body: &[u8]) -> Result<PromptRequest, HttpError> {
-    let Envelope {
-        model,
-        messages,
-        rest,
-    } = decode_envelope(body)?;
+pub(super) fn decode_count(body: &[u8]) -> Result<Input, HttpError> {
+    let (input, rest) = decode_envelope(body)?;
     reject_extra(&rest, "Messages count")?;
-    Ok(PromptRequest { model, messages })
+    Ok(input)
 }
 
-/// The fields both Messages targets share. Members neither target supports are
-/// left in `rest` so each decoder can reject them by name.
-struct Envelope {
-    model: String,
-    messages: Vec<Message>,
-    rest: Map<String, Value>,
+pub(super) enum Input {
+    Text(PromptRequest),
+    Image(ImagePrompt),
 }
 
-fn decode_envelope(body: &[u8]) -> Result<Envelope, HttpError> {
+impl Input {
+    pub(super) fn model(&self) -> &str {
+        match self {
+            Self::Text(input) => &input.model,
+            Self::Image(input) => &input.model,
+        }
+    }
+}
+
+pub(super) struct Prompt {
+    input: Input,
+    max_tokens: usize,
+}
+
+impl Prompt {
+    pub(super) fn model(&self) -> &str {
+        self.input.model()
+    }
+}
+
+/// Leave unsupported fields intact so each decoder rejects them by name.
+fn decode_envelope(body: &[u8]) -> Result<(Input, Map<String, Value>), HttpError> {
     let mut body: Map<String, Value> = serde_json::from_slice(body)
         .map_err(|_| HttpError::invalid("expected a valid JSON object"))?;
     let model = take_string(&mut body, "model")?;
@@ -127,6 +139,23 @@ fn decode_envelope(body: &[u8]) -> Result<Envelope, HttpError> {
         None => None,
         Some(value) => Some(text_content(value, "system", "text")?),
     };
+    let (content, message) = user_content(body.remove("messages"))?;
+    if image::has_image(&content, Format::Messages) {
+        // Reject a combined tool+image request before decoding any Base64.
+        if body.contains_key("tools") || body.contains_key("tool_choice") {
+            return Err(HttpError::invalid("image input does not support tools"));
+        }
+        reject_extra(&message, "message")?;
+        let user = image::parts(content, Format::Messages)?;
+        return Ok((
+            Input::Image(ImagePrompt {
+                model,
+                system,
+                user,
+            }),
+            body,
+        ));
+    }
     let mut messages = Vec::with_capacity(2);
     if let Some(system) = system {
         messages.push(Message {
@@ -134,17 +163,18 @@ fn decode_envelope(body: &[u8]) -> Result<Envelope, HttpError> {
             content: system,
         });
     }
-    messages.push(user_message(body.remove("messages"))?);
-    Ok(Envelope {
-        model,
-        messages,
-        rest: body,
-    })
+    let content = text_content(content, "content", "text")?;
+    reject_extra(&message, "message")?;
+    messages.push(Message {
+        role: Role::User,
+        content,
+    });
+    Ok((Input::Text(PromptRequest { model, messages }), body))
 }
 
 /// Exactly one user message whose content is a string or ordered text blocks
 /// concatenated without separators before the shared renderer runs.
-fn user_message(value: Option<Value>) -> Result<Message, HttpError> {
+fn user_content(value: Option<Value>) -> Result<(Value, Map<String, Value>), HttpError> {
     let Some(Value::Array(mut messages)) = value else {
         return Err(HttpError::invalid(
             "messages must be an array with exactly one user message",
@@ -166,12 +196,7 @@ fn user_message(value: Option<Value>) -> Result<Message, HttpError> {
     let Some(content) = message.remove("content") else {
         return Err(HttpError::invalid("content is required"));
     };
-    let content = text_content(content, "content", "text")?;
-    reject_extra(&message, "message")?;
-    Ok(Message {
-        role: Role::User,
-        content,
-    })
+    Ok((content, message))
 }
 
 /// Prompt-only count through the engine's shared preflight hook. It never
@@ -179,9 +204,12 @@ fn user_message(value: Option<Value>) -> Result<Message, HttpError> {
 pub(super) fn count(
     conn: &mut Connection<'_>,
     engine: &dyn ChatEngine,
-    request: PromptRequest,
+    request: Input,
 ) -> io::Result<()> {
-    let result = engine.count_tokens_with(request, conn.preflight());
+    let result = match request {
+        Input::Text(request) => engine.count_tokens_with(request, conn.preflight()),
+        Input::Image(request) => engine.count_image_tokens_with(request, conn.preflight()),
+    };
     if !conn.is_live() {
         return Ok(());
     }
@@ -196,12 +224,30 @@ pub(super) fn count(
 pub(super) fn create(
     conn: &mut Connection<'_>,
     engine: &dyn ChatEngine,
-    request: ChatRequest,
+    request: Prompt,
     stream: bool,
 ) -> io::Result<()> {
-    let model = request.model.clone();
+    let model = request.model().to_owned();
     let max_tokens = request.max_tokens;
-    let result = engine.start_with(request, conn.preflight());
+    let result = match request.input {
+        Input::Text(request) => engine.start_with(
+            ChatRequest {
+                model: request.model,
+                messages: request.messages,
+                max_tokens,
+                context_limit: None,
+            },
+            conn.preflight(),
+        ),
+        Input::Image(prompt) => engine.start_image_chat_with(
+            ImageChat {
+                prompt,
+                max_tokens,
+                context_limit: None,
+            },
+            conn.preflight(),
+        ),
+    };
     if !conn.is_live() {
         return Ok(());
     }
@@ -255,15 +301,6 @@ struct Projection {
 }
 
 impl Projection {
-    /// Publish a provider failure on whichever transport this request uses.
-    fn report(&self, conn: &mut Connection<'_>, error: &HttpError) -> io::Result<()> {
-        if self.stream {
-            // Provider stream failures are error events, never a message_stop.
-            return conn.event("error", &error.provider(None));
-        }
-        conn.error(error)
-    }
-
     fn block_start(&self, index: usize, kind: Kind) -> Value {
         let content_block = match kind {
             Kind::Thinking => json!({"type": "thinking", "thinking": "", "signature": ""}),
@@ -400,7 +437,20 @@ impl Delivery for Projection {
         )
     }
 
-    fn fail(self, conn: &mut Connection<'_>, error: &HttpError) -> io::Result<()> {
-        self.report(conn, error)
+    fn fail(
+        self,
+        conn: &mut Connection<'_>,
+        error: &HttpError,
+        completion_tokens: Option<usize>,
+    ) -> io::Result<()> {
+        if !self.stream {
+            return conn.error(error);
+        }
+        // A provider error is terminal; do not also emit a message_stop.
+        let mut terminal = error.provider(None);
+        if let Some(count) = completion_tokens {
+            terminal["usage"] = json!({"input_tokens": self.prompt_tokens, "output_tokens": count});
+        }
+        conn.event("error", &terminal)
     }
 }

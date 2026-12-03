@@ -10,6 +10,8 @@
 //! a byte length that is not exactly the tensor size, a non-finite value or a
 //! relative L2 error above [`GATE`] fails the fixture.
 
+mod text;
+
 use std::{
     collections::BTreeMap,
     fs,

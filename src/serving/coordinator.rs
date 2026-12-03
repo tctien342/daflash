@@ -1,6 +1,7 @@
 //! Readiness and immediate admission for the pinned CPU text route.
 use super::{
-    ChargedTarget, MODEL, TargetText, ToolCalls, Writer, generate_for_target, generate_tool_target,
+    ChargedTarget, MINI_PRIVATE_TOKENS, MODEL, TargetText, ToolCalls, Writer, generate_for_target,
+    generate_mini_target, generate_tool_target,
     session::{CpuAdmission, OwnedCpuSession, SessionError},
     start_error, submit_immediate,
 };
@@ -13,11 +14,28 @@ use crate::{
         ChatEnd, ChatRequest, Delta, Generation, Message, Preflight, PromptRequest, Quality,
         StartError, ToolChat,
     },
-    scheduler::CpuByteBudget,
+    scheduler::{CpuByteBudget, ragged::CPU_STEP_TARGET},
     slots::SlotPool,
     telemetry::{serving::SlotScope, stats::Stats},
 };
-use std::{fmt::Display, sync::Arc, time::Instant};
+use std::{
+    fmt::Display,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
+
+mod image;
+
+#[path = "step_dispatch.rs"]
+mod step_dispatch;
+use step_dispatch::Dispatcher;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "hybrid.rs"]
+mod hybrid;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use hybrid::Hybrid;
 
 #[cfg(test)]
 use super::mod04_readiness::{self, ChargedMoe, Event, MoeAdmission, MoeReadyError, RetainedP2};
@@ -36,8 +54,13 @@ pub(super) struct CpuCoordinator {
     /// The one pool set the canary and every session bind through. `None` is the
     /// serial route, which no operator flag asked to change.
     execution: Option<Arc<CpuExecution>>,
+    // Join the dispatcher and drop its charged sessions before the slots.
+    dispatcher: OnceLock<Dispatcher>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    hybrid: Option<Arc<Hybrid>>,
     pool: SlotPool<Delta, ChatEnd>,
     stats: Option<Stats>,
+    vision: Option<crate::vision::service::VisionService>,
     #[cfg(test)]
     retained: Option<RetainedP2>,
 }
@@ -109,11 +132,28 @@ impl CpuCoordinator {
             policy,
             state_budget,
             execution,
+            dispatcher: OnceLock::new(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            hybrid: None,
             pool: SlotPool::new(slots, OUTPUT_CREDIT),
             stats: None,
+            vision: None,
             #[cfg(test)]
             retained: None,
         })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(super) fn enable_hybrid(
+        &mut self,
+        options: crate::gpu_experts::HybridOptions,
+        context: usize,
+    ) -> Result<(), String> {
+        if self.pool.active_limit() != 1 || options.experts().is_none() {
+            return Err("hybrid serving requires one slot and an expert image".into());
+        }
+        self.hybrid = Some(Arc::new(Hybrid::new(options, context)));
+        Ok(())
     }
 
     pub(super) fn observe_with(&mut self, stats: Option<Stats>) {
@@ -128,6 +168,11 @@ impl CpuCoordinator {
             ReadyFamily::Qfn { pack, .. } => {
                 let state_budget = &self.state_budget;
                 let execution = self.execution.clone();
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if let Some(hybrid) = &self.hybrid {
+                    return hybrid.canary(pack, execution, state_budget);
+                }
+                let started = Instant::now();
                 check_startup_canary(
                     || {
                         CpuAdmission::reserve(Arc::clone(pack), execution.clone(), state_budget)
@@ -137,7 +182,16 @@ impl CpuCoordinator {
                     },
                     model::END_OF_TEXT_ID,
                     pack.schema().config.vocab_size,
-                )
+                )?;
+                let dispatcher = Dispatcher::spawn(
+                    self.pool.active_limit(),
+                    CPU_STEP_TARGET,
+                    started.elapsed(),
+                    self.stats.clone(),
+                )?;
+                self.dispatcher
+                    .set(dispatcher)
+                    .map_err(|_| "CPU dispatcher was already started".to_string())
             }
             // The MoE fixture canaries inside its own prepare; it has no separate stage.
             #[cfg(test)]
@@ -196,8 +250,12 @@ impl CpuCoordinator {
             policy,
             state_budget,
             execution: None,
+            dispatcher: OnceLock::new(),
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            hybrid: None,
             pool,
             stats: None,
+            vision: None,
             retained: None,
         };
         mod04_readiness::observe(|| Event::Ready {
@@ -373,23 +431,20 @@ impl CpuCoordinator {
                         model::render_text_chat(tokenizer, messages)
                     })
                 })?;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                if let Some(hybrid) = &self.hybrid {
+                    return self.launch_hybrid(hybrid, pack, tokenizer, checked, observation, None);
+                }
                 let execution = self.execution.clone();
-                launch_with(
+                let dispatcher = self.dispatcher.get().ok_or_else(|| {
+                    StartError::Unavailable("CPU step dispatcher is not ready".into())
+                })?;
+                dispatcher.submit(
                     &self.pool,
                     Arc::clone(tokenizer),
                     checked,
-                    || {
-                        CpuAdmission::reserve(
-                            Arc::clone(pack),
-                            execution.clone(),
-                            &self.state_budget,
-                        )
-                    },
-                    CpuAdmission::bind,
+                    || CpuAdmission::reserve(Arc::clone(pack), execution, &self.state_budget),
                     observation,
-                    |cpu, tok, prompt, limit, slot| {
-                        generate_for_target(cpu, tok, prompt, limit, slot)
-                    },
                 )
             }
             #[cfg(test)]
@@ -399,6 +454,57 @@ impl CpuCoordinator {
                 })
             }
         }
+    }
+
+    /// Plain Chat only. Reserve separate physical context for private generated
+    /// tokens and trusted continuation tokens, neither of which bills the client
+    /// output allowance. Startup/counting and the shared text dispatcher do not
+    /// use this admission path.
+    pub(super) fn offer_mini_chat(
+        &self,
+        request: ChatRequest,
+        preflight: Preflight,
+        directory: PathBuf,
+    ) -> Result<Generation, StartError> {
+        let (pack, tokenizer) = self.family.qfn()?;
+        let observation = self.stats.clone().map(|stats| (stats, Instant::now()));
+        let checked = within_deadline(preflight, Instant::now, || {
+            if !directory.is_dir() {
+                return Err(StartError::Unavailable(
+                    "mini-tool journal directory is unavailable".into(),
+                ));
+            }
+            let (profile, prompt) = resolve_rendered(
+                &self.policy,
+                &request.model,
+                request.context_limit,
+                preflight.quality,
+                || model::render_mini_chat(tokenizer, &request.messages),
+            )?;
+            let reserved = request
+                .max_tokens
+                .checked_add(MINI_PRIVATE_TOKENS)
+                .ok_or_else(|| start_error(ProfileError::TokenCountOverflow))?;
+            profile
+                .check_budget(prompt.len(), reserved)
+                .map_err(start_error)?;
+            Ok(CheckedOffer {
+                prompt,
+                limit: request.max_tokens,
+            })
+        })?;
+        let execution = self.execution.clone();
+        launch_with(
+            &self.pool,
+            Arc::clone(tokenizer),
+            checked,
+            || CpuAdmission::reserve(Arc::clone(pack), execution.clone(), &self.state_budget),
+            CpuAdmission::bind,
+            observation,
+            move |cpu, tok, prompt, limit, slot| {
+                generate_mini_target(cpu, tok, prompt, limit, slot, directory)
+            },
+        )
     }
 
     /// The tool-enabled offer: the same resolution, one render and one state
@@ -421,6 +527,10 @@ impl CpuCoordinator {
                 || model::render_tool_chat(tokenizer, &chat),
             )
         })?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(hybrid) = &self.hybrid {
+            return self.launch_hybrid(hybrid, pack, tokenizer, checked, observation, Some(calls));
+        }
         let execution = self.execution.clone();
         launch_with(
             &self.pool,
@@ -431,6 +541,62 @@ impl CpuCoordinator {
             observation,
             move |cpu, tok, prompt, limit, slot| {
                 generate_tool_target(cpu, tok, prompt, limit, slot, calls)
+            },
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn launch_hybrid(
+        &self,
+        hybrid: &Arc<Hybrid>,
+        pack: &Arc<QfnPack>,
+        tokenizer: &Arc<QfnTokenizer>,
+        checked: CheckedOffer,
+        observation: Option<(Stats, Instant)>,
+        calls: Option<ToolCalls>,
+    ) -> Result<Generation, StartError> {
+        let session_pack = Arc::clone(pack);
+        let hybrid = Arc::clone(hybrid);
+        let execution = self.execution.clone();
+        launch_in_slot(
+            &self.pool,
+            Arc::clone(tokenizer),
+            checked,
+            || Hybrid::reserve(pack, &self.state_budget),
+            observation,
+            move |permit, tok, prompt, limit, slot| {
+                let prefill = hybrid.prefill(prompt.len());
+                let graph = slot
+                    .step(|| hybrid.bind(&session_pack, execution, permit, prefill))
+                    .map_err(|error| error.to_string())??;
+                let (mut graph, tail) = if let Some(width) = prefill.width() {
+                    let (graph, logits) = slot
+                        .step(|| graph.prefill(&prompt, width))
+                        .map_err(|error| error.to_string())??;
+                    for _ in &prompt {
+                        crate::telemetry::serving::fresh_prefill();
+                    }
+                    prefill.record(prompt.len());
+                    (graph, Some(logits))
+                } else {
+                    (graph, None)
+                };
+                let result = if let Some(logits) = tail {
+                    let mut calls = calls;
+                    let mode = calls
+                        .as_mut()
+                        .map_or(super::CallMode::Text, super::CallMode::Client);
+                    super::generate_from_prompt_tail((&mut graph, logits), tok, limit, slot, mode)
+                } else {
+                    match calls {
+                        Some(calls) => {
+                            generate_tool_target(&mut graph, tok, prompt, limit, slot, calls)
+                        }
+                        None => generate_for_target(&mut graph, tok, prompt, limit, slot),
+                    }
+                };
+                let closed = graph.finish();
+                result.and_then(|end| closed.map(|()| end))
             },
         )
     }
@@ -638,6 +804,30 @@ fn launch_with<
     + Send
     + 'static,
 ) -> Result<Generation, StartError> {
+    launch_in_slot(
+        pool,
+        tokenizer,
+        checked,
+        reserve,
+        observation,
+        move |admission, tok, prompt, limit, slot| {
+            let cpu = slot
+                .step(|| bind(admission))
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            generate(cpu, tok, prompt, limit, slot)
+        },
+    )
+}
+
+fn launch_in_slot<A: Send + 'static, C: TargetText + Send + Sync + 'static>(
+    pool: &SlotPool<Delta, ChatEnd>,
+    tokenizer: Arc<C>,
+    checked: CheckedOffer,
+    reserve: impl FnOnce() -> Result<A, SessionError>,
+    observation: Option<(Stats, Instant)>,
+    run: impl FnOnce(A, &C, Vec<u32>, usize, &mut Writer) -> Result<ChatEnd, String> + Send + 'static,
+) -> Result<Generation, StartError> {
     let CheckedOffer { prompt, limit } = checked;
     let prompt_tokens = prompt.len();
     #[cfg(test)]
@@ -647,14 +837,7 @@ fn launch_with<
         let _observer = mod04_readiness::install(observer);
         let _stats =
             observation.map(|(stats, started)| SlotScope::enter(stats, started, prompt_tokens));
-        let run = || {
-            let cpu = slot
-                .step(|| bind(admission))
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            generate(cpu, tokenizer.as_ref(), prompt, limit, slot)
-        };
-        run().unwrap_or_else(ChatEnd::Failed)
+        run(admission, tokenizer.as_ref(), prompt, limit, slot).unwrap_or_else(ChatEnd::Failed)
     })?;
     Ok(Generation {
         prompt_tokens,

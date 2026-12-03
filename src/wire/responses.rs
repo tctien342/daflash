@@ -26,6 +26,12 @@ pub(super) struct Create {
     stream: bool,
 }
 
+impl Create {
+    pub(super) fn model(&self) -> &str {
+        &self.request.model
+    }
+}
+
 /// The fields both Responses targets share. Members neither target supports are
 /// left in `rest` so each decoder can reject them by name.
 struct Envelope {
@@ -528,7 +534,7 @@ impl Delivery for Projection {
         completion_tokens: usize,
     ) -> io::Result<()> {
         let Some(usage) = self.usage(completion_tokens) else {
-            return self.fail(conn, &pump::invalid_usage());
+            return self.fail(conn, &pump::invalid_usage(), None);
         };
         let status = match reason {
             FinishReason::Stop => Status::Completed,
@@ -552,7 +558,12 @@ impl Delivery for Projection {
         self.emit(conn, name, json!({"response": response}))
     }
 
-    fn fail(mut self, conn: &mut Connection<'_>, error: &HttpError) -> io::Result<()> {
+    fn fail(
+        mut self,
+        conn: &mut Connection<'_>,
+        error: &HttpError,
+        completion_tokens: Option<usize>,
+    ) -> io::Result<()> {
         if !self.stream {
             return conn.error(error);
         }
@@ -567,7 +578,7 @@ impl Delivery for Projection {
         let response = self.response(
             Status::Failed,
             Some(json!({"code": "server_error", "message": error.message()})),
-            None,
+            completion_tokens.and_then(|count| self.usage(count)),
         );
         self.emit(conn, "response.failed", json!({"response": response}))
     }

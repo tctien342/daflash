@@ -244,7 +244,7 @@ fn same_key_does_not_share_state_across_request_owned_journals() {
 
 #[test]
 fn enforces_byte_and_call_caps_without_evicting_receipts() {
-    use super::arguments::MAX_ARGUMENT_BYTES;
+    use super::execution::MAX_ARGUMENT_BYTES;
 
     let mut journal = Journal::new(EPOCH);
     let spaces = vec![b' '; MAX_ARGUMENT_BYTES - 2];

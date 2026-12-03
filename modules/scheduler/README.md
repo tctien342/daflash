@@ -33,7 +33,37 @@ while holding existing bytes. Retain the high-water charge until the state
 is dropped and the last CPU reader has drained. Detaching a response alone
 does not release bytes.
 
-**CPU partial prefill (SCH-05).** The [serving cursor](../../src/serving/prefill.rs) consumes a positive bounded number of prompt IDs, preserving a per-token slot grant and the position and charge of a single sequence. The Mac fixture moves a pending cursor between workers; the running Chat route advances the next chunk immediately on its original worker. No cross-request fairness or continuous batching is claimed; the stall-free mixed policy above is not yet implemented.
+**CPU ragged steps (SCH-05).** The [planner](../../src/scheduler/ragged.rs)
+takes granted rows with a slot epoch, zero-based committed position and row
+kind. It puts every credit-ready decoder in the first wave, then fits prefill
+rows in age order (oldest eligible first, at most one row per slot in each
+wave). A step with decode ends at that wave's join: no sequential prefill
+suffix delays publication or the next decode step. With no ready decode,
+extra waves can continue prompt spans in causal order and at least the oldest
+prompt can advance. After a prefill-only wave,
+start the next step immediately if the remaining budget cannot fit a full wave
+of the still-ready prompts. This avoids spending the same narrow tail on the
+oldest prompt every step instead of running peers together. When a seat is
+not yet bound, the dispatcher checks admissions after each joined wave rather
+than spending the remaining budget on an already bound prompt. It does not
+wait for more arrivals. A step has at most 32 prefill rows. A blocked or detached client is not a dependency of another slot.
+
+The CPU text route targets six seconds, measured from a typed route setting.
+It seeds a per-wave estimate with the startup canary, then uses a bounded
+p95 of elapsed joined waves at the same width and estimates unseen widths
+conservatively. It uses remaining estimated time for prefill and always takes
+mandatory decode even if that alone is over target. The target is not a hard
+deadline under overload or a guarantee for unseen costs or storage stalls.
+Without spare measured budget, no extra prefill runs alongside ready decode.
+
+The [dispatcher](../../src/serving/step_dispatch.rs) holds grants and the
+unique state charge before lending one row per distinct charged session to
+the synchronous executor. The current executor calls the existing per-row
+CPU path concurrently across slots; it does not fuse kernels. A canceled
+or failed epoch publishes no late row, and its suffix stops while peer
+results retire independently. Stats expose planned and retired counts for
+the last CPU step. The [single-slot cursor](../../src/serving/prefill.rs)
+remains for the other callers that use the blocking slot API.
 
 **CPU acceptance.** With a cap that fits one prefill and its later growth but
 not two first steps, deny the second byte reservation even when a slot is

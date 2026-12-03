@@ -2,7 +2,7 @@
 
 use super::{
     q5_plane::{FfnDevice, FfnExpert},
-    residency::{Residency, Route, cpu_layer0},
+    residency::{Miss, Residency, Route, cpu_layer0},
     support::{EXPERTS, GATE_WIDTH, Layer0Pack, Trace, digest, env_path, env_uuids},
 };
 use daflash::{assets, loader::VerifiedShard};
@@ -77,7 +77,8 @@ fn open_cards() -> [FfnDevice; 2] {
 }
 
 fn replay(pack: &Layer0Pack, tokens: &[Token<'_>]) {
-    let mut cache = Residency::new(open_cards().map(Some), None);
+    let miss = Miss::env().unwrap();
+    let mut cache = Residency::new(open_cards().map(Some), None, miss);
     let mut requests = [0; 2];
     let mut seen = [false; EXPERTS];
     let mut unique = [0; 2];
@@ -106,10 +107,11 @@ fn replay(pack: &Layer0Pack, tokens: &[Token<'_>]) {
     for (card, stats) in cache.stats().into_iter().enumerate() {
         let mem = stats.memory.unwrap();
         println!(
-            "replay card={card} requests={} hits={} misses={} hit_rate={:.6} evictions={} gpu_errors={} unavailable={} weight_upload_bytes={} initial_free={} budget={} live={} peak={} min_free={}",
+            "replay card={card} requests={} hits={} misses={} cold_gpu={} hit_rate={:.6} evictions={} gpu_errors={} unavailable={} weight_upload_bytes={} initial_free={} budget={} live={} peak={} min_free={}",
             stats.requests,
             stats.hits,
             stats.misses,
+            stats.cold_gpu,
             stats.hits as f64 / stats.requests as f64,
             stats.evictions,
             stats.gpu_errors,
@@ -130,6 +132,11 @@ fn replay(pack: &Layer0Pack, tokens: &[Token<'_>]) {
         );
         assert_eq!(stats.misses, unique[card]);
         assert_eq!(
+            stats.cold_gpu,
+            if miss == Miss::Cpu { 0 } else { stats.misses },
+            "only DAFLASH_EXPERT_MISS=device computes a miss on the card"
+        );
+        assert_eq!(
             (stats.evictions, stats.gpu_errors, stats.unavailable),
             (0, 0, 0)
         );
@@ -147,7 +154,8 @@ fn replay(pack: &Layer0Pack, tokens: &[Token<'_>]) {
 // three times; the following A must be a real GPU hit on the reloaded bytes.
 fn pressure(pack: &Layer0Pack, tokens: &[Token<'_>]) {
     let cap = FfnDevice::routed_bytes();
-    let mut cache = Residency::new(open_cards().map(Some), Some(cap));
+    let miss = Miss::env().unwrap();
+    let mut cache = Residency::new(open_cards().map(Some), Some(cap), miss);
     for card in 0..2 {
         let mut ranks = tokens
             .iter()
@@ -170,10 +178,11 @@ fn pressure(pack: &Layer0Pack, tokens: &[Token<'_>]) {
             (4, 1, 3, 2)
         );
         assert_eq!((stats.gpu_errors, stats.unavailable), (0, 0));
+        assert_eq!(stats.cold_gpu, if miss == Miss::Cpu { 0 } else { 3 });
         assert_eq!(mem.peak, cap);
         println!(
-            "pressure card={card} route=ABAA misses=3 hits=1 evictions=2 cap={cap} peak={}",
-            mem.peak
+            "pressure card={card} route=ABAA misses=3 hits=1 evictions=2 cap={cap} peak={} cold_gpu={}",
+            mem.peak, stats.cold_gpu
         );
     }
     cache.close().unwrap();
