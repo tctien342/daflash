@@ -6,6 +6,20 @@ use std::{
 };
 
 pub(super) const PREFILL_PRESSURE_ENV: &str = "DAFLASH_PREFILL_BATCH_PRESSURE";
+pub(super) const PREFILL_KERNEL_ENV: &str = "DAFLASH_QSA_PREFILL_KERNEL";
+
+/// The prompt-attention implementation a full QSA session runs for layer-major
+/// prompt chunks. Resolved once, before any device opens, so no chunk re-reads
+/// the environment and a misspelt value fails the session instead of one chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum QsaPrefillKernel {
+    /// The page-tiled cut when the image carries it and the selected variant
+    /// can hold its status span; the per-position path otherwise.
+    #[default]
+    Auto,
+    /// The per-position path, even on an image that carries the tiled cut.
+    Ordinary,
+}
 
 /// An owned snapshot of the hybrid image paths and mixer options. Parsing it
 /// does not load the Driver or enable experts without the caller's opt-in.
@@ -19,6 +33,7 @@ pub struct HybridOptions {
     expert_policy: Option<ExpertOptions>,
     prefill: Option<usize>,
     layer_prefill_min: Option<usize>,
+    qsa_prefill: QsaPrefillKernel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -205,6 +220,14 @@ impl HybridOptions {
                 .into_string()
                 .map_err(|_| "DAFLASH_QSA_KERNEL must be ordinary or online")?,
         };
+        // Only a session with a mixer reads this, like every other selector
+        // here: an unused setting must not fail a CPU-only eval.
+        let qsa_prefill = match env(PREFILL_KERNEL_ENV).as_deref() {
+            None => QsaPrefillKernel::Auto,
+            Some(value) if value == "auto" => QsaPrefillKernel::Auto,
+            Some(value) if value == "ordinary" => QsaPrefillKernel::Ordinary,
+            _ => return Err("DAFLASH_QSA_PREFILL_KERNEL must be auto or ordinary".into()),
+        };
         let gdn = gdn
             .map(|path| {
                 let all = layers(
@@ -230,6 +253,7 @@ impl HybridOptions {
             gdn,
             hc,
             experts,
+            qsa_prefill,
             ..Self::default()
         })
     }
@@ -264,6 +288,11 @@ impl HybridOptions {
 
     pub(crate) fn layer_prefill_min(&self) -> Option<usize> {
         self.layer_prefill_min
+    }
+
+    /// The prompt-attention implementation a resolved session may run.
+    pub(crate) fn qsa_prefill_kernel(&self) -> QsaPrefillKernel {
+        self.qsa_prefill
     }
 
     pub(crate) fn expert_policy(&self) -> Option<ExpertOptions> {
@@ -574,6 +603,43 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("dense prefill requires"));
+    }
+
+    #[test]
+    fn prompt_attention_defaults_to_auto_and_refuses_other_values() {
+        let resolve = |value: Option<&str>| {
+            let mut vars = vec![
+                ("DAFLASH_QSA_CUBIN", "qsa.cubin"),
+                ("DAFLASH_QSA_MODE", "full"),
+                ("DAFLASH_QSA_LAYERS", "all"),
+            ];
+            if let Some(value) = value {
+                vars.push((PREFILL_KERNEL_ENV, value));
+            }
+            opts(&vars, false)
+        };
+        assert_eq!(
+            resolve(None).unwrap().qsa_prefill_kernel(),
+            QsaPrefillKernel::Auto
+        );
+        for (value, kernel) in [
+            ("auto", QsaPrefillKernel::Auto),
+            ("ordinary", QsaPrefillKernel::Ordinary),
+        ] {
+            assert_eq!(
+                resolve(Some(value)).unwrap().qsa_prefill_kernel(),
+                kernel,
+                "{value}"
+            );
+        }
+        for value in ["", "tiled", "1", "online"] {
+            assert_eq!(
+                resolve(Some(value)).unwrap_err(),
+                "DAFLASH_QSA_PREFILL_KERNEL must be auto or ordinary"
+            );
+        }
+        // Like every other device setting, a CPU-only eval ignores it.
+        assert!(opts(&[(PREFILL_KERNEL_ENV, "tiled")], false).is_ok());
     }
 
     #[test]

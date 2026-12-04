@@ -13,11 +13,12 @@ mod residency;
 
 pub(crate) use hybrid_options::ExpertOptions;
 pub use hybrid_options::HybridOptions;
+pub(crate) use hybrid_options::QsaPrefillKernel;
 pub(crate) use q5_plane::head;
 
 use self::{
     q5_plane::{ExpertProjection, FfnDevice, FfnExpert, expert_prefill},
-    residency::{EXPERTS, Residency},
+    residency::{EXPERTS, Miss, Residency},
 };
 use crate::{loader::TensorView, manifest::DType, pack::QfnPack};
 use std::{path::Path, rc::Rc};
@@ -181,6 +182,7 @@ pub struct GpuExperts<'pack> {
     pack: &'pack QfnPack,
     layers: Vec<(ExpertBank, ExpertBank)>,
     cache: Residency,
+    prefill_fold: bool,
     host_combine: bool,
     projection: ExpertProjection,
 }
@@ -303,6 +305,7 @@ impl<'pack> GpuExperts<'pack> {
             prefill_width,
             mixer.filter(|_| prefill_width.is_none()),
             None,
+            std::env::var_os(q5_plane::expert_mmvq::CONFIG).map(std::path::PathBuf::from),
         )
     }
 
@@ -342,6 +345,7 @@ impl<'pack> GpuExperts<'pack> {
             prefill_width,
             mixer,
             None,
+            None,
         )?;
         if prefill_width.is_some() && !session.cache.prefill_enabled() {
             return Err("configured expert prefill requires grouped expert entries".into());
@@ -365,7 +369,27 @@ impl<'pack> GpuExperts<'pack> {
         rows: usize,
         policy: ExpertOptions,
     ) -> Result<Self, String> {
-        Self::open_long(pack, cubin, uuids, rows, policy, None)
+        let workers = match std::env::var("DAFLASH_R19_S_PAR_PREP").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => 1,
+            Ok("1") => 3,
+            _ => return Err("DAFLASH_R19_S_PAR_PREP must be 0 or 1".into()),
+        };
+        let (device_down, fold) = match std::env::var("DAFLASH_R19_D_DEVICE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => (false, None),
+            Ok("down") => (true, None),
+            Ok("fold") => (true, Some(rows)),
+            _ => return Err("DAFLASH_R19_D_DEVICE must be 0, down or fold".into()),
+        };
+        Self::open_long(
+            pack,
+            cubin,
+            uuids,
+            rows,
+            policy,
+            None,
+            Some(workers),
+            (device_down, fold),
+        )
     }
 
     /// Configured layer-major prefill hands the existing expert pair to decode.
@@ -377,7 +401,16 @@ impl<'pack> GpuExperts<'pack> {
         policy: ExpertOptions,
         mixer: &Rc<MixerContext>,
     ) -> Result<Self, String> {
-        let mut session = Self::open_long(pack, cubin, uuids, rows, policy, Some(mixer))?;
+        let mut session = Self::open_long(
+            pack,
+            cubin,
+            uuids,
+            rows,
+            policy,
+            Some(mixer),
+            None,
+            (false, None),
+        )?;
         session.cache.enable_long_decode(policy.batch)?;
         Ok(session)
     }
@@ -389,6 +422,8 @@ impl<'pack> GpuExperts<'pack> {
         rows: usize,
         policy: ExpertOptions,
         mixer: Option<&Rc<MixerContext>>,
+        eval_prep_workers: Option<usize>,
+        device: (bool, Option<usize>),
     ) -> Result<Self, String> {
         // The ordered fold is the caller's and stays wherever the matched
         // reference keeps it, so host combine is admitted like device combine.
@@ -409,8 +444,17 @@ impl<'pack> GpuExperts<'pack> {
         let caps = expert_prefill::Caps::for_rows(rows);
         // `prefill_width` stays `None`: the long path opens its own two windows
         // instead of the stock 384 MiB workspace, which nothing would read.
-        let session =
-            Self::open_cards_inner(pack, cubin, uuids, true, policy, None, mixer, Some(caps))?;
+        let session = Self::open_cards_inner(
+            pack,
+            cubin,
+            uuids,
+            true,
+            policy,
+            None,
+            mixer,
+            Some((caps, eval_prep_workers, device)),
+            None,
+        )?;
         if session.long_prefill_limits().is_none() {
             return Err("long expert prefill needs both cards' windows".into());
         }
@@ -425,7 +469,8 @@ impl<'pack> GpuExperts<'pack> {
         policy: ExpertOptions,
         prefill_width: Option<usize>,
         mixer: Option<&Rc<MixerContext>>,
-        long: Option<expert_prefill::Caps>,
+        long: Option<(expert_prefill::Caps, Option<usize>, (bool, Option<usize>))>,
+        mmvq: Option<std::path::PathBuf>,
     ) -> Result<Self, String> {
         let ExpertOptions {
             miss,
@@ -455,14 +500,87 @@ impl<'pack> GpuExperts<'pack> {
                 ))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let cards = std::array::from_fn(|i| {
-            let uuid = *uuids.get(i)?;
-            let owner = mixer.filter(|_| i == 0);
-            let opened =
+        if mmvq.is_some() {
+            if !(uuids.len() == 2
+                && require_pair
+                && batch
+                && arena
+                && miss == Miss::Device
+                && projection == ExpertProjection::Prepared
+                && prefill_width.is_none()
+                && long.is_none())
+            {
+                return Err(
+                    "MMVQ requires the scalar two-card prepared arena/device-miss batch profile"
+                        .into(),
+                );
+            }
+            if layers.iter().any(|(r, s)| {
+                [r, s].into_iter().any(|bank| {
+                    !q5_plane::expert_mmvq::supports(bank.gate.info().dtype, bank.down.info().dtype)
+                })
+            }) {
+                return Err("MMVQ image does not cover every routed and shared layer".into());
+            }
+        }
+        let cards = if let Some((caps, Some(workers), (device_down, fold))) = long {
+            // Open both bare contexts before staging acquires any pinned
+            // memory. Only the standalone eval uses this transaction.
+            let open = |i: usize| {
+                FfnDevice::open_in(cubin, uuids[i], projection, None)
+                    .map_err(|error| format!("expert card {i} open: {error}"))
+            };
+            let pair = [open(0)?, open(1)?];
+            q5_plane::prefill_admission::admit_pair(
+                pair,
+                |i, card| {
+                    let start = std::time::Instant::now();
+                    card.admit_eval_prefill(
+                        caps.slots,
+                        caps.bytes,
+                        workers,
+                        device_down,
+                        fold.map(|rows| (rows, i == 0)),
+                    )?;
+                    if device_down {
+                        let mode = if fold.is_some() { "fold" } else { "down" };
+                        println!("gpu_prefill_device card={i} mode={mode}");
+                    }
+                    println!("gpu_prefill_down_prep card={i} workers={workers}");
+                    let (slots, bytes) = card
+                        .long_prefill_limits()
+                        .expect("admitted pair of windows");
+                    println!("gpu_prefill_long card={i} windows=2 slots={slots} bytes={bytes}");
+                    println!(
+                        "gpu_expert_arena card={i} reserved_bytes={} setup_ns={} free_after={}",
+                        card.memory().budget,
+                        start.elapsed().as_nanos(),
+                        card.memory().min_free
+                    );
+                    let uuid: String = uuids[i].iter().map(|b| format!("{b:02x}")).collect();
+                    eprintln!(
+                        "gpu_experts card={i} uuid={uuid} budget_bytes={}",
+                        card.memory().budget
+                    );
+                    Ok(())
+                },
+                FfnDevice::rollback_eval_prefill,
+            )
+            .map_err(|error| error.to_string())?
+            .map(Some)
+        } else {
+            std::array::from_fn(|i| {
+                let uuid = *uuids.get(i)?;
+                let owner = mixer.filter(|_| i == 0);
+                let opened =
                 FfnDevice::open_in(cubin, uuid, projection, owner).and_then(|mut card| {
                     // A long session's experts use its own two windows.
                     if batch && long.is_none() {
                         card.enable_batch_mode(prefill_width)?;
+                    }
+                    if let Some(dir) = &mmvq {
+                        card.enable_decode_mmvq(dir)?;
+                        println!("gpu_expert_mmvq card={i} enabled=1");
                     }
                     if prefill_width.is_some() {
                         match card.prefill_limits() {
@@ -472,10 +590,13 @@ impl<'pack> GpuExperts<'pack> {
                             None => eprintln!("gpu_expert_prefill card={i} mode=serial"),
                         }
                     }
-                    if let Some(caps) = long {
+                    if let Some((caps, eval_prep_workers, _)) = long {
                         // Before the arena reads free VRAM: two windows are fixed
                         // session state, not something the cache can absorb.
-                        card.enable_long_prefill(caps.slots, caps.bytes)?;
+                        card.enable_long_prefill(caps.slots, caps.bytes, eval_prep_workers)?;
+                        if let Some(workers) = eval_prep_workers {
+                            println!("gpu_prefill_down_prep card={i} workers={workers}");
+                        }
                         let Some((slots, bytes)) = card.long_prefill_limits() else {
                             return Err("expert image has no grouped prefill entries".into());
                         };
@@ -495,24 +616,25 @@ impl<'pack> GpuExperts<'pack> {
                     }
                     Ok(card)
                 });
-            match opened {
-                Ok(card) => {
-                    let uuid: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
-                    eprintln!(
-                        "gpu_experts card={i} uuid={uuid} budget_bytes={}",
-                        card.memory().budget
-                    );
-                    if owner.is_some() {
-                        eprintln!("gpu_experts context card={i} mode=shared_mixer");
+                match opened {
+                    Ok(card) => {
+                        let uuid: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
+                        eprintln!(
+                            "gpu_experts card={i} uuid={uuid} budget_bytes={}",
+                            card.memory().budget
+                        );
+                        if owner.is_some() {
+                            eprintln!("gpu_experts context card={i} mode=shared_mixer");
+                        }
+                        Some(card)
                     }
-                    Some(card)
+                    Err(error) => {
+                        eprintln!("gpu_experts card={i} unavailable: {error}");
+                        None
+                    }
                 }
-                Err(error) => {
-                    eprintln!("gpu_experts card={i} unavailable: {error}");
-                    None
-                }
-            }
-        });
+            })
+        };
         if require_pair && cards.iter().any(Option::is_none) {
             return Err("combined CUDA eval requires both expert caches to open".into());
         }
@@ -526,6 +648,7 @@ impl<'pack> GpuExperts<'pack> {
             layers,
             cache: Residency::with_prefill_pressure(cards, None, miss, prefill_pressure)
                 .with_capacity_placement(),
+            prefill_fold: long.is_some_and(|(_, _, (_, fold))| fold.is_some()),
             host_combine,
             projection,
         })
@@ -566,7 +689,7 @@ impl<'pack> GpuExperts<'pack> {
                 })
             })
             .collect();
-        self.cache.project_many(layer, ranks.into_iter())
+        self.cache.project_many(layer, x, ranks.into_iter())
     }
 
     /// Layer-local prefill, with stable (activation, routed rank/shared) slots.
@@ -656,6 +779,37 @@ impl<'pack> GpuExperts<'pack> {
         layer: usize,
         inputs: &[(&[f32], &[usize])],
     ) -> Result<Vec<Vec<Option<Vec<f32>>>>, String> {
+        match self.project_long_output(layer, inputs, None)? {
+            expert_prefill::Output::Ranked(rows) => Ok(rows),
+            _ => unreachable!("ranked output was requested"),
+        }
+    }
+
+    pub(crate) fn prefill_folds_on_device(&self) -> bool {
+        self.prefill_fold
+    }
+
+    pub(crate) fn project_prefill_folded(
+        &mut self,
+        layer: usize,
+        inputs: &[(&[f32], &[usize])],
+        weights: &[f32],
+    ) -> Result<Vec<Vec<f32>>, String> {
+        if !self.prefill_fold {
+            return Err("device expert fold was not admitted".into());
+        }
+        match self.project_long_output(layer, inputs, Some(weights))? {
+            expert_prefill::Output::Folded(rows) => Ok(rows),
+            _ => unreachable!("folded output was requested"),
+        }
+    }
+
+    fn project_long_output(
+        &mut self,
+        layer: usize,
+        inputs: &[(&[f32], &[usize])],
+        weights: Option<&[f32]>,
+    ) -> Result<expert_prefill::Output, String> {
         let (routed, shared) = self.layers.get(layer).ok_or("long prefill layer")?;
         // The windows this session actually opened, not what a caller assumed:
         // the plan fills exactly the staging that exists.
@@ -693,7 +847,7 @@ impl<'pack> GpuExperts<'pack> {
             })
             .collect();
         let operand = |row: usize, shared: bool| prepared.get(row)?.operand(shared);
-        let (rows, stats) = expert_prefill::run(&mut self.cache, &plan, operand)?;
+        let (rows, stats) = expert_prefill::run_output(&mut self.cache, &plan, operand, weights)?;
         println!(
             "gpu_prefill_long layer={} keys={} unique_bytes={} windows={} subgroups={} requests={} overlapped={}",
             plan.layer,

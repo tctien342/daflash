@@ -295,12 +295,15 @@ fn evaluate_inner(
     let mut graph = if let Some(head) = head {
         use daflash::cpu::GpuMixerEval;
         let owner = if layer_major {
+            let router_prefill =
+                std::env::var_os("DAFLASH_ROUTER_PREFILL_CUBIN").map(std::path::PathBuf::from);
             GpuMixerEval::open_layer_prompt_eval(
                 pack,
                 ids.len(),
                 &options,
                 &head,
                 router.as_deref(),
+                router_prefill.as_deref(),
                 dense_width.ok_or("layer-major eval requires dense admission")?,
                 execution,
             )?

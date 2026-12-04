@@ -25,7 +25,8 @@ use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::gpu_experts::{
-    GdnDevice, GpuExperts, HcDevice, HybridOptions, QsaDevice, QsaKernel, head::HeadDevice,
+    GdnDevice, GpuExperts, HcDevice, HybridOptions, QsaDevice, QsaKernel, QsaPrefillKernel,
+    head::HeadDevice,
 };
 #[cfg(test)]
 use crate::manifest::TensorInfo;
@@ -474,6 +475,12 @@ struct DeviceMixers<'pack> {
     head: Option<HeadDevice>,
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+enum RouterAdmission<'a> {
+    Scalar(&'a std::path::Path),
+    Prefill(&'a std::path::Path),
+}
+
 /// Development eval with exclusive ownership of the CPU and CUDA token
 /// frontiers. Neither half can be detached, checkpointed or rebound.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -522,8 +529,22 @@ impl<'pack> GpuMixerEval<'pack> {
         experts: Option<&std::path::Path>,
         execution: Option<Arc<CpuExecution>>,
     ) -> Result<Self, String> {
+        // No resolved options here, so this constructor keeps the session
+        // defaults: auto prompt attention, which only a layer-major admission can
+        // reach.
         Self::open_devices(
-            pack, tokens, qsa, gdn, hc, experts, None, None, None, None, execution,
+            pack,
+            tokens,
+            qsa,
+            QsaPrefillKernel::Auto,
+            gdn,
+            hc,
+            experts,
+            None,
+            None,
+            None,
+            None,
+            execution,
         )
     }
 
@@ -555,12 +576,13 @@ impl<'pack> GpuMixerEval<'pack> {
             pack,
             tokens,
             options.qsa(),
+            options.qsa_prefill_kernel(),
             options.gdn(),
             options.hc(),
             options.experts(),
             Some(head),
             None,
-            router,
+            router.map(RouterAdmission::Scalar),
             dense_width.map(prefill::Schedule::Chunks),
             execution,
         )
@@ -574,16 +596,34 @@ impl<'pack> GpuMixerEval<'pack> {
         options: &HybridOptions,
         head: &std::path::Path,
         router: Option<&std::path::Path>,
+        router_prefill: Option<&std::path::Path>,
         tile: usize,
         execution: Option<Arc<CpuExecution>>,
     ) -> Result<Self, String> {
         if !(1..=Self::LAYER_PROMPT_MAX).contains(&tokens) {
             return Err("layer-major eval requires 1–4096 tokens".into());
         }
+        let router = match (router, router_prefill) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "choose only one of DAFLASH_ROUTER_CUBIN and DAFLASH_ROUTER_PREFILL_CUBIN"
+                        .into(),
+                );
+            }
+            (Some(path), None) => Some(RouterAdmission::Scalar(path)),
+            (None, Some(path)) => {
+                if path.as_os_str().is_empty() {
+                    return Err("DAFLASH_ROUTER_PREFILL_CUBIN must name a cubin".into());
+                }
+                Some(RouterAdmission::Prefill(path))
+            }
+            (None, None) => None,
+        };
         Self::open_devices(
             pack,
             tokens,
             options.qsa(),
+            options.qsa_prefill_kernel(),
             options.gdn(),
             options.hc(),
             options.experts(),
@@ -666,6 +706,7 @@ impl<'pack> GpuMixerEval<'pack> {
             pack,
             tokens,
             options.qsa(),
+            options.qsa_prefill_kernel(),
             options.gdn(),
             options.hc(),
             options.experts(),
@@ -681,12 +722,13 @@ impl<'pack> GpuMixerEval<'pack> {
         pack: &'pack QfnPack,
         tokens: usize,
         qsa: Option<(&std::path::Path, &str, bool, bool)>,
+        qsa_prefill: QsaPrefillKernel,
         gdn: Option<(&std::path::Path, bool)>,
         hc: Option<&std::path::Path>,
         experts: Option<&std::path::Path>,
         head: Option<&std::path::Path>,
         expert_policy: Option<crate::gpu_experts::ExpertOptions>,
-        router: Option<&std::path::Path>,
+        router: Option<RouterAdmission<'_>>,
         dense_prompt: Option<prefill::Schedule>,
         execution: Option<Arc<CpuExecution>>,
     ) -> Result<Self, String> {
@@ -702,8 +744,16 @@ impl<'pack> GpuMixerEval<'pack> {
             }),
             _ => None,
         };
-        if router.is_some() && (experts.is_none() || hc.is_none()) {
-            return Err("DAFLASH_ROUTER_CUBIN requires --gpu-experts and DAFLASH_HC_CUBIN".into());
+        if let Some(router) = &router
+            && (experts.is_none() || hc.is_none())
+        {
+            let selector = match router {
+                RouterAdmission::Scalar(_) => "DAFLASH_ROUTER_CUBIN",
+                RouterAdmission::Prefill(_) => "DAFLASH_ROUTER_PREFILL_CUBIN",
+            };
+            return Err(format!(
+                "{selector} requires --gpu-experts and DAFLASH_HC_CUBIN"
+            ));
         }
         if let Some(width) = dense_width
             && (!(2..=Self::PREFILL_MAX_CHUNK).contains(&width)
@@ -753,10 +803,12 @@ impl<'pack> GpuMixerEval<'pack> {
         let head = head
             .map(|path| HeadDevice::open_in(pack, path, first, owner))
             .transpose()?;
-        if let Some(path) = router {
-            hc.as_mut()
-                .expect("validated HC option")
-                .admit_router(pack, path)?;
+        if let Some(router) = &router {
+            let hc = hc.as_mut().expect("validated HC option");
+            match router {
+                RouterAdmission::Scalar(path) => hc.admit_router(pack, path, None)?,
+                RouterAdmission::Prefill(path) => hc.admit_router(pack, path, Some(tokens))?,
+            }
         }
         if shared.is_some() {
             println!(
@@ -772,6 +824,25 @@ impl<'pack> GpuMixerEval<'pack> {
             qsa.as_mut()
                 .expect("dense QSA was validated")
                 .reserve_prefill(capacity)?;
+            // Only the layer-major prompt takes the page-tiled attention; the
+            // token-chunk schedule keeps the per-position path it was qualified
+            // with, and an explicit ordinary selector keeps it on both.
+            if matches!(dense_prompt, Some(prefill::Schedule::LayerMajor { .. })) {
+                let (attention, fallback) = match qsa_prefill {
+                    QsaPrefillKernel::Ordinary => ("per-position", "configured"),
+                    QsaPrefillKernel::Auto => {
+                        let arm = qsa
+                            .as_mut()
+                            .expect("dense QSA was validated")
+                            .arm_tiled_prefill()?;
+                        match arm.fallback() {
+                            None => ("tiled", "none"),
+                            Some(reason) => ("per-position", reason),
+                        }
+                    }
+                };
+                println!("gpu_qsa_prefill attention={attention} fallback={fallback}");
+            }
             hc.as_mut()
                 .expect("dense HC was validated")
                 .reserve_prefill(capacity)?;

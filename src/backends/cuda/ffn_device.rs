@@ -62,9 +62,12 @@
 //! starts staging retires the backend that owns the context; `close` and the
 //! backend's `Drop` are the same one idempotent retirement.
 
-use super::expert_batch::{self, Batch, CopyLane, GatePlan, Job, PackJob};
+use super::expert_batch::{self, AdmissionPins, Batch, CopyLane, GatePlan, Job, PackJob};
+use super::expert_layer_output::LayerOutput;
+use super::expert_prefill::FoldMap;
 use super::ffn_arena::{Arena, Range};
 use super::moe_ffn::{Call, Entries, FfnExpert, Plane, Planes, Workspace};
+use super::prefill_admission::{AdmissionFault, in_context};
 use super::{
     CUcontext, CUdeviceptr, Device, Driver, ExpertBackend, ExpertProjection, Failure, HEADROOM,
     MixerContext, PROJECTION_SLOTS, check, free_bytes, moe_ffn, projection, projection_entry,
@@ -72,6 +75,10 @@ use super::{
 };
 use crate::manifest::DType;
 use std::{cell::Cell, collections::HashMap, path::Path};
+
+#[cfg(test)]
+#[path = "ffn_admission_test.rs"]
+mod admission_tests;
 
 /// The one shared expert of a layer, as the expert index its key names.
 const SHARED_OFFSET: usize = moe_ffn::EXPERTS;
@@ -273,6 +280,11 @@ pub(crate) struct FfnDevice {
     /// How many scoped CPU helpers fill that window's write-combined staging, or
     /// zero for the serial owner pack the stock path ships.
     long_pack: usize,
+    /// Owner plus helpers for host down preparation; one keeps it serial.
+    long_prep_workers: usize,
+    transactional_prefill: bool,
+    /// Experimental scalar eval only; never lost on backend retirement.
+    decode_mmvq: bool,
     /// The accepted device this owner borrows: driver, context, module and
     /// entries, retired exactly once by that backend.
     backend: ExpertBackend,
@@ -295,6 +307,8 @@ pub(crate) struct FfnDevice {
 /// does so before the backend retires that context.
 pub(crate) struct LongWindows {
     windows: [Option<Batch>; 2],
+    partial: AdmissionPins,
+    layer: Option<LayerOutput>,
     driver: Driver,
     context: CUcontext,
 }
@@ -311,21 +325,69 @@ impl LongWindows {
         slots: usize,
         bytes: usize,
     ) -> Result<Self, String> {
-        let mut owner = Self {
-            windows: [None, None],
-            driver,
-            context,
-        };
+        let mut owner = Self::empty(driver, context);
         for window in &mut owner.windows {
             // SAFETY: as documented on the constructor. The owner can retire
             // the first window if the second cannot be admitted.
             *window = unsafe {
                 scoped(&driver, context, || {
-                    Batch::open_window(&driver, module, slots, bytes)
+                    Batch::open_window(&driver, module, slots, bytes, None, false)
                 })?
             };
         }
         Ok(owner)
+    }
+
+    fn empty(driver: Driver, context: CUcontext) -> Self {
+        Self {
+            windows: [None, None],
+            partial: AdmissionPins::default(),
+            layer: None,
+            driver,
+            context,
+        }
+    }
+
+    /// SAFETY: current context belongs to this unpublished owner.
+    unsafe fn allocate_eval(
+        &mut self,
+        module: super::CUmodule,
+        slots: usize,
+        bytes: usize,
+        device_down: bool,
+    ) -> Result<(), String> {
+        for window in &mut self.windows {
+            // SAFETY: place any pin into the owner while the context is still
+            // current, including a partial window if the second pin fails.
+            *window = unsafe {
+                Batch::open_window(
+                    &self.driver,
+                    module,
+                    slots,
+                    bytes,
+                    Some(&mut self.partial),
+                    device_down,
+                )
+            }?;
+            if window.is_none() {
+                return Err("expert image has no grouped prefill entries".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// SAFETY: current context belongs to this owner; no wave was submitted.
+    unsafe fn rollback_eval(&mut self) -> Result<(), String> {
+        // SAFETY: an unused window does not need a DMA fence.
+        let mut result = self.layer.as_mut().map_or(Ok(()), |layer| {
+            // SAFETY: this unpublished workspace has no readers.
+            unsafe { layer.release_host(&self.driver) }
+        });
+        result = result.and(unsafe { self.partial.release(&self.driver) });
+        for window in self.windows.iter_mut().filter_map(Option::take) {
+            result = result.and(unsafe { window.release_host(&self.driver) });
+        }
+        result
     }
 
     fn get_mut(&mut self, index: usize) -> Option<&mut Batch> {
@@ -372,6 +434,18 @@ impl LongWindows {
                 })
             };
             if let Err(error) = released {
+                first_error.get_or_insert(error);
+            }
+        }
+        if let Some(mut layer) = self.layer.take() {
+            // SAFETY: normal release follows settled waves; the pair is
+            // quarantined on an uncertain fold or cross-context relay.
+            let result = unsafe {
+                scoped(&self.driver, self.context, || {
+                    layer.release_host(&self.driver)
+                })
+            };
+            if let Err(error) = result {
                 first_error.get_or_insert(error);
             }
         }
@@ -491,6 +565,9 @@ impl FfnDevice {
             refusal: None,
             long: None,
             long_pack: 0,
+            long_prep_workers: 1,
+            transactional_prefill: false,
+            decode_mmvq: false,
             memory: FfnMemory {
                 initial_free,
                 budget: initial_free.saturating_sub(HEADROOM),
@@ -526,6 +603,24 @@ impl FfnDevice {
             })
         };
         result.map_err(|err| self.backend.fail(err))
+    }
+
+    /// Bind the opt-in scalar image and charge its scratch before the arena.
+    pub(crate) fn enable_decode_mmvq(&mut self, dir: &Path) -> Result<(), String> {
+        self.backend.usable()?;
+        if self.arena.is_some() || !self.resident.is_empty() || self.long.is_some() {
+            return Err("MMVQ must bind before decode admission".into());
+        }
+        self.batch_call(|batch, driver| {
+            // SAFETY: batch_call owns this newly admitted scalar context.
+            unsafe { batch.enable_mmvq(driver, dir) }
+        })?;
+        self.decode_mmvq = true;
+        Ok(())
+    }
+
+    pub(crate) fn decode_mmvq(&self) -> bool {
+        self.decode_mmvq
     }
 
     pub(crate) fn batch_enabled(&self) -> bool {
@@ -667,7 +762,12 @@ impl FfnDevice {
     /// A refusal is a whole-session refusal: the caller asked for the long path
     /// and never falls back to the stock per-token wave, which would upload the
     /// same key many times.
-    pub(crate) fn enable_long_prefill(&mut self, slots: usize, bytes: usize) -> Result<(), String> {
+    pub(crate) fn enable_long_prefill(
+        &mut self,
+        slots: usize,
+        bytes: usize,
+        eval_prep_workers: Option<usize>,
+    ) -> Result<(), String> {
         self.backend.usable()?;
         if self.long.is_some() {
             return Err("long expert prefill is already open".into());
@@ -684,12 +784,76 @@ impl FfnDevice {
             Ok(windows) if windows.limits().is_some() => {
                 self.long = Some(windows);
                 self.long_pack = pack;
+                self.long_prep_workers = eval_prep_workers.unwrap_or(1);
                 println!("gpu_prefill_pack card={} helpers={pack}", self.device);
                 Ok(())
             }
             Ok(_) => Err("expert image has no grouped prefill entries".into()),
             Err(error) => Err(self.backend.fail(error)),
         }
+    }
+
+    /// Admit one card while the selected eval pair is still unpublished.
+    /// The pair transaction owns this card throughout allocation and leave.
+    pub(crate) fn admit_eval_prefill(
+        &mut self,
+        slots: usize,
+        bytes: usize,
+        workers: usize,
+        device_down: bool,
+        fold: Option<(usize, bool)>,
+    ) -> Result<(), AdmissionFault> {
+        self.backend.usable().map_err(AdmissionFault::Clean)?;
+        if self.long.is_some() || self.arena.is_some() || !self.resident.is_empty() {
+            return Err(AdmissionFault::Clean(
+                "prefill admission needs a fresh expert card".into(),
+            ));
+        }
+        let pack = long_pack_helpers().map_err(AdmissionFault::Clean)?;
+        let (driver, context) = self.backend.parts(self.device);
+        let module = self.backend.devices[self.device].module;
+        self.long = Some(LongWindows::empty(driver, context));
+        // SAFETY: both card owners remain live in the pair transaction even
+        // if the allocation body or context boundary cannot be confirmed.
+        unsafe {
+            in_context(&driver, context, || {
+                self.long
+                    .as_mut()
+                    .unwrap()
+                    .allocate_eval(module, slots, bytes, device_down)?;
+                if let Some((rows, combine)) = fold {
+                    let count = rows
+                        .checked_mul(expert_batch::RANKS)
+                        .ok_or("expert layer capacity overflow")?;
+                    let layer = self
+                        .long
+                        .as_mut()
+                        .unwrap()
+                        .layer
+                        .insert(LayerOutput::new(rows, count));
+                    layer.allocate(&driver, module, combine)?;
+                }
+                self.open_arena(&driver)
+            })?;
+        }
+        self.long_pack = pack;
+        self.long_prep_workers = workers;
+        self.transactional_prefill = true;
+        println!("gpu_prefill_pack card={} helpers={pack}", self.device);
+        Ok(())
+    }
+
+    /// Roll back unused pins before either selected context retires.
+    pub(crate) fn rollback_eval_prefill(&mut self) -> Result<(), AdmissionFault> {
+        let Some(owner) = self.long.as_mut() else {
+            return Ok(());
+        };
+        let (driver, context) = (owner.driver, owner.context);
+        // SAFETY: the pair is unpublished and no wave has owned these pins.
+        unsafe { in_context(&driver, context, || owner.rollback_eval()) }?;
+        // Windows and partial pins are empty, so Drop does not enter CUDA.
+        self.long.take();
+        Ok(())
     }
 
     /// The window both of this card's long prefill slots were opened with.
@@ -728,7 +892,7 @@ impl FfnDevice {
         // SAFETY: the owning context is current for begin_gate. The reserved
         // ranges stay live until finish or abort. CopyLane enters that context
         // for each enqueue, so the context must not be current while driving it.
-        let plan = unsafe { scoped(&driver, context, || batch.begin_gate(&driver, &jobs)) }?;
+        let plan = unsafe { scoped(&driver, context, || batch.begin_gate(&driver, &jobs, None)) }?;
         let (packs, mut lane) = batch.pipe(&plan, driver, context, copied, None)?;
         if packs.is_empty() {
             return lane.close_if_ready();
@@ -747,9 +911,59 @@ impl FfnDevice {
         requests: &[BatchRequest<'_>],
     ) -> Result<(), String> {
         let jobs = self.batch_jobs(requests)?;
+        let workers = self.long_prep_workers;
         let (batch, _copied, driver, context) = self.long_window(window)?;
         // SAFETY: this is the gate wave `long_open` left in flight on this window.
-        unsafe { scoped(&driver, context, || batch.submit_down(&driver, &jobs)) }
+        unsafe {
+            scoped(&driver, context, || {
+                batch.submit_down_with_prep(&driver, &jobs, workers)
+            })
+        }
+    }
+
+    fn layer_output(&self) -> Result<&LayerOutput, String> {
+        self.long
+            .as_ref()
+            .and_then(|long| long.layer.as_ref())
+            .ok_or_else(|| "no device layer output workspace".into())
+    }
+
+    pub(crate) fn layer_relay(&self, slots: usize) -> Result<*mut std::ffi::c_void, String> {
+        self.layer_output()?.relay(slots)
+    }
+
+    /// SAFETY: `relay` holds the peer import extent and stays owned by the
+    /// pair through synchronous transfer or quarantine; all windows settled.
+    pub(crate) unsafe fn export_layer(
+        &self,
+        slots: usize,
+        relay: *mut std::ffi::c_void,
+    ) -> Result<(), String> {
+        self.backend.usable()?;
+        let (driver, context) = self.backend.parts(self.device);
+        let layer = self.layer_output()?;
+        // SAFETY: owner context and portable relay are valid by contract.
+        unsafe { scoped(&driver, context, || layer.export(&driver, slots, relay)) }
+    }
+
+    pub(crate) fn combine_layer(&self, map: &FoldMap<'_>) -> Result<Vec<Vec<f32>>, String> {
+        self.backend.usable()?;
+        let (driver, context) = self.backend.parts(self.device);
+        let layer = self.layer_output()?;
+        // SAFETY: the pair settled both producers and the peer download. All
+        // operands belong to this context until the synchronous readback.
+        unsafe {
+            scoped(&driver, context, || {
+                layer.combine(
+                    &driver,
+                    map.counts,
+                    &map.refs,
+                    map.weights,
+                    map.rows,
+                    map.ranks,
+                )
+            })
+        }
     }
 
     /// Settles the window's down wave and returns one row per request in request
@@ -780,8 +994,13 @@ impl FfnDevice {
             return Err("reserve the expert arena before any admission".into());
         }
         let (driver, context) = self.backend.parts(self.device);
-        // SAFETY: this context owns the backing until retirement. All its
-        // other fixed allocations already exist.
+        // SAFETY: this context owns the backing until retirement.
+        let result = unsafe { scoped(&driver, context, || self.open_arena(&driver)) };
+        result.map_err(|error| self.backend.fail(error))
+    }
+
+    /// SAFETY: the card's context is current and all fixed scratch exists.
+    unsafe fn open_arena(&mut self, driver: &Driver) -> Result<(), String> {
         // Layer-major prefill can warm many expert launches before the last
         // mixer reaches position zero. Leave room for deferred Driver backing
         // without lowering the full session's 1 GiB free-memory floor.
@@ -791,20 +1010,12 @@ impl FfnDevice {
         } else {
             0
         };
-        let result = unsafe {
-            scoped(&driver, context, || {
-                Arena::open(&driver, free_bytes(&driver)?, warm_margin)
-            })
-        };
-        match result {
-            Ok((arena, free)) => {
-                self.memory.budget = arena.capacity();
-                self.memory.min_free = self.memory.min_free.min(free);
-                self.arena = Some(arena);
-                Ok(())
-            }
-            Err(error) => Err(self.backend.fail(error)),
-        }
+        // SAFETY: this scope is current and owns the new arena backing.
+        let (arena, free) = unsafe { Arena::open(driver, free_bytes(driver)?, warm_margin) }?;
+        self.memory.budget = arena.capacity();
+        self.memory.min_free = self.memory.min_free.min(free);
+        self.arena = Some(arena);
+        Ok(())
     }
 
     /// The arena's aligned extents may be stricter than the packed-byte cap.
@@ -1044,13 +1255,13 @@ impl FfnDevice {
                 return Ok(false);
             }
             Ok(Admitted::Unsupported(error)) => return Err(error),
-            Err(error) => return Err(self.backend.fail(error)),
+            Err(error) => return Err(self.prefill_or_backend_failure(error)),
         };
         let (gate, up, down_plane, router_span) = match spanned.as_slice() {
             [gate, up, down] => (*gate, *up, *down, None),
             [gate, up, down, router] => (*gate, *up, *down, Some(*router)),
             other => {
-                return Err(self.backend.fail(format!(
+                return Err(self.prefill_or_backend_failure(format!(
                     "{} slabs for a key of {} planes",
                     other.len(),
                     if router.is_some() { 4 } else { 3 }
@@ -1096,7 +1307,7 @@ impl FfnDevice {
                 .ok_or_else(|| "arena-owned resident has no arena".to_owned())
                 .and_then(|arena| arena.release(range));
             if let Err(error) = released {
-                return Err(self.backend.fail(error));
+                return Err(self.prefill_or_backend_failure(error));
             }
         } else {
             let (driver, context) = self.backend.parts(self.device);
@@ -1109,6 +1320,16 @@ impl FfnDevice {
         self.resident.remove(&key);
         self.memory.live = self.memory.live.saturating_sub(entry.bytes);
         Ok(())
+    }
+
+    fn prefill_or_backend_failure(&mut self, error: String) -> String {
+        if self.transactional_prefill {
+            // The scheduler must drain the pair before either context can
+            // retire; a reserve/release failure does not own its windows.
+            error
+        } else {
+            self.backend.fail(error)
+        }
     }
 
     fn batch_jobs<'a>(&self, requests: &[BatchRequest<'a>]) -> Result<Vec<Job<'a>>, String> {
@@ -1159,11 +1380,12 @@ impl FfnDevice {
     pub(crate) fn begin_batch_gate<'a>(
         &mut self,
         requests: &[BatchRequest<'a>],
+        raw: Option<&[f32]>,
     ) -> Result<GatePlan<'a>, String> {
         let jobs = self.batch_jobs(requests)?;
         self.batch_call(|batch, driver| {
             // SAFETY: cached spans and hit inputs remain live until completion.
-            unsafe { batch.begin_gate(driver, &jobs) }
+            unsafe { batch.begin_gate(driver, &jobs, raw) }
         })
     }
 
@@ -1249,6 +1471,26 @@ impl FfnDevice {
     /// device against its resident planes — gate, up, SiLU·up and down — with the
     /// projection rows bound at admission. Only the raw, unweighted down row is
     /// copied back, once; no packed weight moves.
+    pub(crate) fn project_mmvq_one(
+        &mut self,
+        key: usize,
+        input: ExpertInput<'_>,
+        raw: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let requests = [BatchRequest {
+            key,
+            input,
+            cold: None,
+        }];
+        let plan = self.begin_batch_gate(&requests, Some(raw))?;
+        self.pack_batch_gate(&plan)?;
+        self.submit_batch_gate(plan)?;
+        self.submit_batch_down(&requests)?;
+        self.finish_batch(1)?
+            .pop()
+            .ok_or("missing MMVQ scalar rank".into())
+    }
+
     pub(crate) fn project_expert(&mut self, key: usize, x: &[f32]) -> Result<Vec<f32>, String> {
         self.project_input(key, ExpertInput::Raw(x))
     }
@@ -1566,6 +1808,29 @@ impl super::expert_prefill::Windows for FfnDevice {
         requests: &[BatchRequest<'_>],
     ) -> Result<Vec<Vec<f32>>, String> {
         self.long_finish(window, requests)
+    }
+
+    fn launch_layer(
+        &mut self,
+        window: usize,
+        requests: &[BatchRequest<'_>],
+        first: usize,
+    ) -> Result<(), String> {
+        let ptr = self.layer_output()?.span(first, requests.len())?;
+        let jobs = self.batch_jobs(requests)?;
+        let (batch, _copied, driver, context) = self.long_window(window)?;
+        // SAFETY: this range is disjoint from other windows' layer outputs.
+        unsafe {
+            scoped(&driver, context, || {
+                batch.submit_device_down(&driver, &jobs, Some(ptr))
+            })
+        }
+    }
+
+    fn settle_layer(&mut self, window: usize, slots: usize) -> Result<(), String> {
+        let (batch, _copied, driver, context) = self.long_window(window)?;
+        // SAFETY: this slot owns the pending wave; no rank output readback.
+        unsafe { scoped(&driver, context, || batch.settle_down(&driver, slots)) }
     }
 
     fn abort(&mut self, window: usize) -> Result<(), String> {

@@ -1,5 +1,9 @@
 //! DEC-02/03/05, PRO-04: decisions on target rows, without state or publication.
 
+pub(crate) mod drafter;
+pub(crate) mod loop_guard;
+pub(crate) mod row_allocator;
+
 #[cfg(test)]
 mod tests;
 

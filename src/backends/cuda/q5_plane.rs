@@ -79,9 +79,13 @@ use std::{
 
 #[path = "expert_batch.rs"]
 mod expert_batch;
+#[path = "expert_mmvq.rs"]
+pub(super) mod expert_mmvq;
 #[path = "expert_prefill.rs"]
 pub(super) mod expert_prefill;
 pub(super) use expert_batch::GatePlan;
+#[path = "expert_layer_output.rs"]
+mod expert_layer_output;
 #[path = "expert_ranges.rs"]
 mod expert_ranges;
 #[path = "ffn_arena.rs"]
@@ -92,6 +96,8 @@ mod ffn_device;
 mod hc_device;
 #[path = "head.rs"]
 pub(crate) mod head;
+#[path = "prefill_admission.rs"]
+pub(super) mod prefill_admission;
 #[path = "router_device.rs"]
 mod router_device;
 pub(crate) use hc_device::HcDevice;

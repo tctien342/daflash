@@ -209,6 +209,87 @@ const _: () = assert!(ENCODED_STRIDE.is_multiple_of(ENCODE_GROUP));
 const _: () = assert!(ENCODED_STRIDE >= ROW_WORDS / 256 * 292);
 const _: () = assert!(ENCODED_STRIDE >= WIDTH / 256 * 292 && ENCODED_STRIDE >= WIDTH * 2);
 
+/// The private page-tiled prompt attention's per-page CTA count and threads,
+/// mirroring `qsa_prefill_tiled.cuh`'s `kCtasPerPage` and `kThreads`.
+const TILED_CTAS_PER_PAGE: usize = 16;
+const TILED_THREADS: usize = 384;
+/// The last visible end whose selection the selector keeps whole
+/// (`kSupportedVisible` in the cut: every complete pool plus the incomplete tail
+/// is the causal prefix up to `kPool * (kMaxPools + 1)`). A chunk whose positions
+/// would cross it keeps the per-position path, so no position ever attends a
+/// selection this cut cannot reproduce.
+const TILED_VISIBLE: usize = POOL * MAX_POOLS + POOL - 1;
+/// The cut's one symbol. An image built from `qsa_full.cu` does not carry it, and
+/// the tiled path then stays unavailable instead of failing a chunk mid-flight.
+const TILED_SYMBOL: &CStr = c"daflash_qsa_prefill_tiled_v1";
+/// The driver's "no such symbol", which is how an image without the private cut
+/// answers `module_get_function`.
+const CUDA_ERROR_NOT_FOUND: c_int = 500;
+
+/// Whether the tiled entry may serve a chunk of `rows` positions starting at
+/// `first`: only while the chunk's last position stays inside the causal prefix
+/// the selector keeps whole. Overflow-safe, because every branch compares before
+/// it adds, and it is the one prelaunch decision `execute_chunk` and its
+/// boundary test read.
+fn tiled_covers(first: usize, rows: usize) -> bool {
+    rows >= 1 && first <= TILED_VISIBLE && rows <= TILED_VISIBLE - first
+}
+
+/// The two attention status words one position owns on the tiled path, as offsets
+/// inside its `grid`-wide slot.
+///
+/// The entry writes one word per (KV head, row group) and only from the group that
+/// owns the position: `group = (pos - page_lo) / 2` with `page_lo =
+/// max(page_start, first)`, which is the decomposition `page_rows` and
+/// `group_rows` describe in the cut. The other fourteen words of the slot stay at
+/// the owner's zero, so a reader that demanded success from all sixteen would
+/// refuse every chunk.
+fn tiled_slot_offsets(first: usize, pos: usize) -> [usize; 2] {
+    let page_lo = ((pos / PAGE) * PAGE).max(first);
+    let group = (pos - page_lo) / 2;
+    debug_assert!(group < TILED_CTAS_PER_PAGE / 2);
+    [group, TILED_CTAS_PER_PAGE / 2 + group]
+}
+
+/// The first word of a tiled position's slot that is not what the entry must
+/// publish, with its code: the owner's success in each of its two words and the
+/// owner's zero everywhere else in the slot. A missing word and a stray write are
+/// both failures, so a launch that did not run cannot pass for one that did.
+fn tiled_slot_failure(slot: &[u32], offsets: [usize; 2]) -> Option<(usize, u32)> {
+    slot.iter()
+        .take(TILED_CTAS_PER_PAGE)
+        .enumerate()
+        .find_map(|(at, &code)| {
+            let expected = if offsets.contains(&at) { STATUS_OK } else { 0 };
+            (code != expected).then_some((at, code))
+        })
+}
+
+/// What a session's prompt chunks will run, and why: the page-tiled cut, or the
+/// per-position path this build shipped before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TiledArm {
+    /// The tiled entry runs this session's chunks.
+    Armed,
+    /// The image carries no tiled entry, so the per-position path serves them.
+    NoEntry,
+    /// The selected variant publishes fewer status words per position than the
+    /// tiled entry writes, so the per-position path serves them.
+    NarrowStatus,
+}
+
+impl TiledArm {
+    /// The fallback this verdict records, or `None` when the tiled path is in
+    /// use. The dispatch line reports it, so a run says which path it took.
+    pub(crate) fn fallback(self) -> Option<&'static str> {
+        match self {
+            Self::Armed => None,
+            Self::NoEntry => Some("no-entry"),
+            Self::NarrowStatus => Some("narrow-status"),
+        }
+    }
+}
+
 /// One reserved prompt-chunk workspace: the chunk's operands and its status
 /// span, disjoint from every per-token span this session already owns.
 #[derive(Clone, Copy)]
@@ -218,6 +299,11 @@ struct Prefill {
     bytes: usize,
     /// The four batched entries, resolved when the workspace was reserved.
     functions: [CUfunction; 4],
+    /// The private page-tiled prompt attention's entry, absent when the image
+    /// does not carry it.
+    tiled: Option<CUfunction>,
+    /// Whether the owner armed that path on this workspace.
+    tiled_armed: bool,
     /// `batch` input rows of `WIDTH` f32.
     input: CUdeviceptr,
     /// `batch` encoded rows of `ENCODED_STRIDE` bytes.
@@ -782,6 +868,27 @@ impl QsaDevice {
                 ));
             }
         }
+        // The private tiled cut is optional: an image built from `qsa_full.cu`
+        // alone answers "not found" here and every chunk keeps the per-position
+        // path. Any other refusal is a real one and fails the reservation.
+        let mut tiled = ptr::null_mut();
+        // SAFETY: one output slot, and the module and static name are live in the
+        // current context.
+        let status = unsafe { (d.module_get_function)(&mut tiled, module, TILED_SYMBOL.as_ptr()) };
+        let name = TILED_SYMBOL.to_str().expect("static symbol");
+        let tiled = if status == CUDA_ERROR_NOT_FOUND {
+            None
+        } else {
+            // Only "no such symbol" degrades to the per-position path. Any other
+            // refusal is a real one, and a null function after a successful lookup
+            // is a broken module: both fail the reservation rather than arming a
+            // path that would fail every chunk.
+            check(status, name)?;
+            if tiled.is_null() {
+                return Err(format!("the image resolved {name} to a null function"));
+            }
+            Some(tiled)
+        };
         let status_words = capacity * CHECK + capacity * grid + 1;
         let encoded_bytes = capacity
             .checked_mul(ENCODED_STRIDE)
@@ -800,6 +907,8 @@ impl QsaDevice {
                 batch: capacity,
                 bytes: 0,
                 functions,
+                tiled,
+                tiled_armed: false,
                 input: span(capacity * WIDTH)?,
                 // The encoded rows are a byte span, not a word span.
                 encoded: allocate(&d, encoded_bytes)?,
@@ -828,6 +937,55 @@ impl QsaDevice {
             });
         }
         Ok(())
+    }
+
+    /// Arms the page-tiled prompt attention when this session can run it.
+    ///
+    /// The layer-major prompt path calls this once, after the chunk workspace is
+    /// reserved and before the first position is staged, and arms the cut
+    /// whenever the image and the selected variant allow it. Two refusals are
+    /// ordinary and are reported rather than failed, because both keep the
+    /// per-position path that every earlier cut shipped: an image built from
+    /// `qsa_full.cu` alone carries no `daflash_qsa_prefill_tiled_v1` entry, and
+    /// the online variant's six status words per position cannot hold the
+    /// entry's sixteen, where arming would let it overwrite the neighbouring
+    /// position's words. Everything else is a session that cannot run what it
+    /// admitted -- no full resident path, no reserved workspace, a position
+    /// already staged -- so it fails here instead of at the first chunk.
+    ///
+    /// Arming never changes what a long prompt's later chunks compute: a chunk
+    /// whose positions cross `TILED_VISIBLE` stays on the per-position path.
+    pub(crate) fn arm_tiled_prefill(&mut self) -> Result<TiledArm, String> {
+        self.usable()?;
+        if self.full.is_none() {
+            return Err("the page-tiled prompt attention requires the full resident path".into());
+        }
+        let chunk = self
+            .full
+            .as_ref()
+            .and_then(|full| full.chunk.as_ref())
+            .ok_or("the page-tiled prompt attention needs a reserved chunk workspace")?;
+        if self.committed() != 0 {
+            return Err(format!(
+                "the page-tiled prompt attention arms before the first position, not at {}",
+                self.committed()
+            ));
+        }
+        if chunk.tiled.is_none() {
+            return Ok(TiledArm::NoEntry);
+        }
+        let stride = self.grid();
+        if stride < TILED_CTAS_PER_PAGE {
+            return Ok(TiledArm::NarrowStatus);
+        }
+        self.full
+            .as_mut()
+            .expect("bound full session")
+            .chunk
+            .as_mut()
+            .expect("reserved prompt chunk")
+            .tiled_armed = true;
+        Ok(TiledArm::Armed)
     }
 
     /// Runs the chunk's launches and reads its rows back.
@@ -863,6 +1021,27 @@ impl QsaDevice {
         let check_row = CHECK as u64 * size_of::<u32>() as u64;
         let attention_row = grid as u64 * size_of::<u32>() as u64;
         let at = |base: CUdeviceptr, index: usize, stride: u64| base + index as u64 * stride;
+        // Which attention path this chunk takes, decided before any device call:
+        // the tiled entry only covers positions whose selection is the causal
+        // prefix, so a chunk that would cross that boundary keeps the per-position
+        // path whole rather than mixing the two inside one chunk. An armed session
+        // whose image lost the entry fails closed here, before its first position
+        // is on the card.
+        let tiled = if chunk.tiled_armed {
+            match chunk.tiled {
+                Some(function) if tiled_covers(first, batch) => Some(function),
+                Some(_) => None,
+                None => {
+                    return Err(format!(
+                        "this QSA image has no {} entry, so the armed page-tiled attention \
+                         cannot run the chunk at {first}",
+                        TILED_SYMBOL.to_string_lossy()
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let mut output = vec![0.0f32; batch * WIDTH];
         // SAFETY: every span below is inside the reservation this session made
         // for `batch` rows, the cells are this layer's own arena, and each entry
@@ -978,6 +1157,12 @@ impl QsaDevice {
                         epsilon,
                     ],
                 )?;
+                // The tiled path stages every position first and attends the whole
+                // chunk in one launch below, so only the per-position path selects,
+                // attends and gates here.
+                if tiled.is_some() {
+                    continue;
+                }
                 let blocks = (pos + 1) / POOL;
                 if blocks > MAX_POOLS {
                     self.full_launch(
@@ -1014,16 +1199,21 @@ impl QsaDevice {
                     [LIMIT_CEILING; 3],
                     attention,
                 )?;
-                self.full_launch(
-                    Entry::Gate,
-                    Q_HEADS,
-                    HEAD_WIDTH,
-                    [
+                self.chunk_gate(
+                    at(chunk.q_gate, offset, row_fused),
+                    at(chunk.context, offset, row_row),
+                    at(chunk.gated, offset, row_row),
+                )?;
+            }
+            if let Some(function) = tiled {
+                self.chunk_attend_tiled(function, &chunk, first, batch, key, value)?;
+                for offset in 0..batch {
+                    self.chunk_gate(
                         at(chunk.q_gate, offset, row_fused),
                         at(chunk.context, offset, row_row),
                         at(chunk.gated, offset, row_row),
-                    ],
-                )?;
+                    )?;
+                }
             }
             // One encoding and one launch for the whole chunk's output, which
             // is the widest projection of the layer.
@@ -1068,8 +1258,11 @@ impl QsaDevice {
                     .chunks_exact(CHECK)
                     .enumerate()
                     .find_map(|(index, row)| {
+                        // The tiled path never launches the selector, so its word
+                        // stays at the owner's zero and only the preprocess CTAs
+                        // are checked there.
                         (row[..CHECK_CTAS].iter().any(|&code| code != STATUS_OK)
-                            || row[CHECK_SELECT] != STATUS_OK)
+                            || (tiled.is_none() && row[CHECK_SELECT] != STATUS_OK))
                             .then(|| (index, row.to_vec()))
                     })
             {
@@ -1080,21 +1273,35 @@ impl QsaDevice {
                     row.to_vec()
                 ));
             }
-            if let Some(failed) =
-                attention
-                    .chunks_exact(grid)
-                    .enumerate()
-                    .find_map(|(index, row)| {
-                        row.iter()
+            // The tiled entry publishes two words per position and leaves the rest
+            // of the slot at the owner's zero; the per-position entry publishes the
+            // whole slot. Both are read for exactly what they must contain, so a
+            // missing write, a failed one and a stray one all refuse the chunk.
+            let width = if tiled.is_some() {
+                TILED_CTAS_PER_PAGE
+            } else {
+                grid
+            };
+            let failed = attention
+                .chunks_exact(grid)
+                .enumerate()
+                .find_map(|(index, slot)| {
+                    if tiled.is_some() {
+                        let offsets = tiled_slot_offsets(first, first + index);
+                        tiled_slot_failure(slot, offsets).map(|(at, code)| {
+                            (index, format!("word {at} of {width} reported {code}"))
+                        })
+                    } else {
+                        slot[..width]
+                            .iter()
                             .any(|&code| code != STATUS_OK)
-                            .then(|| (index, row.to_vec()))
-                    })
-            {
-                let (index, row) = failed;
+                            .then(|| (index, format!("{:?}", &slot[..width])))
+                    }
+                });
+            if let Some((index, detail)) = failed {
                 return Err(format!(
-                    "QSA layer {layer} chunk position {}: attention {:?}",
-                    first + index,
-                    row
+                    "QSA layer {layer} chunk position {}: attention {detail}",
+                    first + index
                 ));
             }
             if bad != 0 {
@@ -1113,6 +1320,73 @@ impl QsaDevice {
             return Err(format!("nonfinite full QSA output in the chunk at {first}"));
         }
         Ok(output.chunks_exact(WIDTH).map(<[f32]>::to_vec).collect())
+    }
+
+    /// The gate entry for one staged chunk row: the last per-position launch of a
+    /// chunk's attention, whichever path wrote that row's pre-gate context.
+    ///
+    /// SAFETY: the three spans are this chunk's live rows of `2 * ROW_WORDS`,
+    /// `ROW_WORDS` and `ROW_WORDS` values.
+    unsafe fn chunk_gate(
+        &mut self,
+        q_gate: CUdeviceptr,
+        context: CUdeviceptr,
+        gated: CUdeviceptr,
+    ) -> Result<(), String> {
+        unsafe { self.full_launch(Entry::Gate, Q_HEADS, HEAD_WIDTH, [q_gate, context, gated]) }
+    }
+
+    /// Runs the page-tiled attention for every row of a staged chunk.
+    ///
+    /// One launch covers the chunk's whole page span. Every position was staged by
+    /// the per-position `Preprocess` calls before it, so that launch boundary is
+    /// the fence between those cell writes and this read, exactly as it is for the
+    /// per-position attention it replaces. The entry writes sixteen status words
+    /// per position at this session's selected-variant stride, inside the chunk's
+    /// existing attention region.
+    ///
+    /// SAFETY: current context; the chunk's query and context rows, the layer's
+    /// arena and the chunk's attention status region are live, and the geometry is
+    /// the one the entry pins.
+    unsafe fn chunk_attend_tiled(
+        &mut self,
+        function: CUfunction,
+        chunk: &Prefill,
+        first: usize,
+        batch: usize,
+        key: CUdeviceptr,
+        value: CUdeviceptr,
+    ) -> Result<(), String> {
+        let page_first = first / PAGE;
+        let page_count = (first + batch - 1) / PAGE + 1 - page_first;
+        let stride = self.grid();
+        let status = chunk.status + (batch * CHECK * size_of::<u32>()) as u64;
+        let limit = u64::from(LIMIT_CEILING.to_bits());
+        unsafe {
+            self.launch_2d(
+                function,
+                TILED_SYMBOL,
+                (page_count * TILED_CTAS_PER_PAGE, 1),
+                TILED_THREADS,
+                [
+                    chunk.query,
+                    key,
+                    value,
+                    chunk.context,
+                    status,
+                    first as u64,
+                    batch as u64,
+                    page_first as u64,
+                    page_count as u64,
+                    self.arena.pages as u64,
+                    stride as u64,
+                    (batch * stride) as u64,
+                    limit,
+                    limit,
+                    limit,
+                ],
+            )
+        }
     }
 
     /// Encodes `batch` chunk rows of `width` values into the chunk's own
@@ -1728,5 +2002,138 @@ mod tests {
         assert_eq!(selected_count(2), 3);
         assert_eq!(selected_count(3), 4);
         assert_eq!(selected_count(4), 5);
+    }
+}
+
+#[cfg(test)]
+mod tiled_prefill_span {
+    use super::*;
+    // `QsaKernel` and `PAGE` live in the device module this one is nested in, not
+    // in this file, so both are named through it rather than through the glob.
+    use super::super::{PAGE, QsaKernel};
+
+    /// The chunk's status span is `[batch * CHECK][batch * grid][encode word]` and
+    /// the tiled entry writes inside the first `TILED_CTAS_PER_PAGE` words of each
+    /// position's `grid`-wide slot. This is the arithmetic `execute_chunk` and
+    /// `chunk_attend_tiled` own, checked without a device: every slot the entry may
+    /// write lies inside the chunk's attention region, no slot reaches into the
+    /// neighbouring position's slot, and no write can reach the check region or the
+    /// trailing encode word. Which word *within* a slot a (row group, KV head) owns
+    /// is the entry's own decomposition and is covered by the cut's CPU model.
+    #[test]
+    fn tiled_status_slots_stay_inside_the_attention_region() {
+        for (batch, capacity, grid) in [(1, 16, 24), (3, 3, 24), (16, 512, 24), (512, 512, 24)] {
+            let words = capacity * CHECK + capacity * grid + 1;
+            let region = batch * CHECK;
+            let encode = words - 1;
+            // The encode word follows the whole reservation, not just this chunk's
+            // used part, so a short chunk still finds it last.
+            assert_eq!(encode, capacity * CHECK + capacity * grid);
+            assert!(encode >= region + batch * grid);
+            assert!(TILED_CTAS_PER_PAGE <= grid);
+            for offset in 0..batch {
+                let base = region + offset * grid;
+                assert!(base >= region);
+                assert!(base + TILED_CTAS_PER_PAGE <= encode, "row {offset}");
+                if offset + 1 < batch {
+                    assert!(base + TILED_CTAS_PER_PAGE <= base + grid);
+                }
+            }
+        }
+    }
+
+    /// The reader `execute_chunk` uses. The entry publishes one success word per
+    /// (KV head, row group) -- two per position, at the group that owns it in the
+    /// clipped page -- and leaves the rest of the slot at the owner's zero. A
+    /// missing word, a failed word and a stray write are each refused, so a launch
+    /// that did not run cannot pass for one that did.
+    #[test]
+    fn tiled_status_reader_accepts_exactly_the_two_published_words() {
+        for (first, batch, grid) in [
+            (0, 16, 24),
+            (5, 3, 24),
+            (15, 2, 24),
+            (16, 16, 24),
+            (2032, 19, 24),
+        ] {
+            assert!(first + batch <= TILED_VISIBLE);
+            for offset in 0..batch {
+                let pos = first + offset;
+                let offsets = tiled_slot_offsets(first, pos);
+                assert!(offsets[0] < TILED_CTAS_PER_PAGE && offsets[1] < TILED_CTAS_PER_PAGE);
+                assert_eq!(offsets[1] - offsets[0], TILED_CTAS_PER_PAGE / 2);
+                // The row group is the position's own row of its clipped page.
+                assert_eq!(offsets[0], (pos - ((pos / PAGE) * PAGE).max(first)) / 2);
+
+                let mut slot = vec![0u32; grid];
+                slot[offsets[0]] = STATUS_OK;
+                slot[offsets[1]] = STATUS_OK;
+                assert_eq!(tiled_slot_failure(&slot, offsets), None, "p{pos}");
+
+                let mut missing = slot.clone();
+                missing[offsets[1]] = 0;
+                assert_eq!(tiled_slot_failure(&missing, offsets), Some((offsets[1], 0)));
+
+                let mut failed = slot.clone();
+                failed[offsets[0]] = 4;
+                assert_eq!(tiled_slot_failure(&failed, offsets), Some((offsets[0], 4)));
+
+                let stray = (0..TILED_CTAS_PER_PAGE)
+                    .find(|at| !offsets.contains(at))
+                    .expect("a slot holds more than the pair");
+                let mut written = slot;
+                written[stray] = STATUS_OK;
+                assert_eq!(
+                    tiled_slot_failure(&written, offsets),
+                    Some((stray, STATUS_OK))
+                );
+            }
+        }
+    }
+
+    /// Arming needs a per-position status slot at least as wide as the entry's
+    /// sixteen words: the ordinary variant's 24 holds them, the online variant's 6
+    /// does not.
+    #[test]
+    fn arming_needs_a_status_stride_that_holds_the_tiled_slot() {
+        assert_eq!(QsaKernel::Ordinary.grid(1), 24);
+        assert_eq!(QsaKernel::Online.grid(1), 6);
+        assert!(QsaKernel::Ordinary.grid(1) >= TILED_CTAS_PER_PAGE);
+        assert!(QsaKernel::Online.grid(1) < TILED_CTAS_PER_PAGE);
+    }
+
+    /// The span decision: the tiled entry serves a chunk only while the selector
+    /// keeps every complete pool, which is `visible <= kPool * (kMaxPools + 1) - 1`.
+    #[test]
+    fn the_tiled_path_covers_only_the_selector_prefix_span() {
+        assert_eq!(TILED_VISIBLE, 2051);
+        assert!(tiled_covers(0, PREFILL_MAX_ROWS));
+        assert!(tiled_covers(1536, PREFILL_MAX_ROWS)); // ends at visible 2048, the last full pool
+        assert!(tiled_covers(2048, 3)); // 2049..2051, an incomplete pool no pool speaks for
+        assert!(!tiled_covers(2048, 4)); // 2052 opens a dropped pool
+        assert!(!tiled_covers(1600, PREFILL_MAX_ROWS)); // a full chunk that straddles
+        assert!(!tiled_covers(0, 0)); // a chunk has at least one row
+    }
+
+    /// The launch covers exactly the pages of the chunk's positions.
+    #[test]
+    fn the_tiled_launch_covers_exactly_the_chunks_pages() {
+        for (first, batch) in [
+            (0, 1),
+            (0, 16),
+            (1, 15),
+            (15, 2),
+            (16, 16),
+            (2032, 19),
+            (0, 512),
+        ] {
+            let page_first = first / PAGE;
+            let page_count = (first + batch - 1) / PAGE + 1 - page_first;
+            assert_eq!(page_first, first / PAGE);
+            assert!(page_first * PAGE <= first);
+            assert!((page_first + page_count - 1) * PAGE < first + batch);
+            assert!((page_first + page_count) * PAGE >= first + batch);
+            assert!(page_count * TILED_CTAS_PER_PAGE <= PREFILL_MAX_ROWS * TILED_CTAS_PER_PAGE);
+        }
     }
 }

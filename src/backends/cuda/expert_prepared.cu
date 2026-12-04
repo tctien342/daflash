@@ -512,6 +512,7 @@ extern "C" __global__ void daflash_expert_prepared_down_batch_v1(
 #include "expert_subwarp.cuh"
 
 #include "expert_prefill.cuh"
+#include "expert_prefill_device.cuh"
 
 #undef DAFLASH_DEFINE_EXPERT_PREPARED_ROW
 #undef DAFLASH_DEFINE_EXPERT_PREPARED_TREE

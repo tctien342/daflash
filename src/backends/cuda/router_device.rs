@@ -2,8 +2,9 @@
 //!
 //! The HC session leases the eval's CUDA context and owns this replay's
 //! lifetime. The router has its own module, immutable weights, stream and
-//! pinned input/result pair, and each layer has an executable with fixed
-//! addresses. A call borrows both host spans until its private stream settles;
+//! pinned input/result pair. Scalar replays use fixed per-layer graphs;
+//! prefill uses one live batch launch at a time. A call borrows both host
+//! spans until its private stream settles;
 //! host top-K and expert execution see only the completed F32 scores. No token
 //! state lives here and a failed submission retires the device, not the CPU
 //! route.
@@ -19,9 +20,33 @@ const WEIGHTS: usize = WORDS * size_of::<u16>();
 const INPUT: usize = WIDTH * size_of::<f32>();
 const OUTPUT: usize = ROWS * size_of::<f32>();
 const ENTRY: &CStr = c"daflash_router_f32_v1";
+const PREFILL_ENTRY: &CStr = c"daflash_router_f32_prefill_v1";
+const TOKEN_TILE: usize = 4;
+const MAX_PREFILL: usize = TOKEN_TILE * 65535; // CUDA grid.y limit.
 const BLOCK: u32 = 128;
 const GRID: u32 = ROWS as u32 / (BLOCK / 32);
 type Handle = *mut c_void;
+type LaunchKernel = unsafe extern "C" fn(
+    CUfunction,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    Handle,
+    *mut Handle,
+    *mut Handle,
+) -> c_int;
+
+struct Prefill {
+    capacity: usize,
+    function: CUfunction,
+    weights: CUdeviceptr,
+    input: CUdeviceptr,
+    output: CUdeviceptr,
+}
 
 struct ReplayApi {
     stream_create: unsafe extern "C" fn(*mut Handle, c_uint) -> c_int,
@@ -69,6 +94,7 @@ pub(super) struct RouterReplay {
     stream: Handle,
     host: Handle,
     execs: Vec<Handle>,
+    prefill: Option<Prefill>,
     pending: bool,
     calls: u64,
 }
@@ -83,6 +109,7 @@ impl RouterReplay {
             stream: ptr::null_mut(),
             host: ptr::null_mut(),
             execs: Vec::with_capacity(LAYERS),
+            prefill: None,
             pending: false,
             calls: 0,
         })
@@ -96,7 +123,19 @@ impl RouterReplay {
         cubin: &Path,
         pack: &QfnPack,
         uuid: [u8; 16],
+        prefill_capacity: Option<usize>,
     ) -> Result<(), String> {
+        let capacity = prefill_capacity.unwrap_or(1);
+        if !(1..=MAX_PREFILL).contains(&capacity) {
+            return Err("invalid CUDA router prefill capacity".into());
+        }
+        let input_bytes = capacity * INPUT;
+        let pinned_bytes = input_bytes + capacity * OUTPUT;
+        let entry = if prefill_capacity.is_some() {
+            PREFILL_ENTRY
+        } else {
+            ENTRY
+        };
         let cfg = &pack.schema().config;
         if (cfg.layers.len(), cfg.embedding_width, cfg.moe.expert_count)
             != (LAYERS, WIDTH as u64, ROWS as u64)
@@ -111,7 +150,7 @@ impl RouterReplay {
         // SAFETY: handles and device spans belong only to this context; pack
         // views and packed bytes are borrowed through each synchronous upload.
         unsafe {
-            if free_bytes(d)? < HEADROOM + LAYERS * WEIGHTS + INPUT {
+            if free_bytes(d)? < HEADROOM + LAYERS * WEIGHTS + input_bytes {
                 return Err("router backing would exhaust CUDA headroom".into());
             }
             check(
@@ -122,7 +161,7 @@ impl RouterReplay {
                 return Err("router cubin returned a null module".into());
             }
             check(
-                (d.module_get_function)(&mut function, module, ENTRY.as_ptr()),
+                (d.module_get_function)(&mut function, module, entry.as_ptr()),
                 "bind exact router entry",
             )?;
             if function.is_null() {
@@ -134,14 +173,14 @@ impl RouterReplay {
             )?;
             check(
                 // CU_MEMHOSTALLOC_DEVICEMAP. Only the score tail is written by the kernel.
-                (self.api.alloc_host)(&mut self.host, INPUT + OUTPUT, 2),
+                (self.api.alloc_host)(&mut self.host, pinned_bytes, 2),
                 "allocate pinned router spans",
             )?;
             if self.stream.is_null() || self.host.is_null() {
                 return Err("router stream or pinned allocation is null".into());
             }
             let weights = allocate(d, LAYERS * WEIGHTS)?;
-            let input = allocate(d, INPUT)?;
+            let input = allocate(d, input_bytes)?;
             let mut mapped = 0;
             check(
                 (self.api.host_device_ptr)(&mut mapped, self.host, 0),
@@ -150,7 +189,7 @@ impl RouterReplay {
             if mapped == 0 {
                 return Err("router host mapping returned a null device pointer".into());
             }
-            let output = mapped + INPUT as u64;
+            let output = mapped + input_bytes as u64;
             for layer in 0..LAYERS {
                 let name = format!("blk.{layer}.ffn_gate_inp.weight");
                 let view = pack
@@ -168,7 +207,18 @@ impl RouterReplay {
                     (d.memcpy_h_to_d)(weight, words.as_ptr().cast(), WEIGHTS),
                     "upload exact router weights",
                 )?;
-                self.capture(d, function, weight, input, output)?;
+                if prefill_capacity.is_none() {
+                    self.capture(d, function, weight, input, output)?;
+                }
+            }
+            if prefill_capacity.is_some() {
+                self.prefill = Some(Prefill {
+                    capacity,
+                    function,
+                    weights,
+                    input,
+                    output,
+                });
             }
             // The replay stream is nonblocking relative to the synchronous
             // upload's default stream; finish admission before any replay.
@@ -181,10 +231,17 @@ impl RouterReplay {
         println!(
             "gpu_router uuid={id} layers={LAYERS} weights_bytes={} scratch_bytes={} pinned_bytes={} context=hc readback=mapped",
             LAYERS * WEIGHTS,
-            INPUT,
-            INPUT + OUTPUT,
+            input_bytes,
+            pinned_bytes,
         );
+        if self.is_prefill() {
+            println!("gpu_router_prefill capacity={capacity} token_tile={TOKEN_TILE}");
+        }
         Ok(())
+    }
+
+    pub(super) fn is_prefill(&self) -> bool {
+        self.prefill.is_some()
     }
 
     fn result_ptr(&self) -> Handle {
@@ -267,7 +324,7 @@ impl RouterReplay {
         input: &[f32],
         out: &mut [f32],
     ) -> Result<(), String> {
-        if input.len() != WIDTH || out.len() != ROWS || layer >= LAYERS {
+        if self.is_prefill() || input.len() != WIDTH || out.len() != ROWS || layer >= LAYERS {
             return Err(
                 "CUDA router requires one whole input row and score row at a bound layer".into(),
             );
@@ -289,7 +346,82 @@ impl RouterReplay {
         Ok(())
     }
 
+    /// SAFETY: the owning HC context is current, admission succeeded, and
+    /// the stream and staging spans are exclusively borrowed by this call.
+    pub(super) unsafe fn project_prefill_current(
+        &mut self,
+        launch: LaunchKernel,
+        layer: usize,
+        inputs: &[&[f32]],
+        scores: &mut [Vec<f32>],
+    ) -> Result<(), String> {
+        let p = self.prefill.as_ref().ok_or("no batched router bound")?;
+        let count = inputs.len();
+        if self.pending
+            || layer >= LAYERS
+            || count > p.capacity
+            || count != scores.len()
+            || inputs.iter().any(|row| row.len() != WIDTH)
+            || scores.iter().any(|row| row.len() != ROWS)
+        {
+            return Err("invalid CUDA router prefill layer or row extents".into());
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let mut params = [p.weights + (layer * WEIGHTS) as u64, p.input, p.output];
+        let mut tokens = count as c_uint;
+        let [weights, input, output] = params.each_mut().map(|p| (p as *mut CUdeviceptr).cast());
+        let mut args = [weights, input, output, (&mut tokens as *mut c_uint).cast()];
+        // SAFETY: validated token-major rows fit the admitted pinned spans.
+        // Only the live input prefix is uploaded and scores start after the
+        // full input capacity. Driver launch copies the four ABI arguments;
+        // on upload, launch or sync failure HC retires without publishing.
+        unsafe {
+            let host = self.host.cast::<f32>();
+            for (i, row) in inputs.iter().enumerate() {
+                ptr::copy_nonoverlapping(row.as_ptr(), host.add(i * WIDTH), WIDTH);
+            }
+            self.pending = true;
+            check(
+                (self.api.upload)(p.input, self.host, count * INPUT, self.stream),
+                "upload router prefill input",
+            )?;
+            check(
+                launch(
+                    p.function,
+                    GRID,
+                    count.div_ceil(TOKEN_TILE) as u32,
+                    1,
+                    BLOCK,
+                    1,
+                    1,
+                    0,
+                    self.stream,
+                    args.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "launch router prefill projection",
+            )?;
+            check(
+                (self.api.sync)(self.stream),
+                "settle router prefill projection",
+            )?;
+            self.pending = false;
+            let mapped_scores = host.add(p.capacity * WIDTH);
+            for (i, row) in scores.iter_mut().enumerate() {
+                ptr::copy_nonoverlapping(mapped_scores.add(i * ROWS), row.as_mut_ptr(), ROWS);
+            }
+        }
+        self.calls += 1;
+        Ok(())
+    }
+
     pub(super) fn report(&self) {
+        if self.is_prefill() {
+            println!("gpu_router_prefill batches={}", self.calls);
+            return;
+        }
         println!(
             "gpu_router calls={} input_bytes={INPUT} score_bytes={OUTPUT}",
             self.calls
@@ -346,8 +478,9 @@ fn pack_weights(
 mod tests {
     use super::*;
 
-    #[test]
-    fn router_failed_settlement_never_publishes_or_frees_uncertain_dma() {
+    static CLEANUPS: AtomicU64 = AtomicU64::new(0);
+
+    fn stub_api() -> ReplayApi {
         unsafe extern "C" fn launch(_: Handle, _: Handle) -> c_int {
             0
         }
@@ -384,26 +517,31 @@ mod tests {
         unsafe extern "C" fn host_device_ptr(_: *mut CUdeviceptr, _: Handle, _: c_uint) -> c_int {
             801
         }
-        static CLEANUPS: AtomicU64 = AtomicU64::new(0);
+        ReplayApi {
+            stream_create: init,
+            sync: fail_sync,
+            begin,
+            end,
+            instantiate,
+            destroy_graph: record_cleanup,
+            destroy_exec: record_cleanup,
+            launch,
+            alloc_host: alloc,
+            free_host: record_cleanup,
+            upload,
+            host_device_ptr,
+        }
+    }
+
+    #[test]
+    fn router_failed_settlement_never_publishes_or_frees_uncertain_dma() {
         let mut staging = vec![0.0f32; WIDTH + ROWS];
         let mut replay = RouterReplay {
-            api: ReplayApi {
-                stream_create: init,
-                sync: fail_sync,
-                begin,
-                end,
-                instantiate,
-                destroy_graph: record_cleanup,
-                destroy_exec: record_cleanup,
-                launch,
-                alloc_host: alloc,
-                free_host: record_cleanup,
-                upload,
-                host_device_ptr,
-            },
+            api: stub_api(),
             stream: ptr::null_mut(),
             host: staging.as_mut_ptr().cast(),
             execs: vec![ptr::null_mut()],
+            prefill: None,
             pending: false,
             calls: 0,
         };
@@ -418,6 +556,185 @@ mod tests {
             assert!(replay.retire_current().is_err());
         }
         assert_eq!(CLEANUPS.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn router_prefill_stages_groups_and_tails_only_after_settlement() {
+        const CAPACITY: usize = 8;
+        struct Stream {
+            bytes: usize,
+            launches: usize,
+            fail_sync: bool,
+        }
+        unsafe extern "C" fn upload(
+            dst: CUdeviceptr,
+            src: *const c_void,
+            bytes: size_t,
+            stream: Handle,
+        ) -> c_int {
+            // SAFETY: the test supplies separate host/device arrays and the Stream stub.
+            unsafe {
+                if bytes > CAPACITY * INPUT {
+                    return 1;
+                }
+                ptr::copy_nonoverlapping(src.cast::<u8>(), dst as *mut u8, bytes);
+                (*stream.cast::<Stream>()).bytes = bytes;
+            }
+            0
+        }
+        unsafe extern "C" fn launch(
+            _: CUfunction,
+            gx: c_uint,
+            gy: c_uint,
+            gz: c_uint,
+            bx: c_uint,
+            by: c_uint,
+            bz: c_uint,
+            shared: c_uint,
+            stream: Handle,
+            args: *mut Handle,
+            _: *mut Handle,
+        ) -> c_int {
+            // SAFETY: the production call supplies the leaf's four ABI arguments;
+            // the fake pointers below address the live test allocations.
+            unsafe {
+                let stream = &mut *stream.cast::<Stream>();
+                let tokens = *(*args.add(3)).cast::<c_uint>() as usize;
+                if tokens == 0
+                    || tokens > CAPACITY
+                    || stream.bytes != tokens * INPUT
+                    || (gx, gy, gz, bx, by, bz, shared)
+                        != (GRID, tokens.div_ceil(4) as u32, 1, 128, 1, 1, 0)
+                    || *(*args).cast::<CUdeviceptr>() != (3 * WEIGHTS) as u64
+                {
+                    return 1;
+                }
+                let input = *(*args.add(1)).cast::<CUdeviceptr>() as *const f32;
+                let scores = *(*args.add(2)).cast::<CUdeviceptr>() as *mut f32;
+                for t in 0..tokens {
+                    for row in 0..ROWS {
+                        *scores.add(t * ROWS + row) =
+                            *input.add(t * WIDTH + WIDTH - 1) + row as f32;
+                    }
+                }
+                stream.launches += 1;
+            }
+            0
+        }
+        unsafe extern "C" fn sync(stream: Handle) -> c_int {
+            // SAFETY: the test supplies its live Stream stub.
+            if unsafe { (*stream.cast::<Stream>()).fail_sync } {
+                719
+            } else {
+                0
+            }
+        }
+        let mut pinned = vec![-1.0f32; CAPACITY * (WIDTH + ROWS)];
+        let mut device = vec![-2.0f32; CAPACITY * WIDTH];
+        let mut stream = Stream {
+            bytes: 0,
+            launches: 0,
+            fail_sync: false,
+        };
+        let host = pinned.as_mut_ptr();
+        let mut replay = RouterReplay {
+            api: ReplayApi {
+                upload,
+                sync,
+                ..stub_api()
+            },
+            stream: (&raw mut stream).cast(),
+            host: host.cast(),
+            execs: vec![],
+            prefill: Some(Prefill {
+                capacity: CAPACITY,
+                function: ptr::null_mut(),
+                weights: 0,
+                input: device.as_mut_ptr() as CUdeviceptr,
+                output: host.wrapping_add(CAPACITY * WIDTH) as CUdeviceptr,
+            }),
+            pending: false,
+            calls: 0,
+        };
+        let rows: Vec<_> = (0..CAPACITY)
+            .map(|t| vec![1000.0 * t as f32; WIDTH])
+            .collect();
+        let inputs: Vec<_> = rows.iter().map(Vec::as_slice).collect();
+        let mut scores = vec![vec![-3.0; ROWS]; CAPACITY];
+        // SAFETY: the fake driver owns no CUDA state; all test spans are live.
+        unsafe {
+            assert!(
+                replay
+                    .project_prefill_current(launch, 3, &[], &mut [])
+                    .is_ok()
+            );
+            assert!(
+                replay
+                    .project_prefill_current(launch, 3, &[&inputs[0][1..]], &mut scores[..1])
+                    .is_err()
+            );
+            assert!(
+                replay
+                    .project_prefill_current(launch, LAYERS, &inputs, &mut scores)
+                    .is_err()
+            );
+            assert!(
+                replay
+                    .project_prefill_current(launch, 3, &inputs[..1], &mut scores)
+                    .is_err()
+            );
+            assert!(
+                replay
+                    .project_prefill_current(launch, 3, &[inputs[0]; CAPACITY + 1], &mut scores)
+                    .is_err()
+            );
+            assert!(
+                replay
+                    .project_prefill_current(launch, 3, &inputs[..1], &mut [vec![-3.0; ROWS - 1]])
+                    .is_err()
+            );
+            assert_eq!(stream.launches, 0);
+            assert_eq!(stream.bytes, 0);
+            assert!(pinned.iter().all(|&value| value == -1.0));
+            for (pass, count) in [CAPACITY, 7, 6, 5, 1].into_iter().enumerate() {
+                let live = &inputs[CAPACITY - count..];
+                pinned.fill(-1.0);
+                device.fill(-2.0);
+                scores.iter_mut().for_each(|row| row.fill(-3.0));
+                replay
+                    .project_prefill_current(launch, 3, live, &mut scores[..count])
+                    .unwrap();
+                assert_eq!(stream.launches, pass + 1);
+                assert!(device[count * WIDTH..].iter().all(|&value| value == -2.0));
+                assert!(
+                    pinned[CAPACITY * WIDTH + count * ROWS..]
+                        .iter()
+                        .all(|&value| value == -1.0)
+                );
+                for (t, row) in scores.iter().enumerate() {
+                    for (r, &score) in row.iter().enumerate() {
+                        assert_eq!(
+                            score,
+                            if t < count {
+                                live[t][WIDTH - 1] + r as f32
+                            } else {
+                                -3.0
+                            }
+                        );
+                    }
+                }
+            }
+            (*replay.stream.cast::<Stream>()).fail_sync = true;
+            scores[0].fill(-3.0);
+            assert!(
+                replay
+                    .project_prefill_current(launch, 3, &inputs[..1], &mut scores[..1])
+                    .is_err()
+            );
+            assert!(replay.pending);
+            assert_eq!(replay.calls, 5);
+            assert!(scores[0].iter().all(|&value| value == -3.0));
+        }
     }
 
     #[test]

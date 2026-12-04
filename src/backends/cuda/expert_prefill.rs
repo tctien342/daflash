@@ -367,6 +367,19 @@ pub(crate) trait Windows {
         requests: &[BatchRequest<'_>],
     ) -> Result<Vec<Vec<f32>>, String>;
 
+    fn launch_layer(
+        &mut self,
+        _window: usize,
+        _requests: &[BatchRequest<'_>],
+        _first: usize,
+    ) -> Result<(), String> {
+        Err("expert staging does not support a device layer destination".into())
+    }
+
+    fn settle_layer(&mut self, _window: usize, _slots: usize) -> Result<(), String> {
+        Err("expert staging does not own a device layer destination".into())
+    }
+
     /// Settles a window whose wave may be in flight and publishes nothing.
     fn abort(&mut self, window: usize) -> Result<(), String>;
 }
@@ -395,6 +408,14 @@ pub(crate) trait Cards {
         self.release(card, key)
     }
 
+    /// Early route rows never escape the device-layer sink.
+    fn fold(&mut self, _map: &FoldMap<'_>) -> Result<Vec<Vec<f32>>, String> {
+        Err("expert pair does not support an ordered device fold".into())
+    }
+
+    /// A failed drain does not return buffer or context reuse rights.
+    fn quarantine_unsettled(&mut self) {}
+
     /// Cancels an unpublished reservation, only before enqueue or after abort
     /// established that all readers settled. Never publishes a retained key.
     fn release(&mut self, card: usize, key: &Key<'_>) -> Result<(), String>;
@@ -412,6 +433,69 @@ pub(crate) struct Stats {
     /// Route slots, which is also the number of per-rank requests the layer made.
     pub(crate) requests: usize,
     pub(crate) overlapped: usize,
+}
+
+/// A bijection from logical routed ranks (shared last) to compact down slots.
+pub(crate) struct FoldMap<'a> {
+    pub(crate) refs: Vec<i32>,
+    pub(crate) weights: &'a [f32],
+    pub(crate) rows: usize,
+    pub(crate) ranks: usize,
+    pub(crate) counts: [usize; SLOTS],
+    starts: [Vec<usize>; SLOTS],
+}
+
+impl<'a> FoldMap<'a> {
+    fn new(
+        plan: &Plan<'_>,
+        weights: &'a [f32],
+        spots: &[Vec<Vec<Slot>>; SLOTS],
+    ) -> Result<Self, String> {
+        let (rows, ranks) = (plan.rows, plan.ranks + 1);
+        if rows.checked_mul(ranks) != Some(weights.len()) || weights.iter().any(|w| !w.is_finite())
+        {
+            return Err(
+                "expert fold needs finite coefficients for every routed and shared slot".into(),
+            );
+        }
+        let mut refs = vec![i32::MIN; weights.len()];
+        let mut counts = [0; SLOTS];
+        let mut starts = std::array::from_fn(|_| Vec::new());
+        for (card, list) in spots.iter().enumerate() {
+            for window in list {
+                starts[card].push(counts[card]);
+                for spot in window {
+                    if spot.row >= rows || spot.rank >= ranks {
+                        return Err("expert fold route slot out of range".into());
+                    }
+                    let cell = &mut refs[spot.row * ranks + spot.rank];
+                    if *cell != i32::MIN {
+                        return Err("expert fold route slot written twice".into());
+                    }
+                    let index =
+                        i32::try_from(counts[card]).map_err(|_| "expert fold index overflow")?;
+                    *cell = if card == 0 { index } else { !index };
+                    counts[card] += 1;
+                }
+            }
+        }
+        if refs.contains(&i32::MIN) {
+            return Err("expert fold is missing a route slot".into());
+        }
+        Ok(Self {
+            refs,
+            weights,
+            rows,
+            ranks,
+            counts,
+            starts,
+        })
+    }
+}
+
+pub(crate) enum Output {
+    Ranked(Vec<Vec<Option<Vec<f32>>>>),
+    Folded(Vec<Vec<f32>>),
 }
 
 /// Runs one layer's plan on both cards and returns one output slot list per row.
@@ -440,7 +524,21 @@ pub(crate) fn run<'a, C: Cards>(
     plan: &Plan<'a>,
     operand: impl Fn(usize, bool) -> Option<ExpertInput<'a>>,
 ) -> Result<(Vec<Vec<Option<Vec<f32>>>>, Stats), String> {
-    let mut rows = vec![vec![None; plan.ranks + 1]; plan.rows];
+    match run_output(cards, plan, operand, None)? {
+        (Output::Ranked(rows), stats) => Ok((rows, stats)),
+        _ => unreachable!("ranked output was requested"),
+    }
+}
+
+pub(crate) fn run_output<'a, C: Cards>(
+    cards: &mut C,
+    plan: &Plan<'a>,
+    operand: impl Fn(usize, bool) -> Option<ExpertInput<'a>>,
+    weights: Option<&[f32]>,
+) -> Result<(Output, Stats), String> {
+    let mut rows = weights
+        .is_none()
+        .then(|| vec![vec![None; plan.ranks + 1]; plan.rows]);
     let mut stats = Stats {
         keys: plan.uploads(),
         upload_bytes: plan.upload_bytes(),
@@ -478,6 +576,9 @@ pub(crate) fn run<'a, C: Cards>(
             }
         }
     }
+    let fold = weights
+        .map(|weights| FoldMap::new(plan, weights, &spots))
+        .transpose()?;
     let outcome = (|| -> Result<(), String> {
         let depth = plan
             .cards
@@ -537,7 +638,13 @@ pub(crate) fn run<'a, C: Cards>(
                 }
                 let slot = step % SLOTS;
                 let window = &requests[card][step];
-                cards.with(card, |stage| stage.launch(slot, window))?;
+                if let Some(fold) = fold.as_ref() {
+                    cards.with(card, |stage| {
+                        stage.launch_layer(slot, window, fold.starts[card][step])
+                    })?;
+                } else {
+                    cards.with(card, |stage| stage.launch(slot, window))?;
+                }
             }
             for card in 0..SLOTS {
                 if plan.cards[card].windows.len() <= step {
@@ -545,20 +652,24 @@ pub(crate) fn run<'a, C: Cards>(
                 }
                 let slot = step % SLOTS;
                 let window = &requests[card][step];
-                let output = cards.with(card, |stage| stage.finish(slot, window))?;
-                in_flight[card] -= 1;
-                if output.len() != window.len() {
-                    return Err("long prefill output cardinality".into());
-                }
-                for (&spot, row) in spots[card][step].iter().zip(output) {
-                    if !row.iter().all(|value| value.is_finite()) {
-                        return Err(format!(
-                            "long prefill expert row is not finite at ({}, {})",
-                            spot.row, spot.rank
-                        ));
+                if let Some(rows) = &mut rows {
+                    let output = cards.with(card, |stage| stage.finish(slot, window))?;
+                    if output.len() != window.len() {
+                        return Err("long prefill output cardinality".into());
                     }
-                    rows[spot.row][spot.rank] = Some(row);
+                    for (&spot, row) in spots[card][step].iter().zip(output) {
+                        if !row.iter().all(|value| value.is_finite()) {
+                            return Err(format!(
+                                "long prefill expert row is not finite at ({}, {})",
+                                spot.row, spot.rank
+                            ));
+                        }
+                        rows[spot.row][spot.rank] = Some(row);
+                    }
+                } else {
+                    cards.with(card, |stage| stage.settle_layer(slot, window.len()))?;
                 }
+                in_flight[card] -= 1;
                 // All subgroups of each key belong to this same window. Only
                 // after their last readback can the cache retain or reclaim it.
                 for key in &plan.cards[card].windows[step].keys {
@@ -569,8 +680,15 @@ pub(crate) fn run<'a, C: Cards>(
         Ok(())
     })();
     match outcome {
-        Ok(()) => Ok((rows, stats)),
+        Ok(()) => {
+            let output = match fold {
+                Some(fold) => Output::Folded(cards.fold(&fold)?),
+                None => Output::Ranked(rows.expect("host slots were requested")),
+            };
+            Ok((output, stats))
+        }
         Err(error) => {
+            let mut all_settled = true;
             for card in 0..SLOTS {
                 let mut settled = true;
                 for slot in 0..SLOTS {
@@ -578,6 +696,7 @@ pub(crate) fn run<'a, C: Cards>(
                 }
                 // A failed drain is not a fence. Leave all ranges on this
                 // card to the retiring context instead of making them reusable.
+                all_settled &= settled;
                 if settled {
                     for window in &plan.cards[card].windows {
                         for key in &window.keys {
@@ -585,6 +704,9 @@ pub(crate) fn run<'a, C: Cards>(
                         }
                     }
                 }
+            }
+            if !all_settled {
+                cards.quarantine_unsettled();
             }
             Err(error)
         }
@@ -656,6 +778,28 @@ mod tests {
         )
         .expect("the routes are valid");
         (x, plan)
+    }
+
+    #[test]
+    fn device_fold_maps_window_order_to_logical_rank_order() {
+        let planes = Planes::new();
+        let (_, plan) = plan(&[vec![1, 2], vec![2, 3]], &planes);
+        let slot = |row, rank| Slot { row, rank };
+        let mut spots = [
+            vec![vec![slot(1, 2), slot(0, 0)], vec![slot(1, 1)]],
+            vec![vec![slot(0, 1)], vec![slot(1, 0), slot(0, 2)]],
+        ];
+        let weights = [0.25, 0.5, 0.75, 0.625, 0.375, 0.875];
+        let map = FoldMap::new(&plan, &weights, &spots).unwrap();
+        assert_eq!(map.counts, [3, 3]);
+        assert_eq!(map.starts, [vec![0, 2], vec![0, 1]]);
+        assert_eq!(map.refs, [1, !0, !2, !1, 2, 0]);
+        assert_eq!(map.weights, &weights);
+        assert!(FoldMap::new(&plan, &weights[..5], &spots).is_err());
+        spots[1][1][1] = slot(0, 0);
+        assert!(FoldMap::new(&plan, &weights, &spots).is_err());
+        spots[1][1].pop();
+        assert!(FoldMap::new(&plan, &weights, &spots).is_err());
     }
 
     #[test]

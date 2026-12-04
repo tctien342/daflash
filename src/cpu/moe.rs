@@ -465,10 +465,15 @@ impl Moe {
         whole_layer: bool,
     ) -> Result<Vec<Vec<f32>>, CpuError> {
         use super::eval_profile::{Op, measure};
-        let routes = inputs
-            .iter()
-            .map(|&x| self.gpu_route(x, layer, router.as_deref_mut()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let routes = match router.as_deref_mut() {
+            Some(router) if whole_layer && router.has_prefill_router() => {
+                self.gpu_route_prefill(inputs, layer, router)?
+            }
+            _ => inputs
+                .iter()
+                .map(|&x| self.gpu_route(x, layer, router.as_deref_mut()))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
         let ids: Vec<Vec<usize>> = routes
             .iter()
             .map(|(ranks, _)| ranks.iter().map(|&(id, _)| id).collect())
@@ -478,6 +483,21 @@ impl Moe {
             .copied()
             .zip(ids.iter().map(Vec::as_slice))
             .collect();
+        if whole_layer && gpu.prefill_folds_on_device() {
+            let weights: Vec<_> = routes
+                .iter()
+                .flat_map(|(ranks, shared)| {
+                    ranks
+                        .iter()
+                        .map(|&(_, weight)| weight)
+                        .chain(std::iter::once(*shared))
+                })
+                .collect();
+            return measure(Op::CudaExpert, || {
+                gpu.project_prefill_folded(layer, &work, &weights)
+            })
+            .map_err(|error| self.router.error(error));
+        }
         let outputs = measure(Op::CudaExpert, || {
             if whole_layer {
                 gpu.project_prefill_long(layer, &work)
@@ -500,6 +520,30 @@ impl Moe {
                 self.complete_gpu(x, layer, gpu, ranks, weight, slots)
             })
             .collect()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn gpu_route_prefill(
+        &self,
+        inputs: &[&[f32]],
+        layer: usize,
+        router: &mut crate::gpu_experts::HcDevice,
+    ) -> Result<Vec<(Vec<(usize, f32)>, f32)>, CpuError> {
+        use super::eval_profile::{Op, measure};
+        measure(Op::Router, || {
+            let mut logits = inputs
+                .iter()
+                .map(|_| zeros(self.router.rows()))
+                .collect::<Result<Vec<_>, _>>()?;
+            router
+                .project_router_prefill(layer, inputs, &mut logits)
+                .map_err(CpuError::GpuRouter)?;
+            inputs
+                .iter()
+                .zip(logits)
+                .map(|(&x, scores)| self.route_projected(x, scores))
+                .collect()
+        })
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

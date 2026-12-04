@@ -73,6 +73,11 @@
 #ifndef DAFLASH_CUDA_EXPERT_PREFILL_CUH
 #define DAFLASH_CUDA_EXPERT_PREFILL_CUH
 
+#if defined(DAFLASH_PREFILL_IMMA_WITNESS)
+#include <new>
+#include "expert_prefill_imma.cuh"
+#endif
+
 namespace {
 
 // Activation slots one descriptor may carry, and the descriptor count one launch
@@ -482,21 +487,39 @@ __host__ __device__ constexpr bool prefill_tile_serves(unsigned int kind, unsign
     return kind == kIq3XxsGateUp && count >= kPrefillTileMinSlots && count <= kPrefillSlots;
 }
 
+constexpr unsigned int kPrefillWeightTileWords = kPrefillTileValues * kPrefillTileWeightStride;
+constexpr unsigned int kPrefillSlotTileQuads = kPrefillTileValues * kPrefillTileSlotQuads;
+
+#if defined(DAFLASH_PREFILL_IMMA_WITNESS)
+struct Iq3PrefillTile {
+    float weights[kPrefillWeightTileWords];
+    alignas(16) float4 slots[kPrefillSlotTileQuads];
+};
+struct ImmaPrefillTile {
+    daflash_prefill_imma::Stage buffered[2];
+};
+union PrefillGateScratch {
+    Iq3PrefillTile iq3;
+    ImmaPrefillTile imma;
+};
+static_assert(sizeof(PrefillGateScratch) == sizeof(Iq3PrefillTile),
+              "IMMA must fit within the existing grouped gate shared footprint");
+#endif
+
 // One block's sixteen gate/up rows of one descriptor, wide IQ3_XXS group only.
 // Every thread of the block calls it once: the block fills a weight tile and a
 // slot tile, folds its own rows over them in ascending value, and the thread that
 // accumulated a slot writes that slot's row. `count` is uniform across the block.
 __device__ __forceinline__ void prepared_prefill_iq3_tile(const daflash_batch::Row& descriptor,
-                                                          float* output, unsigned int count) {
+                                                          float* output, unsigned int count,
+                                                          float (&weight_tile)[kPrefillWeightTileWords],
+                                                          float4 (&slot_tile)[kPrefillSlotTileQuads]) {
     constexpr unsigned int kBlockValues = 256;  // IQ3_XXS values per stored block
     constexpr unsigned int kBlockBytes = 98;
     constexpr unsigned int kRowBytes = 10u * kBlockBytes;
     constexpr unsigned int kInputWidth = 10u * kBlockValues;
     constexpr unsigned int kOutputStride = kPrefillGateUpOutput / sizeof(float);
     static_assert(kInputWidth % kPrefillTileValues == 0, "a tile must divide the row width");
-
-    __shared__ float weight_tile[kPrefillTileValues * kPrefillTileWeightStride];
-    __shared__ __align__(16) float4 slot_tile[kPrefillTileValues * kPrefillTileSlotQuads];
 
     const auto* const plane = reinterpret_cast<const unsigned char*>(descriptor.plane);
     const auto* const prepared = reinterpret_cast<const unsigned char*>(descriptor.input);
@@ -580,7 +603,7 @@ __device__ __forceinline__ void prepared_prefill_iq3_tile(const daflash_batch::R
 // and every warp reads the one shared copy. Wider groups process one tile at
 // a time to bound register use. The 32-slot ABI and per-slot arithmetic stay
 // unchanged.
-template <unsigned int kRows>
+template <unsigned int kRows, bool kUseImma = false>
 __device__ __forceinline__ void prepared_prefill_launch(const daflash_batch::Row* batch) {
     constexpr unsigned int kGrid = kRows / kRowsPerSubwarpBlock;
     constexpr unsigned int kOutputBytes =
@@ -605,12 +628,43 @@ __device__ __forceinline__ void prepared_prefill_launch(const daflash_batch::Row
     }
     float* const output = reinterpret_cast<float*>(descriptor.output);
     constexpr unsigned int kOutputStride = kOutputBytes / sizeof(float);
-    if constexpr (kRows == kGateUpRows) {
-        // The pilot's shared tile, ahead of the walks below: gate/up IQ3_XXS at a
-        // wide group. Any other kind or width falls through unchanged, and the
-        // choice is uniform across the block because the descriptor is.
+#if defined(DAFLASH_PREFILL_IMMA_WITNESS)
+    if constexpr (kUseImma) {
+        static_assert(kRows == daflash_prefill_imma::kRows && kWarpThreads == 128 &&
+                      kRowsPerSubwarpBlock == 16 && kWarpLane == 32 &&
+                      kPrefillSlots == daflash_prefill_imma::kSlots &&
+                      kPrefillInputStride == sizeof(uint32_t) * daflash_prefill_imma::kActStride &&
+                      kOutputStride == daflash_prefill_imma::kOutputStride,
+                      "IMMA tile must match the gate-prefill launch and Row layout");
+        // A CTA chooses at most one member and never switches. The descriptor
+        // stays separate. Start the selected lifetime before any shared loads
+        // or cp.async stores; neither branch reuses the storage after return.
+        __shared__ PrefillGateScratch scratch;
+        const auto addresses = descriptor.plane | descriptor.input | descriptor.output;
+        if (descriptor.kind == kIq4XsGateUp && count >= 4u && (addresses & 3u) == 0) {
+            if (threadIdx.x == 0) ::new (&scratch.imma) ImmaPrefillTile;
+            __syncthreads();
+            daflash_prefill_imma::gate<true>(reinterpret_cast<const uint32_t*>(descriptor.plane),
+                                            reinterpret_cast<const uint32_t*>(descriptor.input),
+                                            output, count, scratch.imma.buffered);
+            return;
+        }
         if (prefill_tile_serves(descriptor.kind, count)) {
-            prepared_prefill_iq3_tile(descriptor, output, count);
+            if (threadIdx.x == 0) ::new (&scratch.iq3) Iq3PrefillTile;
+            __syncthreads();
+            prepared_prefill_iq3_tile(descriptor, output, count, scratch.iq3.weights, scratch.iq3.slots);
+            return;
+        }
+    } else
+#else
+    static_assert(!kUseImma, "the IMMA entry requires the private image");
+#endif
+    if constexpr (kRows == kGateUpRows) {
+        // Preserve the original static layout for the stock entry.
+        if (prefill_tile_serves(descriptor.kind, count)) {
+            __shared__ float weights[kPrefillWeightTileWords];
+            __shared__ __align__(16) float4 slots[kPrefillSlotTileQuads];
+            prepared_prefill_iq3_tile(descriptor, output, count, weights, slots);
             return;
         }
     }
@@ -669,6 +723,15 @@ extern "C" __global__ void daflash_expert_prepared_gate_prefill_v1(
     const daflash_batch::Row* batch) {
     prepared_prefill_launch<kGateUpRows>(batch);
 }
+
+#if defined(DAFLASH_PREFILL_IMMA_WITNESS)
+// Optional SM120 entry for long prefill. A mixed wave launches once and
+// non-eligible descriptors take the same arithmetic leaves as stock.
+extern "C" __global__ void daflash_expert_prepared_gate_prefill_imma_v1(
+    const daflash_batch::Row* batch) {
+    prepared_prefill_launch<kGateUpRows, true>(batch);
+}
+#endif
 
 // Down descriptors: 160 blocks of sixteen rows each. A gate/up kind in this array
 // is skipped without writing.

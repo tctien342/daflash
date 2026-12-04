@@ -493,6 +493,12 @@ impl Card {
     /// printed rather than returned because the failing request still falls
     /// back to the portable loop.
     fn retire(&mut self, slot: usize, reason: String) {
+        if self.device.as_ref().is_some_and(FfnDevice::decode_mmvq) {
+            // The opt-in scalar eval has no fallible per-rank publication
+            // boundary. Never convert an indeterminate wave to CPU replay.
+            eprintln!("gpu_expert_mmvq card={slot} fail_stop={reason}");
+            std::process::exit(1);
+        }
         self.resident.clear();
         self.pending_long.clear();
         self.seed = None;
@@ -633,6 +639,7 @@ impl Residency {
             ROUTED_DOWN,
             planes,
             ExpertInput::Raw(x),
+            None,
         ) {
             Some(row) => Ok(row),
             None => cpu_rank(&planes, x),
@@ -655,12 +662,13 @@ impl Residency {
         down: DType,
         planes: FfnExpert<'_>,
         input: ExpertInput<'_>,
+        raw: Option<&[f32]>,
     ) -> Option<Vec<f32>> {
         let preferred = slot(if expert == EXPERTS { layer } else { expert });
         let key = expert_key(layer, expert);
         let charge = FfnDevice::expert_bytes(gate_up, down).ok()?;
         let index = self.select(preferred, key, &planes, charge);
-        self.project_slot(index, key, gate_up, down, planes, input, charge)
+        self.project_slot(index, key, gate_up, down, planes, input, raw, charge)
     }
 
     fn select(&self, preferred: usize, key: usize, planes: &FfnExpert<'_>, charge: usize) -> usize {
@@ -693,6 +701,7 @@ impl Residency {
         down: DType,
         planes: FfnExpert<'_>,
         input: ExpertInput<'_>,
+        raw: Option<&[f32]>,
         charge: usize,
     ) -> Option<Vec<f32>> {
         let miss = self.miss;
@@ -703,8 +712,15 @@ impl Residency {
             card.unavailable += 1;
             return None;
         };
+        let project = |device: &mut FfnDevice| {
+            if device.decode_mmvq() {
+                device.project_mmvq_one(key, input, raw.ok_or("missing MMVQ scalar operand")?)
+            } else {
+                device.project_input(key, input)
+            }
+        };
         if card.resident.touch(key) {
-            match device.project_input(key, input) {
+            match project(device) {
                 Ok(row) if valid_row(&row) => {
                     card.hits += 1;
                     return Some(row);
@@ -733,7 +749,7 @@ impl Residency {
                         if miss == Miss::Cpu {
                             return None;
                         }
-                        match device.project_input(key, input) {
+                        match project(device) {
                             Ok(row) if valid_row(&row) => {
                                 card.cold_gpu += 1;
                                 return Some(row);
@@ -783,6 +799,7 @@ impl Residency {
     pub(super) fn project_many<'a>(
         &mut self,
         layer: usize,
+        raw: &[f32],
         ranks: impl ExactSizeIterator<Item = Option<RankRequest<'a>>>,
     ) -> Vec<Option<Vec<f32>>> {
         if self.miss != Miss::Device
@@ -801,11 +818,20 @@ impl Residency {
                         planes,
                         input,
                     } = rank?;
-                    self.project(layer, expert, gate_up, down, planes, input)
+                    self.project(layer, expert, gate_up, down, planes, input, Some(raw))
                 })
                 .collect();
         }
-        self.project_waves(layer, ranks, false)
+        let candidate = self
+            .cards
+            .iter()
+            .any(|card| card.device.as_ref().is_some_and(FfnDevice::decode_mmvq));
+        let rows = self.project_waves(layer, ranks, false, Some(raw));
+        if candidate && rows.iter().any(Option::is_none) {
+            eprintln!("gpu_expert_mmvq layer={layer} fail_stop=incomplete decode ranks");
+            std::process::exit(1);
+        }
+        rows
     }
 
     /// The opt-in long prefill's window, but only when every physical slot is
@@ -833,7 +859,7 @@ impl Residency {
         layer: usize,
         ranks: impl ExactSizeIterator<Item = Option<RankRequest<'a>>>,
     ) -> Vec<Option<Vec<f32>>> {
-        self.project_waves(layer, ranks, true)
+        self.project_waves(layer, ranks, true, None)
     }
 
     /// Promotes every open card from grouped prefill to tokenwise decode.
@@ -941,6 +967,7 @@ impl Residency {
         layer: usize,
         ranks: impl ExactSizeIterator<Item = Option<RankRequest<'a>>>,
         prefill: bool,
+        raw: Option<&[f32]>,
     ) -> Vec<Option<Vec<f32>>> {
         let mut rows = vec![None; ranks.len()];
         let mut waves = [Wave::default(), Wave::default()];
@@ -1035,14 +1062,14 @@ impl Residency {
                     settled_cold = prefill && cold;
                     break None;
                 }
-                self.flush_waves(&mut waves, &mut rows, prefill);
+                self.flush_waves(&mut waves, &mut rows, prefill, raw);
             };
             let Some((index, cold, staging)) = route else {
-                self.flush_waves(&mut waves, &mut rows, prefill);
+                self.flush_waves(&mut waves, &mut rows, prefill, raw);
                 if let Some(pressure) = self.pressure.as_mut() {
                     pressure.scalar += usize::from(settled_cold);
                 }
-                rows[out] = self.project(layer, expert, gate_up, down, planes, input);
+                rows[out] = self.project(layer, expert, gate_up, down, planes, input, raw);
                 continue;
             };
             let card = &mut self.cards[index];
@@ -1073,7 +1100,7 @@ impl Residency {
                 pressure.grouped += 1;
             }
         }
-        self.flush_waves(&mut waves, &mut rows, prefill);
+        self.flush_waves(&mut waves, &mut rows, prefill, raw);
         rows
     }
 
@@ -1126,6 +1153,7 @@ impl Residency {
         waves: &mut [Wave<'_>; SLOTS],
         rows: &mut [Option<Vec<f32>>],
         prefill: bool,
+        raw: Option<&[f32]>,
     ) {
         if prefill {
             for wave in waves.iter_mut() {
@@ -1142,7 +1170,7 @@ impl Residency {
                 .device
                 .as_mut()
                 .ok_or_else(|| "expert card retired before wave".to_owned())
-                .and_then(|device| device.begin_batch_gate(&wave.jobs));
+                .and_then(|device| device.begin_batch_gate(&wave.jobs, raw));
             match result {
                 Ok(plan) => plans[index] = Some(plan),
                 Err(error) => failed[index] = Some(error),
@@ -1372,6 +1400,50 @@ impl super::q5_plane::expert_prefill::Cards for Residency {
             .and_then(|card| card.device.as_mut())
             .ok_or_else(|| format!("long prefill card {card} is closed"))?;
         work(device)
+    }
+
+    fn fold(
+        &mut self,
+        map: &super::q5_plane::expert_prefill::FoldMap<'_>,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let [first, second] = &mut self.cards;
+        let a = first
+            .device
+            .as_ref()
+            .ok_or("expert fold card zero is closed")?;
+        let b = second
+            .device
+            .as_ref()
+            .ok_or("expert fold card one is closed")?;
+        let relay = a.layer_relay(map.counts[1])?;
+        let start = std::time::Instant::now();
+        // SAFETY: both cards' down windows have settled, and card zero owns
+        // the portable span through producer and consumer or quarantine.
+        let result = unsafe { b.export_layer(map.counts[1], relay) }.and_then(|()| {
+            let transfer_ns = start.elapsed().as_nanos();
+            let start = std::time::Instant::now();
+            let rows = a.combine_layer(map)?;
+            println!("r19d_fold rows={} card0_slots={} card1_slots={} relay_download_ns={transfer_ns} upload_fold_readback_ns={}",
+                map.rows, map.counts[0], map.counts[1], start.elapsed().as_nanos());
+            Ok(rows)
+        });
+        if result.is_err() {
+            // A fault during the relay can leave a peer DMA reader or writer.
+            // Detach both original contexts/pin owners and prohibit eval reuse.
+            self.quarantine_unsettled();
+        }
+        result
+    }
+
+    fn quarantine_unsettled(&mut self) {
+        // Only the standalone eval's two private contexts use this policy;
+        // configured prefill-for-decode keeps its existing retirement path.
+        if self.cards.iter().any(|card| card.seed.is_some()) {
+            return;
+        }
+        for card in &mut self.cards {
+            std::mem::forget(card.device.take());
+        }
     }
 
     fn reserve(

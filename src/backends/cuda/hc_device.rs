@@ -475,7 +475,12 @@ impl HcDevice {
         }
     }
 
-    pub(crate) fn admit_router(&mut self, pack: &QfnPack, image: &Path) -> Result<(), String> {
+    pub(crate) fn admit_router(
+        &mut self,
+        pack: &QfnPack,
+        image: &Path,
+        prefill_capacity: Option<usize>,
+    ) -> Result<(), String> {
         if self.router.is_some() {
             return Err("CUDA router requires a live HC session without a router".into());
         }
@@ -490,7 +495,7 @@ impl HcDevice {
                 self.router
                     .as_mut()
                     .unwrap()
-                    .admit(&d, image, pack, self.uuid)
+                    .admit(&d, image, pack, self.uuid, prefill_capacity)
             })
         };
         if let Err(error) = result {
@@ -518,6 +523,32 @@ impl HcDevice {
         // SAFETY: the replay cannot escape this HC owner or run concurrently.
         // No HC buffers are shared, and both streams settle at their boundary.
         let result = unsafe { scoped(&d, context, || replay.project_current(layer, input, out)) };
+        result.map_err(|error| self.retire_router_error(error))
+    }
+
+    pub(crate) fn has_prefill_router(&self) -> bool {
+        self.router.as_ref().is_some_and(RouterReplay::is_prefill)
+    }
+
+    pub(crate) fn project_router_prefill(
+        &mut self,
+        layer: usize,
+        inputs: &[&[f32]],
+        scores: &mut [Vec<f32>],
+    ) -> Result<(), String> {
+        let context = self.live()?;
+        let replay = self
+            .router
+            .as_mut()
+            .ok_or("no router bound to live HC context")?;
+        let d = self.driver;
+        // SAFETY: HC exclusively owns the replay and keeps its staging spans
+        // live through settlement or retirement on failure.
+        let result = unsafe {
+            scoped(&d, context, || {
+                replay.project_prefill_current(d.launch_kernel, layer, inputs, scores)
+            })
+        };
         result.map_err(|error| self.retire_router_error(error))
     }
 

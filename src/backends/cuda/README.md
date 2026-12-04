@@ -1,5 +1,32 @@
 # CUDA packed projections (KER-01)
 
+## Opt-in scalar eval MMVQ
+
+`DAFLASH_EXPERT_MMVQ_DIR` selects an image directory for the environment-driven
+scalar two-card eval path only. Keep `DAFLASH_EXPERT_PROJECTION=prepared`,
+`DAFLASH_EXPERT_STORAGE=arena`, `DAFLASH_EXPERT_MISS=device`, and
+`DAFLASH_EXPERT_BATCH=1`. Do not set a grouped or long prefill option. Leaving
+the directory unset keeps the stock prepared projections. Configured serving,
+CPU execution, prefill, and the device-step ABI are not enabled by this switch.
+
+The directory must contain `mmvq.cubin`, `q8_1.cubin`, `silu.cubin`,
+`q2_0.cubin`, and the matching `adoption-entries.tsv`. Use the digests and
+build recipe supplied with the evaluation artifact, not an arbitrary GGML
+cubin. The dense projection and Q8_1 encoder come from the MIT-licensed
+llama.cpp revision `918fe468dbaae80bcdaf975c1b368023f2578ead` (see the image
+handoff for attribution and scan results). DaFlash's custom Q2_0 projection
+uses the model's signed half-scale and 64-value/18-byte block; it is not a
+GGML type-number alias.
+
+The candidate binds both cards and all supported shapes before measuring the
+arena. The existing decode wave retains ordered ranks, live expert spans,
+separate cold upload dependencies, and one terminal readback. Gate preparation,
+SiLU and down preparation remain in the candidate stream. Both the hit and
+cold paths, including scalar eviction/admission, return the same pre-fold
+rank layout as stock. A failed candidate wave stops scalar eval instead of
+converting an indeterminate GPU submission into host replay. The opt-in is
+not a default-switch or post-submit production recovery grant.
+
 ## QFN routed expert projections
 
 The `q5_down` test target covers these packed expert planes from the pinned
@@ -308,6 +335,48 @@ workspace settles before reuse and the host publishes after all stages
 and logits succeed. CPU still owns HC, PLE, embedding, head and expert
 routing, including host fallback. This remains eval-only.
 
+### Tiled prompt attention
+
+A layer-major prompt may take one page-tiled attention launch per chunk
+instead of one selector, one selected-attention and one gate launch per
+position. `qsa_prefill_image.cu` is that image: one translation unit that
+includes `qsa_full.cu` and adds `daflash_qsa_prefill_tiled_v1`, leaving every
+existing entry where it is.
+
+```
+nvcc --cubin --gpu-architecture=sm_120 --fmad=false --ftz=false \
+  --prec-div=true --prec-sqrt=true -Xptxas -Werror \
+  src/backends/cuda/qsa_prefill_image.cu -o "$SCRATCH/qsa_full.cubin"
+```
+
+`-Xptxas -Werror` is part of the qualified recipe: the recorded image is
+`sha256 22efe4f9…`, and the same sources without that flag differ only in the
+toolkit note that records it. An image built from `qsa_full.cu` alone carries
+no tiled entry and serves every path as before.
+
+`DAFLASH_QSA_PREFILL_KERNEL` accepts `auto` (default) and `ordinary`.
+`ordinary` keeps the per-position path on both schedules; auto arms the cut
+only for a layer-major prompt chunk on the full resident path whose
+per-position status stride holds the entry's sixteen words. So
+`DAFLASH_QSA_KERNEL` keeps its meaning: the online variant's six words per
+position leave auto on the per-position path. The token-chunk schedule keeps
+the per-position path it was qualified with.
+
+The entry reads the causal prefix directly, because below the selector's
+complete-pool bound the kept pools plus the incomplete tail *are* that prefix;
+that is why it needs no cell list. A chunk whose positions would cross the
+bound (`first + rows <= 2051`, last position 2050) keeps the per-position path
+for that chunk only, so a longer prompt still runs tiled chunks up to it. The
+dispatch line `gpu_qsa_prefill attention=tiled|per-position
+fallback=none|configured|no-entry|narrow-status` records the choice and the
+fallback reason once per session. Those two fallbacks keep the session
+running; a binding, launch or status-read failure retires it instead of
+retrying, and no chunk mixes the two attention paths.
+
+The cut is not bit-identical to either selected variant: it walks the online
+variant's ordered tile, peak, rescale and divide chain over the same operands,
+so its qualification is the model gate rather than operator equality.
+
 `qfn_full_qsa_sm120` (ignored) takes `DAFLASH_QSA_OPERATOR_PACK` and the
 full cubin under a single SM120 lease. It checks same-operand operators
 on all twelve real weight sets, abandoned appends at pool/page boundaries,
@@ -353,8 +422,20 @@ cooperatively, but the sum follows the existing block/lane order. The
 image also carries the ordered entries, including the existing Q5_0
 warp path. Ordered projection remains the default.
 
-For `DAFLASH_EXPERT_PROJECTION=prepared`, build `expert_prepared.cu` with
-those same flags and pass the resulting image as `DAFLASH_EXPERT_CUBIN`.
+For `DAFLASH_EXPERT_PROJECTION=prepared`, build the normal SM120 release
+image with the long-prefill IMMA entry and pass it as `DAFLASH_EXPERT_CUBIN`:
+
+```sh
+nvcc --cubin --gpu-architecture=sm_120 --std=c++17 \
+  --fmad=false --ftz=false --prec-div=true --prec-sqrt=true -Xptxas=-v,-Werror \
+  -DDAFLASH_PREFILL_IMMA_WITNESS src/backends/cuda/expert_prepared.cu -o experts.cubin
+```
+
+Long layer-major windows use the entry when present; only word-aligned
+IQ4_XS gate/up descriptors with 4–32 prepared Q8_K rows take the tensor-core
+path. No switch is needed with the release image. To select stock, point
+`DAFLASH_EXPERT_CUBIN` to the original stock image or build a stock-only image
+with the same recipe without `-DDAFLASH_PREFILL_IMMA_WITNESS`.
 This mode encodes each activation representation once for routed and shared
 gate/up, using the CPU encoder. The two prepared projections complete before
 host SiLU and down encoding. Both resident and newly admitted rows use the
@@ -439,7 +520,17 @@ key once. Each card opens two bounded windows instead of the stock 384 MiB
 workspace (at most 5,632 prepared slots and 96 MiB of write-combined staging
 each), and no stock batch is allocated in that session. A key belongs to one
 card, its slots keep their original `(row, rank)` order, and a key wider than
-one 32-slot subgroup keeps one device range across all of its subgroups. The
+one 32-slot subgroup keeps one device range across all of its subgroups. Each
+window binds the complete stock prefill pair first, so a partial stock
+`gate_prefill_v1`/`down_prefill_v1` pair is refused even on an image that also
+carries the candidate entry. Only after that pair binds may a long window
+replace its gate with the image's `daflash_expert_prepared_gate_prefill_imma_v1`,
+by one optional lookup; the down entry, its rows per block and both windows'
+workspaces are the stock ones, and the stock grouped wave keeps its gate whether
+or not the image advertises the IMMA entry. An original image lacks that
+entry and keeps both stock entries; running the original image is
+also the escape from the candidate gate. Each window records its choice once, so
+a long session prints four records and no other path prints any. The
 schedule issues window `w+1` on the other window before it collects window `w`,
 so the next window's weight DMA and gate wave overlap the current window's
 down compute; the down launch and its collection are separate calls, so both
@@ -453,11 +544,70 @@ Off-by-default
 three scoped CPU helpers that own disjoint spans and see no context, arena or
 lane; the owner thread still issues every enqueue, and the pieces are drained
 and the helpers joined before the call returns, error or not. Unset or `0` is the
-serial owner pack; any other value refuses the session. Reports:
+serial owner pack; any other value refuses the session.
+
+The standalone long-prefill eval admits both expert cards as an unpublished
+pair. Window pins (including partial allocations) and arena backing stay
+owned through context leave. `AdmissionFault::Clean` releases unused pins
+before retiring either context. `AdmissionFault::Unknown` withholds the pair
+and retains it until process exit; the eval returns an error without fallback.
+This transaction does not change configured prefill-for-decode or cover errors
+at the later prompt-to-decode promotion boundary.
+
+For the isolated eval long-prefill route, `DAFLASH_R19_S_PAR_PREP=1` lets
+the owner and two scoped helpers prepare down inputs for waves of at least
+96 jobs. They read settled gate/up rows and fill disjoint staging strides
+without changing padding. The owner joins both helpers before submitting
+the down wave or returning an error. Unset or `0` keeps preparation serial;
+other values refuse the eval route. Configured prefill for decode does not
+read the setting and always prepares down inputs on the owner thread.
+
+Standalone layer-major eval accepts `DAFLASH_ROUTER_PREFILL_CUBIN` in place
+of the scalar `DAFLASH_ROUTER_CUBIN`. Build the optional image with
+`nvcc -arch=sm_120 -cubin -O3 --ftz=false src/backends/cuda/router_prefill_image.cu -o router_prefill_image.cubin`.
+The four-token tile reuses the original router weights and preserves each
+row's FMA and reduction order. CPU normalization, tie-breaking and shared
+gating are unchanged. This image selector is not used by decode.
+
+`DAFLASH_R19_D_DEVICE=down` is an experimental eval-only cut: device
+SiLU/Q8_0 follows the gate/up wave on its compute stream. Down descriptors
+occupy a disjoint staging range until the window settles. It reads back
+only the down rows and a per-wave status. `fold` also keeps down rows in
+bounded per-card layer storage and returns only the ordered combined rows.
+The fold uses the original rank order, including the shared expert last.
+Card one uploads no pointers into card zero: its settled rows transfer
+through one portable pinned relay, and the destination fold and final
+readback settle before reuse. An unconfirmed drain or relay quarantines
+the eval pair; no partial row is published. `0` or unset keeps stock
+preparation. A refusal does not switch to stock mid-layer. Configured
+prefill-for-decode never reads this selector.
+
+For the qualified 1035-token trial and canonical G1 v3 layer-major eval,
+build the expert image with CUDA 13.2 for SM120:
+
+```sh
+nvcc --cubin --gpu-architecture=sm_120 --fmad=false --ftz=false \
+  --prec-div=true --prec-sqrt=true -DDAFLASH_PREFILL_IMMA_WITNESS \
+  -DDAFLASH_R19_D_WIDE_EXP src/backends/cuda/expert_prepared.cu -o experts.cubin
+```
+
+The wide-exp flag affects only device down preparation: round FP64 `exp`
+to FP32 before continuing with FP32 SwiGLU and Q8_0. Do not substitute the
+no-flag image for this experiment: the ordinary CUDA `expf` arm changed
+Q8_0 bytes and failed the held-down row comparison. The wide-exp build
+matched the held stock operands and projected rows on the 1035-token
+fixture; this does not establish general GGML operator equivalence.
+
+Reports:
 
 ```text
+gpu_expert_prefill_gate mode=stock|imma
 gpu_prefill_pack card=<i> helpers=<n>
+gpu_prefill_down_prep card=<i> workers=<1|3>  # eval long prefill only
 gpu_prefill_long card=<i> windows=2 slots=<n> bytes=<n>
+gpu_router_prefill capacity=<n> token_tile=4
+gpu_prefill_device card=<i> mode=down|fold
+r19d_fold rows=<n> card0_slots=<n> card1_slots=<n> relay_download_ns=<n> upload_fold_readback_ns=<n>
 gpu_prefill_long layer=<l> keys=<n> unique_bytes=<n> windows=<n> subgroups=<n> requests=<n> overlapped=<n>
 ```
 

@@ -1,6 +1,6 @@
 # Internal speculative verifier
 
-**Contracts:** [decode](../../modules/decode/README.md) (DEC-01 to DEC-06). This page describes the implementation; the contracts above are the specification.
+**Contracts:** [decode](../../modules/decode/README.md) (DEC-01 to DEC-07). This page describes the implementation; the contracts above are the specification.
 
 **Contracts:** DEC-02 (target-row consumer), DEC-03, DEC-05 (candidate isolation), PRO-04 (window boundary).
 
@@ -17,4 +17,4 @@ The result is a count into the borrowed proposal list and at most one correction
 
 Run `CARGO_BUILD_JOBS=1 cargo test --offline --locked --lib decode::tests::`. The suite checks first-max and masking, independent upper bounds, malformed reached rows and uniforms, acceptance and residual cutoffs, and stop tokens on all three selection paths. The exact mass oracle enumerates 1,152 proposal/acceptance/residual combinations against a separate target ticket bag. The [reduced graph adapter](tests/cpu.rs) feeds real QFN CPU rows into greedy verification and compares with sequential target-only decisions without producing client output. It uses the existing synthetic mapped weights and cannot establish original-pack parity.
 
-Only the library test target registers `decode`; the decision implementation is an internal candidate, not live decoding. Ragged execution, backend placement and performance, runtime speculation, and atomic slot integration and rollback remain separate gates.
+Only the library test target registers `decode`; the decision implementation is an internal candidate, not live decoding. The [host drafter layer](drafter/README.md) uses checked proposal receipts and committed observations. The [host loop guard](loop_guard/README.md) detects committed repetition, proposes checked interventions, and applies drafter hygiene. The [host row allocator](row_allocator/README.md) forecasts capped causal row plans without dispatching them. None changes this verifier's decision rows. Ragged execution, backend placement and performance, runtime speculation, and atomic slot integration and rollback remain separate gates.

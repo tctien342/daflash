@@ -3,7 +3,10 @@
 //! The private context owns all device allocations and streams. A wave owns
 //! disjoint arena ranges and indexed staging until its down readback settles.
 //! The host retains the M12b SiLU and Q8 encoding between the two launches.
-use super::{CUcontext, CUdeviceptr, CUfunction, Driver, allocate, check, moe_ffn::*, scoped};
+use super::{
+    CUcontext, CUdeviceptr, CUfunction, Driver, PROJECTIONS, allocate, check, expert_mmvq,
+    moe_ffn::*, scoped,
+};
 use crate::manifest::DType;
 use std::{ffi::c_void, ptr};
 
@@ -41,15 +44,24 @@ fn prefill_descriptor_bands_preserve_offsets() {
 struct Layout {
     ranks: usize,
     weights: usize,
+    device_down: bool,
 }
 impl Layout {
+    fn down_start(self) -> usize {
+        if self.device_down { 2 * self.ranks } else { 0 }
+    }
+
     fn input(self) -> usize {
-        self.ranks * 2 * size_of::<Descriptor>()
+        self.ranks * (2 + usize::from(self.device_down)) * size_of::<Descriptor>()
     }
     fn output(self) -> usize {
         self.input() + self.ranks * INPUT_STRIDE
     }
     fn bytes(self) -> usize {
+        self.output() + self.ranks * DOWN_ROW + usize::from(self.device_down) * size_of::<u32>()
+    }
+
+    fn status(self) -> usize {
         self.output() + self.ranks * DOWN_ROW
     }
 }
@@ -101,6 +113,175 @@ fn prefill_cold_continuations_wait_for_the_first_upload() {
         Batch::groups(true, &jobs),
         vec![(0, 32, true), (32, 32, true), (64, 3, true), (67, 3, false)]
     );
+}
+
+/// All slices are from one settled gate wave. Each worker fills only its
+/// own complete input strides; the scope joins before the caller can submit DMA.
+fn prepare_down_rows(
+    gate: &[f32],
+    input: &mut [u8],
+    jobs: &[Job<'_>],
+    workers: usize,
+) -> Result<(), String> {
+    fn fill(gate: &[f32], input: &mut [u8], jobs: &[Job<'_>]) -> Result<(), String> {
+        for ((pair, slot), job) in gate
+            .chunks_exact(2 * HIDDEN)
+            .zip(input.chunks_exact_mut(INPUT_STRIDE))
+            .zip(jobs)
+        {
+            let q8 = (job.prepare)(job.down_dtype, &pair[..HIDDEN], &pair[HIDDEN..])?;
+            if q8.len() != DOWN_INPUT {
+                return Err("invalid expert down extent".into());
+            }
+            slot[..DOWN_INPUT].copy_from_slice(&q8);
+        }
+        Ok(())
+    }
+    debug_assert_eq!(gate.len(), jobs.len() * 2 * HIDDEN);
+    debug_assert_eq!(input.len(), jobs.len() * INPUT_STRIDE);
+    if workers <= 1 || jobs.len() < workers * 32 {
+        return fill(gate, input, jobs);
+    }
+    let rows = jobs.len().div_ceil(workers);
+    let mut shards = gate
+        .chunks(rows * 2 * HIDDEN)
+        .zip(input.chunks_mut(rows * INPUT_STRIDE))
+        .zip(jobs.chunks(rows));
+    let ((gate, input), jobs) = shards.next().expect("nonempty wave");
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = shards
+            .map(|((g, i), j)| scope.spawn(move || fill(g, i, j)))
+            .collect();
+        let mut result = fill(gate, input, jobs);
+        for helper in helpers {
+            let status = helper
+                .join()
+                .unwrap_or_else(|_| Err("expert down prep helper panicked".into()));
+            if result.is_ok() {
+                result = status;
+            }
+        }
+        result
+    })
+}
+
+#[cfg(test)]
+mod down_prep_tests {
+    use super::*;
+    use std::{
+        sync::{Condvar, Mutex},
+        time::Duration,
+    };
+
+    const PAD: u8 = 0xa5;
+
+    fn wave(rows: usize) -> (Vec<f32>, Vec<Job<'static>>) {
+        fn prepare(dtype: DType, gate: &[f32], up: &[f32]) -> Result<Vec<u8>, String> {
+            let tag = match dtype {
+                DType::Q2_0 => 1u8,
+                DType::IQ4NL => 2,
+                DType::Q5_0 => 3,
+                DType::Q8_0 => 4,
+                _ => unreachable!(),
+            };
+            Ok((0..DOWN_INPUT)
+                .map(|i| {
+                    (gate[i % HIDDEN] as u8)
+                        .wrapping_add((up[i % HIDDEN] as u8).rotate_left(3))
+                        .wrapping_add(tag)
+                })
+                .collect())
+        }
+        let jobs = (0..rows)
+            .map(|row| Job {
+                gate: 0,
+                up: 0,
+                down: 0,
+                gate_kind: 0,
+                down_kind: 0,
+                down_dtype: [DType::Q2_0, DType::IQ4NL, DType::Q5_0, DType::Q8_0][row % 4],
+                input: &[],
+                prepare,
+                cold: None,
+            })
+            .collect();
+        let gate = (0..rows * 2 * HIDDEN)
+            .map(|i| ((i * 17 + i / HIDDEN) % 251) as f32)
+            .collect();
+        (gate, jobs)
+    }
+
+    #[test]
+    fn matches_serial_bytes_including_padding_and_uneven_tail() {
+        for rows in [95, 96, 101] {
+            let (gate, jobs) = wave(rows);
+            let mut serial = vec![PAD; rows * INPUT_STRIDE];
+            let mut parallel = serial.clone();
+            prepare_down_rows(&gate, &mut serial, &jobs, 1).unwrap();
+            prepare_down_rows(&gate, &mut parallel, &jobs, 3).unwrap();
+            assert_eq!(serial, parallel);
+            for (i, (slot, job)) in parallel.chunks_exact(INPUT_STRIDE).zip(jobs).enumerate() {
+                let start = i * 2 * HIDDEN;
+                let expected = (job.prepare)(
+                    job.down_dtype,
+                    &gate[start..start + HIDDEN],
+                    &gate[start + HIDDEN..start + 2 * HIDDEN],
+                )
+                .unwrap();
+                assert_eq!(slot[..DOWN_INPUT], expected);
+                assert!(slot[DOWN_INPUT..].iter().all(|&byte| byte == PAD));
+            }
+        }
+    }
+
+    #[test]
+    fn fault_joins_the_active_peer_through_its_tail() {
+        static PEER: (Mutex<u8>, Condvar) = (Mutex::new(0), Condvar::new());
+        fn advance_to(step: u8) {
+            *PEER.0.lock().unwrap() = step;
+            PEER.1.notify_all();
+        }
+        fn wait_for(step: u8) {
+            let (guard, _) = PEER
+                .1
+                .wait_timeout_while(PEER.0.lock().unwrap(), Duration::from_secs(5), |n| {
+                    *n < step
+                })
+                .unwrap();
+            assert!(*guard >= step, "peer did not reach step {step}");
+        }
+
+        let (gate, mut jobs) = wave(101);
+        jobs[34].prepare = |_, _, _| {
+            wait_for(1); // The other helper is in its first callback.
+            let error = Err("fixture failed".into());
+            advance_to(2);
+            error
+        };
+        jobs[68].prepare = |_, _, _| {
+            advance_to(1);
+            wait_for(2);
+            Ok(vec![0x5a; DOWN_INPUT])
+        };
+        jobs[100].prepare = |_, _, _| Ok(vec![0x5b; DOWN_INPUT]);
+        let mut input = vec![PAD; jobs.len() * INPUT_STRIDE];
+        assert_eq!(
+            prepare_down_rows(&gate, &mut input, &jobs, 3).unwrap_err(),
+            "fixture failed",
+        );
+        assert_eq!(
+            input[34 * INPUT_STRIDE..35 * INPUT_STRIDE],
+            [PAD; INPUT_STRIDE]
+        );
+        assert_eq!(
+            input[68 * INPUT_STRIDE..68 * INPUT_STRIDE + DOWN_INPUT],
+            [0x5a; DOWN_INPUT]
+        );
+        assert_eq!(
+            input[100 * INPUT_STRIDE..100 * INPUT_STRIDE + DOWN_INPUT],
+            [0x5b; DOWN_INPUT]
+        );
+    }
 }
 
 struct Upload<'a> {
@@ -441,7 +622,13 @@ fn promotion_waits_for_a_settled_workspace() {
     }
 }
 
+struct DeviceDown {
+    prepare: CUfunction,
+    status: CUdeviceptr,
+}
+
 pub(super) struct Batch {
+    device_down: Option<DeviceDown>,
     host: *mut u8,
     weights: *mut u8,
     descriptor: CUdeviceptr,
@@ -458,13 +645,14 @@ pub(super) struct Batch {
     grouped: bool,
     phase: Phase,
     down_pending: bool,
+    mmvq: Option<expert_mmvq::Decode>,
 }
 
 /// One batch entry, or `None` when the image does not advertise it.
 ///
 /// The caller's current context owns `module`, so a lookup cannot outlive it;
 /// a failed lookup changes no context state.
-fn entry(
+pub(super) fn entry(
     driver: &Driver,
     module: super::CUmodule,
     name: &std::ffi::CStr,
@@ -500,6 +688,30 @@ fn pair(
     }
 }
 
+/// The grouped prefill entries every image serves: the gate the stock grouped
+/// wave and the original image keep, the candidate image's IMMA twin, and the
+/// down entry both gates read their packed triples through.
+const GATE_PREFILL: &std::ffi::CStr = c"daflash_expert_prepared_gate_prefill_v1";
+const GATE_PREFILL_IMMA: &std::ffi::CStr = c"daflash_expert_prepared_gate_prefill_imma_v1";
+const DOWN_PREFILL: &std::ffi::CStr = c"daflash_expert_prepared_down_prefill_v1";
+
+/// The gate entry a long window launches instead of the stock one it already
+/// bound: the candidate image's IMMA entry, when the image advertises it. The
+/// stock grouped wave and an original image, which carries neither candidate
+/// symbol, keep the stock entry they bound.
+fn window_gate(long_window: bool, candidate: Option<CUfunction>) -> Option<CUfunction> {
+    if long_window { candidate } else { None }
+}
+
+#[test]
+fn only_a_long_window_takes_the_candidate_gate() {
+    let candidate = ptr::dangling_mut::<c_void>();
+    assert_eq!(window_gate(true, Some(candidate)), Some(candidate));
+    assert_eq!(window_gate(true, None), None);
+    assert_eq!(window_gate(false, Some(candidate)), None);
+    assert_eq!(window_gate(false, None), None);
+}
+
 /// The stock decode entries and their rows per block: v2 whenever the image
 /// carries both of its symbols, else the original v1 pair, else neither.
 fn decode_entries(
@@ -523,6 +735,31 @@ fn decode_entries(
     }
 }
 
+/// Pins allocated during an unpublished window admission. When the two
+/// allocations succeed, Batch takes them; an incomplete pair stays here.
+#[derive(Default)]
+pub(super) struct AdmissionPins {
+    host: *mut c_void,
+    weights: *mut c_void,
+}
+
+impl AdmissionPins {
+    /// SAFETY: these pins have never been submitted and this context owns them.
+    pub(super) unsafe fn release(&mut self, driver: &Driver) -> Result<(), String> {
+        let mut result = Ok(());
+        for pin in [&mut self.weights, &mut self.host] {
+            if !pin.is_null() {
+                result = result.and(check(
+                    unsafe { (driver.mem_free_host)(*pin) },
+                    "free partial prefill pin",
+                ));
+                *pin = ptr::null_mut();
+            }
+        }
+        result
+    }
+}
+
 impl Batch {
     /// SAFETY: the current private context owns `module` and every object
     /// created here. An allocation failure retires it without publishing a wave.
@@ -535,7 +772,7 @@ impl Batch {
             return Err("invalid expert prefill workspace width".into());
         }
         // SAFETY: the caller's context owns `module`; a failure retires it.
-        unsafe { Self::sized(driver, module, prefill_width, None) }
+        unsafe { Self::sized(driver, module, prefill_width, None, None) }
     }
 
     /// One bounded window of the opt-in long prefill: the same image, streams and
@@ -545,7 +782,8 @@ impl Batch {
     /// A window is a whole wave, so `slots` bounds the descriptors it stages and
     /// `weights` the packed triples it may fill at once; both are fixed here, and
     /// `prefill_limits` reports them to the caller that budgets the window. Only
-    /// an image carrying both grouped prefill entries can open one.
+    /// an image carrying both grouped prefill entries can open one, and it is the
+    /// one wave that may take the candidate image's IMMA gate entry.
     ///
     /// SAFETY: as for `open`, and `slots` is at least one descriptor's worth.
     pub(super) unsafe fn open_window(
@@ -553,6 +791,8 @@ impl Batch {
         module: super::CUmodule,
         slots: usize,
         weights: usize,
+        admission_pins: Option<&mut AdmissionPins>,
+        device_down: bool,
     ) -> Result<Option<Self>, String> {
         if slots < PREFILL_DESCRIPTORS || weights == 0 {
             return Err("invalid expert prefill window".into());
@@ -566,13 +806,16 @@ impl Batch {
                 Some(Layout {
                     ranks: slots,
                     weights,
+                    device_down,
                 }),
+                admission_pins,
             )
         }
     }
 
     /// The shared body of `open` and `open_window`: `window` replaces the layout
-    /// `prefill_width` would derive, and nothing else differs.
+    /// `prefill_width` would derive and marks the wave as the long one, whose gate
+    /// entry `window_gate` then picks; nothing else differs.
     ///
     /// SAFETY: the current private context owns `module` and every object
     /// created here. An allocation failure retires it without publishing a wave.
@@ -581,19 +824,15 @@ impl Batch {
         module: super::CUmodule,
         prefill_width: Option<usize>,
         window: Option<Layout>,
+        admission_pins: Option<&mut AdmissionPins>,
     ) -> Result<Option<Self>, String> {
+        let long_window = window.is_some();
         let grouped = if prefill_width.is_some() {
-            pair(
-                driver,
-                module,
-                c"daflash_expert_prepared_gate_prefill_v1",
-                c"daflash_expert_prepared_down_prefill_v1",
-            )?
-            .map(|(gate, down)| (gate, down, 16))
+            pair(driver, module, GATE_PREFILL, DOWN_PREFILL)?.map(|(gate, down)| (gate, down, 16))
         } else {
             None
         };
-        let (gate, down, rows_per_block) = match grouped {
+        let (mut gate, down, rows_per_block) = match grouped {
             Some(entries) => entries,
             None => match decode_entries(driver, module)? {
                 Some(entries) => entries,
@@ -609,13 +848,28 @@ impl Batch {
                 Some(width) => Layout {
                     ranks: RANKS * width.max(PREFILL_ACTIVATIONS),
                     weights: PREFILL_WEIGHTS,
+                    device_down: false,
                 },
                 None => Layout {
                     ranks: RANKS,
                     weights: WEIGHTS,
+                    device_down: false,
                 },
             },
         };
+        // The stock pair above is complete, so a partial one is refused even on an
+        // image that also carries the candidate entry, and only its gate can be
+        // replaced. One lookup, and only the long window makes it: the down
+        // entry, rows per block and workspace stay the stock ones, so one record
+        // per window is the whole trace of the choice.
+        if long_window {
+            let candidate = window_gate(long_window, entry(driver, module, GATE_PREFILL_IMMA)?);
+            println!(
+                "gpu_expert_prefill_gate mode={}",
+                if candidate.is_some() { "imma" } else { "stock" }
+            );
+            gate = candidate.unwrap_or(gate);
+        }
         let (mut compute, mut upload, mut weights_ready, mut down_ready) = (
             ptr::null_mut(),
             ptr::null_mut(),
@@ -649,41 +903,58 @@ impl Batch {
                 allocate(driver, layout.ranks * DOWN_ROW)?,
             )
         };
-        let mut host = ptr::null_mut();
-        // SAFETY: the output is a local pointer. Allocate last so setup failures
-        // never leave a successful pin owner outside the backend.
-        check(
-            unsafe { (driver.mem_host_alloc)(&mut host, layout.bytes(), 0) },
-            "expert pinned workspace",
-        )?;
-        if host.is_null() {
-            return Err("null expert pinned workspace".into());
-        }
-        let mut weights = ptr::null_mut();
-        // SAFETY: this separate allocation is only written by the CPU and read
-        // by DMA. If setup fails, no wave has used the first allocation.
-        let weight_alloc = check(
-            unsafe { (driver.mem_host_alloc)(&mut weights, layout.weights, WRITE_COMBINED) },
-            "expert write-combined weight staging",
-        );
-        if weight_alloc.is_err() || weights.is_null() {
-            let error = weight_alloc
-                .err()
-                .unwrap_or_else(|| "null expert weight staging".into());
-            if let Err(cleanup) = check(
-                unsafe { (driver.mem_free_host)(host) },
-                "free partial expert staging",
-            ) {
-                return Err(format!("{error}; {cleanup}"));
+        let device_down = if layout.device_down {
+            // SAFETY: the current context owns this module and fixed status word.
+            let prepare = entry(driver, module, c"daflash_expert_down_q8_prefill_v1")?
+                .ok_or("expert image is missing device down preparation")?;
+            let status = unsafe { allocate(driver, size_of::<u32>()) }?;
+            Some(DeviceDown { prepare, status })
+        } else {
+            None
+        };
+        let mut local = AdmissionPins::default();
+        let (retained, pins) = match admission_pins {
+            Some(owner) => (true, owner),
+            None => (false, &mut local),
+        };
+        // SAFETY: the out-pointers belong to the selected owner. The eval
+        // admission pair keeps even a partial allocation until verified leave.
+        let pin_result = unsafe {
+            check(
+                (driver.mem_host_alloc)(&mut pins.host, layout.bytes(), 0),
+                "expert pinned workspace",
+            )
+            .and_then(|()| {
+                if pins.host.is_null() {
+                    return Err("null expert pinned workspace".into());
+                }
+                check(
+                    (driver.mem_host_alloc)(&mut pins.weights, layout.weights, WRITE_COMBINED),
+                    "expert write-combined weight staging",
+                )?;
+                if pins.weights.is_null() {
+                    return Err("null expert weight staging".into());
+                }
+                Ok(())
+            })
+        };
+        if let Err(error) = pin_result {
+            if !retained {
+                // SAFETY: no wave has been submitted on the legacy path either.
+                if let Err(cleanup) = unsafe { pins.release(driver) } {
+                    return Err(format!("{error}; {cleanup}"));
+                }
             }
             return Err(error);
         }
+        let AdmissionPins { host, weights } = std::mem::take(pins);
         // SAFETY: initialize padding covered by the coalesced transfers once.
         unsafe {
             ptr::write_bytes(host.cast::<u8>(), 0, layout.bytes());
             ptr::write_bytes(weights.cast::<u8>(), 0, layout.weights);
         }
         Ok(Some(Self {
+            device_down,
             host: host.cast(),
             weights: weights.cast(),
             descriptor,
@@ -700,6 +971,7 @@ impl Batch {
             grouped: grouped.is_some(),
             phase: Phase::Idle,
             down_pending: false,
+            mmvq: None,
         }))
     }
 
@@ -731,6 +1003,26 @@ impl Batch {
     }
 
     /// Whether this workspace was opened with the wide grouped layout.
+    /// SAFETY: this idle scalar workspace, modules and scratch share the
+    /// current owner and have not issued any decode work.
+    pub(super) unsafe fn enable_mmvq(
+        &mut self,
+        driver: &Driver,
+        dir: &std::path::Path,
+    ) -> Result<(), String> {
+        if self.grouped
+            || self.layout.ranks != RANKS
+            || self.phase != Phase::Idle
+            || self.device_down.is_some()
+            || self.mmvq.is_some()
+        {
+            return Err("MMVQ requires a fresh scalar decode workspace".into());
+        }
+        // SAFETY: checked fresh workspace; the backend owns context retirement.
+        self.mmvq = Some(unsafe { expert_mmvq::Decode::open(driver, dir)? });
+        Ok(())
+    }
+
     pub(super) fn grouped(&self) -> bool {
         self.grouped
     }
@@ -741,7 +1033,7 @@ impl Batch {
         // readback regions as the pinned workspace, so one layout sizes both.
         (
             self.layout.bytes() + self.layout.weights,
-            self.layout.bytes(),
+            self.layout.bytes() + self.mmvq.as_ref().map_or(0, expert_mmvq::Decode::bytes),
         )
     }
 
@@ -795,6 +1087,13 @@ impl Batch {
             (self.output, "free expert readback workspace"),
         ] {
             failure = failure.and(check(unsafe { (driver.mem_free)(span) }, operation));
+        }
+        if let Some(prep) = self.device_down {
+            // SAFETY: the same fence settled the prepare/status readers.
+            failure = failure.and(check(
+                unsafe { (driver.mem_free)(prep.status) },
+                "free expert down status",
+            ));
         }
         for (event, operation) in [
             (self.weights_ready, "destroy expert upload event"),
@@ -864,6 +1163,32 @@ impl Batch {
             },
             "expert async upload",
         )
+    }
+
+    /// SAFETY: the existing wave owns weights, prepared operands and output.
+    unsafe fn project_rows(
+        &self,
+        driver: &Driver,
+        down: bool,
+        first: usize,
+        rows: &[Descriptor],
+    ) -> Result<(), String> {
+        if let Some(mmvq) = &self.mmvq {
+            for row in rows {
+                let dtype = PROJECTIONS[row.kind as usize].dtype;
+                let project = mmvq.project(dtype, down)?;
+                // SAFETY: checked by admission and staged in this wave's stream order.
+                unsafe { project.enqueue(driver, self.compute, row.plane, row.input, row.output)? };
+            }
+            return Ok(());
+        }
+        let (entry, n) = if down {
+            (self.down, WIDTH)
+        } else {
+            (self.gate, HIDDEN)
+        };
+        // SAFETY: the stock descriptor ranges are unchanged.
+        unsafe { self.rows(driver, entry, (n / self.rows_per_block) as u32, first, rows) }
     }
 
     /// SAFETY: all array extents and device pointers in the launch are checked
@@ -993,10 +1318,23 @@ impl Batch {
         &mut self,
         driver: &Driver,
         jobs: &[Job<'a>],
+        raw: Option<&[f32]>,
     ) -> Result<GatePlan<'a>, String> {
         if self.phase != Phase::Idle || jobs.is_empty() || jobs.len() > self.layout.ranks {
             return Err("invalid expert gate wave".into());
         }
+        let raw = if let Some(mmvq) = &self.mmvq {
+            let raw = raw
+                .filter(|x| x.len() == WIDTH && x.iter().all(|v| v.is_finite()))
+                .ok_or("MMVQ wave needs the finite F32 decode input")?;
+            for job in jobs {
+                mmvq.project(PROJECTIONS[job.gate_kind].dtype, false)?;
+                mmvq.project(job.down_dtype, true)?;
+            }
+            Some(raw)
+        } else {
+            None
+        };
         let mut hit = Vec::with_capacity(2 * jobs.len());
         let mut cold = Vec::with_capacity(2 * jobs.len());
         let mut uploads = Vec::new();
@@ -1030,16 +1368,21 @@ impl Batch {
                 });
                 offset = end;
             }
-            if job.input.len() > INPUT_STRIDE {
-                return Err("expert gate exceeds staging stride".into());
+            if raw.is_none() {
+                if job.input.len() > INPUT_STRIDE {
+                    return Err("expert gate exceeds staging stride".into());
+                }
+                let offset = i * INPUT_STRIDE;
+                // SAFETY: each index owns one disjoint fixed stride.
+                unsafe { self.stage(self.layout.input() + offset, job.input) };
             }
-            let offset = i * INPUT_STRIDE;
-            // SAFETY: each index owns one disjoint fixed stride.
-            unsafe { self.stage(self.layout.input() + offset, job.input) };
         }
         for (i, count, group_cold) in Self::groups(self.grouped, jobs) {
             let job = &jobs[i];
-            let input = self.input + (i * INPUT_STRIDE) as u64;
+            let input = self
+                .mmvq
+                .as_ref()
+                .map_or(self.input + (i * INPUT_STRIDE) as u64, |mmvq| mmvq.gate_y);
             let list = if group_cold { &mut cold } else { &mut hit };
             for (j, plane) in [job.gate, job.up].into_iter().enumerate() {
                 list.push(Descriptor {
@@ -1055,20 +1398,27 @@ impl Batch {
         // SAFETY: the hit launch and its inputs do not alias the fresh cold
         // ranges or their staging. Its descriptor region remains live.
         unsafe {
-            self.h2d(
-                driver,
-                self.input,
-                self.layout.input(),
-                jobs.len() * INPUT_STRIDE,
-                self.compute,
-            )?;
-            self.rows(
-                driver,
-                self.gate,
-                (HIDDEN / self.rows_per_block) as u32,
-                0,
-                &hit,
-            )?;
+            if let (Some(raw), Some(mmvq)) = (raw, &self.mmvq) {
+                let bytes = std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), WIDTH * 4);
+                self.stage(self.layout.input(), bytes);
+                self.h2d(
+                    driver,
+                    mmvq.raw,
+                    self.layout.input(),
+                    bytes.len(),
+                    self.compute,
+                )?;
+                mmvq.encode_gate(driver, self.compute)?;
+            } else {
+                self.h2d(
+                    driver,
+                    self.input,
+                    self.layout.input(),
+                    jobs.len() * INPUT_STRIDE,
+                    self.compute,
+                )?;
+            }
+            self.project_rows(driver, false, 0, &hit)?;
         }
         Ok(GatePlan {
             owner: self.weights.addr(),
@@ -1220,15 +1570,13 @@ impl Batch {
                     (driver.stream_wait_event)(self.compute, self.weights_ready, 0),
                     "expert cold dependency",
                 )?;
-                self.rows(
-                    driver,
-                    self.gate,
-                    (HIDDEN / self.rows_per_block) as u32,
-                    plan.hit_rows,
-                    &plan.cold,
-                )?;
+                self.project_rows(driver, false, plan.hit_rows, &plan.cold)?;
             }
-            self.readback(driver, 2 * plan.ranks * GATE_ROW)
+            if self.device_down.is_some() || self.mmvq.is_some() {
+                Ok(())
+            } else {
+                self.readback(driver, 2 * plan.ranks * GATE_ROW)
+            }
         }
     }
 
@@ -1240,47 +1588,65 @@ impl Batch {
         driver: &Driver,
         jobs: &[Job<'_>],
     ) -> Result<(), String> {
+        // SAFETY: the caller supplies the live gate wave on this context.
+        unsafe { self.submit_down_with_prep(driver, jobs, 1) }
+    }
+
+    /// SAFETY: identical to `submit_down`; helpers only borrow settled host spans.
+    pub(super) unsafe fn submit_down_with_prep(
+        &mut self,
+        driver: &Driver,
+        jobs: &[Job<'_>],
+        workers: usize,
+    ) -> Result<(), String> {
         if self.phase != Phase::Gate(jobs.len()) {
             return Err("expert down wave does not match gate".into());
         }
-        // SAFETY: the stream and its context are live and owned by this card.
-        check(
-            unsafe { (driver.stream_sync)(self.compute) },
-            "expert gate completion",
-        )?;
-        let mut rows = Vec::with_capacity(jobs.len());
-        for (i, job) in jobs.iter().enumerate() {
-            // SAFETY: both gate/up outputs are settled and aligned at HOST_OUTPUT.
-            let pair = unsafe { self.row(i * 2 * GATE_ROW, 2 * HIDDEN) };
-            let q8 = (job.prepare)(job.down_dtype, &pair[..HIDDEN], &pair[HIDDEN..])?;
-            if q8.len() != DOWN_INPUT {
-                return Err("invalid expert down extent".into());
-            }
-            let offset = i * INPUT_STRIDE;
-            // SAFETY: this previous input reader finished at the gate fence above.
-            unsafe { self.stage(self.layout.input() + offset, &q8) };
+        if self.device_down.is_some() {
+            // SAFETY: the same stream orders gate readers before its input is
+            // replaced. Down gets disjoint host and device descriptor spans.
+            return unsafe { self.submit_device_down(driver, jobs, None) };
         }
-        for (i, count, _) in Self::groups(self.grouped, jobs) {
-            let job = &jobs[i];
-            rows.push(Descriptor {
-                plane: job.down,
-                input: self.input + (i * INPUT_STRIDE) as u64,
-                output: self.output + (i * DOWN_ROW) as u64,
-                kind: job.down_kind as u32,
-                reserved: if self.grouped { count as u32 } else { 0 },
-            });
+        if let Some(mmvq) = &self.mmvq {
+            // SAFETY: gate/up are preceding commands on this same stream.
+            unsafe { mmvq.encode_down(driver, self.compute, self.output, jobs.len())? };
+        } else {
+            // SAFETY: the stream and its context are live and owned by this card.
+            check(
+                unsafe { (driver.stream_sync)(self.compute) },
+                "expert gate completion",
+            )?;
+            // SAFETY: the gate fence settled the gate/up readback and retired the
+            // previous input reader. Both initialized spans fit this wave's layout
+            // and are disjoint. No DMA uses them while the scoped CPU borrows live.
+            let (gate, input) = unsafe {
+                (
+                    self.row(0, jobs.len() * 2 * HIDDEN),
+                    std::slice::from_raw_parts_mut(
+                        self.host.add(self.layout.input()),
+                        jobs.len() * INPUT_STRIDE,
+                    ),
+                )
+            };
+            prepare_down_rows(gate, input, jobs, workers)?;
         }
+        let rows = self.down_rows(jobs, self.output, |i| match &self.mmvq {
+            Some(mmvq) => expert_mmvq::down_operand(mmvq.down_y, i),
+            None => self.input + (i * INPUT_STRIDE) as u64,
+        });
         self.phase = Phase::Down(jobs.len());
         // SAFETY: the next readers are ordered behind the fixed prepared bytes
         // and, on a pipelined wave, behind the second weight burst.
         unsafe {
-            self.h2d(
-                driver,
-                self.input,
-                self.layout.input(),
-                jobs.len() * INPUT_STRIDE,
-                self.compute,
-            )?;
+            if self.mmvq.is_none() {
+                self.h2d(
+                    driver,
+                    self.input,
+                    self.layout.input(),
+                    jobs.len() * INPUT_STRIDE,
+                    self.compute,
+                )?;
+            }
             if self.down_pending {
                 check(
                     (driver.stream_wait_event)(self.compute, self.down_ready, 0),
@@ -1288,14 +1654,113 @@ impl Batch {
                 )?;
                 self.down_pending = false;
             }
+            self.project_rows(driver, true, 0, &rows)?;
+            self.readback(driver, jobs.len() * DOWN_ROW)
+        }
+    }
+
+    fn down_rows(
+        &self,
+        jobs: &[Job<'_>],
+        output: CUdeviceptr,
+        input: impl Fn(usize) -> CUdeviceptr,
+    ) -> Vec<Descriptor> {
+        Self::groups(self.grouped, jobs)
+            .into_iter()
+            .map(|(i, count, _)| Descriptor {
+                plane: jobs[i].down,
+                input: input(i),
+                output: output + (i * DOWN_ROW) as u64,
+                kind: jobs[i].down_kind as u32,
+                reserved: if self.grouped { count as u32 } else { 0 },
+            })
+            .collect()
+    }
+
+    /// SAFETY: the window owns its module/context and a live gate wave.
+    /// If set, `layer_output` is a disjoint span that holds all of these
+    /// down rows through wave completion and the layer fold.
+    pub(super) unsafe fn submit_device_down(
+        &mut self,
+        driver: &Driver,
+        jobs: &[Job<'_>],
+        layer_output: Option<CUdeviceptr>,
+    ) -> Result<(), String> {
+        let prep = self.device_down.as_ref().ok_or("no device prepare entry")?;
+        if self.phase != Phase::Gate(jobs.len())
+            || self.down_pending
+            || !jobs.iter().all(|j| {
+                matches!(
+                    j.down_dtype,
+                    DType::IQ4NL | DType::Q2_0 | DType::Q5_0 | DType::Q8_0
+                )
+            })
+        {
+            return Err("device prepare requires a complete whole-weight Q8_0 gate wave".into());
+        }
+        let mut gate_up = self.output;
+        let mut input = self.input;
+        let mut slots = jobs.len() as u32;
+        let mut status = prep.status;
+        let entry = prep.prepare;
+        let mut args = [
+            ptr::from_mut(&mut gate_up).cast(),
+            ptr::from_mut(&mut input).cast(),
+            ptr::from_mut(&mut slots).cast(),
+            ptr::from_mut(&mut status).cast(),
+        ];
+        let rows = self.down_rows(jobs, layer_output.unwrap_or(self.output), |i| {
+            self.input + (i * INPUT_STRIDE) as u64
+        });
+        self.phase = Phase::Down(jobs.len());
+        // SAFETY: gate_up and input do not overlap. That input's prior gate
+        // readers and the output's later down writers share this compute
+        // stream. Down descriptors cannot clobber the gate staging.
+        unsafe {
+            // The pinned status word belongs solely to this wave until settle.
+            self.stage(self.layout.status(), &0u32.to_ne_bytes());
+            self.h2d(
+                driver,
+                status,
+                self.layout.status(),
+                size_of::<u32>(),
+                self.compute,
+            )?;
+            check(
+                (driver.launch_kernel)(
+                    entry,
+                    slots,
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    self.compute,
+                    args.as_mut_ptr(),
+                    ptr::null_mut(),
+                ),
+                "expert device Q8 down prepare",
+            )?;
             self.rows(
                 driver,
                 self.down,
                 (WIDTH / self.rows_per_block) as u32,
-                0,
+                self.layout.down_start(),
                 &rows,
             )?;
-            self.readback(driver, jobs.len() * DOWN_ROW)
+            if layer_output.is_none() {
+                self.readback(driver, jobs.len() * DOWN_ROW)?;
+            }
+            check(
+                (driver.memcpy_d_to_h_async)(
+                    self.host.add(self.layout.status()).cast(),
+                    status,
+                    size_of::<u32>(),
+                    self.compute,
+                ),
+                "expert device Q8 status readback",
+            )
         }
     }
 
@@ -1316,20 +1781,38 @@ impl Batch {
         driver: &Driver,
         n: usize,
     ) -> Result<Vec<Vec<f32>>, String> {
-        if self.phase != Phase::Down(n) {
-            return Err("expert readback does not match down wave".into());
-        }
-        // SAFETY: successful completion transfers reuse rights to the host.
-        check(
-            unsafe { (driver.stream_sync)(self.compute) },
-            "expert down completion",
-        )?;
-        self.phase = Phase::Idle;
+        // SAFETY: caller's finished wave read back all outputs on this stream.
+        unsafe { self.settle_down(driver, n) }?;
         Ok((0..n)
             .map(|i| {
                 // SAFETY: the completed readback initializes exactly these rows.
                 unsafe { self.row(i * DOWN_ROW, WIDTH) }.to_vec()
             })
             .collect())
+    }
+
+    /// SAFETY: this is the original compute stream; async transfers and all
+    /// writers against the workspace belong to the pending wave.
+    pub(super) unsafe fn settle_down(&mut self, driver: &Driver, n: usize) -> Result<(), String> {
+        if self.phase != Phase::Down(n) {
+            return Err("expert readback does not match down wave".into());
+        }
+        check(
+            unsafe { (driver.stream_sync)(self.compute) },
+            "expert down completion",
+        )?;
+        self.phase = Phase::Idle;
+        // SAFETY: status D2H, when selected, settled with the same wave.
+        if self.device_down.is_some()
+            && unsafe {
+                self.host
+                    .add(self.layout.status())
+                    .cast::<u32>()
+                    .read_unaligned()
+            } != 0
+        {
+            return Err("expert device Q8 rejected a nonfinite or unencodable row".into());
+        }
+        Ok(())
     }
 }
