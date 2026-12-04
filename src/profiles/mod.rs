@@ -1,5 +1,7 @@
 //! PRO-01/PRO-05/PRO-07: resolve context, lossless route and looped-adapter
-//! eligibility before slot admission.
+//! eligibility before slot admission. PRO-02/PRO-03 live in [`lora`].
+
+pub mod lora;
 
 use std::fmt;
 

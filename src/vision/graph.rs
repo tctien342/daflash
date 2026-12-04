@@ -546,6 +546,14 @@ fn merge_token(token: usize, px: usize) -> (usize, usize) {
     (x, y)
 }
 
+/// The learned positions of the merged token grid, in the encoder's token order:
+/// the bilinear `align_corners` resize followed by the 2x2 merge permutation.
+/// A device encoder uploads exactly this tensor instead of repeating the resize.
+pub(crate) fn merged_positions(position: &[f32], px: usize, py: usize) -> Vec<f32> {
+    let patches = position_patches(position, px, py);
+    merge(&patches, px, py)
+}
+
 /// Bilinear `align_corners` resize of the learned position grid to the patch
 /// grid, in the reference `[width, height, channels]` layout.
 fn position_patches(position: &[f32], px: usize, py: usize) -> Vec<f32> {

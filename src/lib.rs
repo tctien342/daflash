@@ -20,6 +20,13 @@ mod backends;
 #[path = "backends/cuda/mod.rs"]
 pub mod gpu_experts;
 
+// MOD-05 device route: the checked plan the two-card Qwen4 session reads before it
+// dispatches. Internal only, and its own file tree, so the variant table answers what a
+// pack may contain while this answers what the SM120 images can run.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "models/qwen4/mod.rs"]
+pub(crate) mod qwen4_plan;
+
 // Internal verifier fixture only; the release graph has no verification caller.
 #[cfg(test)]
 mod decode;
@@ -38,8 +45,5 @@ mod transport;
 // Live OPS-02 statistics; replay and logs remain test-only.
 mod telemetry;
 
-// Standalone disk-backed PLE fixture; no release caller.
-#[cfg(test)]
-mod cache {
-    pub(crate) mod ple_ranges;
-}
+// Cache, residency and checkpoint candidates.
+mod cache;

@@ -1,6 +1,6 @@
 # Adding a model family
 
-**MOD-04 · Open.** DaFlash starts with Qwen3.8-Flash-Next (QFN). The extension target is a second GGUF model family, including MoE models with different routing or state layouts. Qwen 4 can use the same path when a concrete model and reference are available. A development fixture establishes the extension boundary; a named model needs its own qualification before the API advertises it.
+**MOD-04 · Open.** DaFlash starts with Qwen3.8-Flash-Next (QFN). The extension target is a second GGUF model family, including MoE models with different routing or state layouts. Qwen4 shares QFN's `qwen4exp` GGUF architecture and is specified as a variant of that family in [Qwen4 support](qwen4.md) (MOD-05). A development fixture establishes the extension boundary; a named model needs its own qualification before the API advertises it.
 
 ## Family selection and ownership
 

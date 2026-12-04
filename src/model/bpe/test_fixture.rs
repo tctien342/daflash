@@ -23,6 +23,40 @@ pub(crate) fn text_chat_tokenizer() -> QfnTokenizer {
         roles[id as usize] = role as u8;
     }
     // Exercise the pinned branch under a synthetic assumption, not a template
-    // digest result. QfnTokenizer::from_metadata is unchanged.
-    from_parts(tokens, roles, vec!["a a".into(), "aa a".into()], true).unwrap()
+    // digest result.
+    from_parts(
+        tokens,
+        roles,
+        vec!["a a".into(), "aa a".into()],
+        false,
+        true,
+    )
+    .unwrap()
+}
+
+/// Build a Qwen4 renderer fixture with explicit IDs, including all 256 byte
+/// tokens and any merge operands/results the fixture uses. Gaps are UNUSED.
+/// Assumes a pinned template match rather than checking the digest.
+pub(in crate::model) fn qwen4_from_parts(
+    vocab: &[(u32, &str, u8)],
+    merges: &[&str],
+) -> Result<QfnTokenizer, String> {
+    let len = vocab
+        .iter()
+        .map(|&(id, _, _)| id as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut tokens = vec![String::new(); len];
+    let mut roles = vec![UNUSED as u8; len];
+    for &(id, spelling, role) in vocab {
+        tokens[id as usize] = spelling.into();
+        roles[id as usize] = role;
+    }
+    from_parts(
+        tokens,
+        roles,
+        merges.iter().copied().map(String::from).collect(),
+        true,
+        true,
+    )
 }

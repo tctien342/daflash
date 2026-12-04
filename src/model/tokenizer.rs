@@ -1,8 +1,10 @@
-//! MOD-01/02: tokenizer and chat-template descriptors for the pinned QFN target.
+//! MOD-01/02/05: tokenizer and chat-template descriptors for QFN and Qwen4.
 //!
 //! Checks the metadata shape and the token spellings and roles that the
 //! renderer and PLE lookup depend on. It does not build a merge table, render a
 //! template or read tensor payloads.
+
+use sha2::{Digest, Sha256};
 
 use crate::manifest::{Metadata, Value};
 
@@ -16,6 +18,8 @@ const BOS_KEY: &str = "tokenizer.ggml.bos_token_id";
 const PAD_KEY: &str = "tokenizer.ggml.padding_token_id";
 const EOS_KEY: &str = "tokenizer.ggml.eos_token_id";
 const ADD_BOS_KEY: &str = "tokenizer.ggml.add_bos_token";
+const ADD_EOS_KEY: &str = "tokenizer.ggml.add_eos_token";
+const CLEAN_SPACES_KEY: &str = "tokenizer.ggml.clean_spaces";
 
 /// Matches the tokenizer arrays and the token embedding/output tensor width.
 pub(super) const VOCAB_SIZE: usize = 248_320;
@@ -23,6 +27,13 @@ const MERGE_COUNT: usize = 247_587;
 
 const MODEL: &str = "gpt2";
 const PRE: &str = "qwen35";
+const QWEN4_PRE: &str = "qwen4";
+
+// SHA-256 of tokenizer.chat_template in split 1 of the pinned UD-Q4_K_XL pack.
+const QWEN4_TEMPLATE_SHA256: [u8; 32] = [
+    0x50, 0x38, 0x38, 0x41, 0xda, 0x44, 0xf2, 0x07, 0xc2, 0x96, 0x3a, 0x78, 0x51, 0x71, 0xaf, 0x04,
+    0x35, 0x76, 0xcd, 0x16, 0x0e, 0x90, 0x51, 0x40, 0x87, 0x85, 0x37, 0xcf, 0x72, 0xdd, 0x4e, 0x78,
+];
 
 pub(super) const EOS_ID: u64 = 248_046;
 pub(super) const BOS_ID: u64 = 248_044;
@@ -106,6 +117,17 @@ const PINNED_TOKENS: &[PinnedToken] = &[
     },
 ];
 
+// The Qwen4 renderer also names tool and audio markers, all CONTROL.
+const QWEN4_EXTRA_CONTROLS: &[(u64, &str)] = &[
+    (248_058, "<tool_call>"),
+    (248_059, "</tool_call>"),
+    (248_066, "<tool_response>"),
+    (248_067, "</tool_response>"),
+    (248_070, "<|audio_start|>"),
+    (248_071, "<|audio_end|>"),
+    (248_076, "<|audio_pad|>"),
+];
+
 /// Literal markers the renderer depends on. The template also uses tool
 /// markers; tool rendering is not part of this contract.
 const TEMPLATE_MARKERS: &[&str] = &[
@@ -124,17 +146,47 @@ pub(super) struct Tables<'a> {
     pub tokens: &'a [Value],
     pub types: &'a [Value],
     pub merges: &'a [Value],
+    pub qwen4: bool,
 }
 
 pub(super) fn validate(metadata: &Metadata) -> Result<(), String> {
-    checked_tables(metadata).map(|_| ())
-}
-
-/// Validate every tokenizer descriptor and return the arrays BPE consumes.
-pub(super) fn checked_tables<'a>(metadata: &'a Metadata) -> Result<Tables<'a>, String> {
     expect_text(metadata, MODEL_KEY, MODEL)?;
     expect_text(metadata, PRE_KEY, PRE)?;
+    check_tables(metadata, false).map(|_| ())
+}
 
+pub(super) fn validate_qwen4(metadata: &Metadata) -> Result<(), String> {
+    expect_text(metadata, MODEL_KEY, MODEL)?;
+    expect_text(metadata, PRE_KEY, QWEN4_PRE)?;
+    check_tables(metadata, true)?;
+    if !matches_qwen4_template(metadata) {
+        return Err(format!(
+            "tokenizer metadata {TEMPLATE_KEY}: expected the pinned Qwen4 template"
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn matches_qwen4_template(metadata: &Metadata) -> bool {
+    text(metadata, TEMPLATE_KEY).is_ok_and(|template| {
+        let digest: [u8; 32] = Sha256::digest(template.as_bytes()).into();
+        digest == QWEN4_TEMPLATE_SHA256
+    })
+}
+
+/// Check the tokenizer dialect and return the arrays BPE consumes.
+pub(super) fn checked_tables(metadata: &Metadata) -> Result<Tables<'_>, String> {
+    expect_text(metadata, MODEL_KEY, MODEL)?;
+    match text(metadata, PRE_KEY)? {
+        PRE => check_tables(metadata, false),
+        QWEN4_PRE => check_tables(metadata, true),
+        pre => Err(format!(
+            "tokenizer metadata {PRE_KEY}: expected {PRE:?} or {QWEN4_PRE:?}, got {pre:?}"
+        )),
+    }
+}
+
+fn check_tables(metadata: &Metadata, qwen4: bool) -> Result<Tables<'_>, String> {
     let tokens = expect_array(metadata, TOKENS_KEY)?;
     expect_len(TOKENS_KEY, tokens.len(), VOCAB_SIZE)?;
     for (id, token) in tokens.iter().enumerate() {
@@ -155,6 +207,11 @@ pub(super) fn checked_tables<'a>(metadata: &'a Metadata) -> Result<Tables<'a>, S
                 kind(role)
             ));
         }
+        if qwen4 && !matches!(role, Value::Int(NORMAL | CONTROL | UNUSED)) {
+            return Err(format!(
+                "tokenizer metadata {TYPES_KEY}[{id}]: expected NORMAL, CONTROL or UNUSED, got {role:?}"
+            ));
+        }
     }
 
     let merges = expect_array(metadata, MERGES_KEY)?;
@@ -168,45 +225,67 @@ pub(super) fn checked_tables<'a>(metadata: &'a Metadata) -> Result<Tables<'a>, S
         }
     }
 
-    expect_uint(metadata, BOS_KEY, BOS_ID)?;
+    if !qwen4 || metadata.contains_key(BOS_KEY) {
+        expect_uint(metadata, BOS_KEY, BOS_ID)?;
+    }
     expect_uint(metadata, PAD_KEY, PAD_ID)?;
     expect_uint(metadata, EOS_KEY, EOS_ID)?;
     expect_bool(metadata, ADD_BOS_KEY, false)?;
 
     for pinned in PINNED_TOKENS {
-        let id = find_token(tokens, pinned.text)?;
-        if id != pinned.id as usize {
-            return Err(format!(
-                "tokenizer metadata {TOKENS_KEY}: token {:?} is ID {id}, expected {}",
-                pinned.text, pinned.id
-            ));
-        }
-        let Value::Int(role) = &types[id] else {
-            return Err(format!(
-                "tokenizer metadata {TYPES_KEY}[{id}]: expected int"
-            ));
-        };
-        if *role != pinned.role {
-            return Err(format!(
-                "tokenizer metadata {TYPES_KEY}: ID {id} has role {role}, expected {}",
-                pinned.role
-            ));
-        }
+        // Qwen4 marks even <think> and </think> CONTROL.
+        let role = if qwen4 { CONTROL } else { pinned.role };
+        check_token(tokens, types, pinned.id, pinned.text, role)?;
     }
 
-    let template = text(metadata, TEMPLATE_KEY)?;
-    for marker in TEMPLATE_MARKERS {
-        if !template.contains(marker) {
-            return Err(format!(
-                "tokenizer metadata {TEMPLATE_KEY}: missing marker {marker:?}"
-            ));
+    if qwen4 {
+        expect_bool(metadata, ADD_EOS_KEY, false)?;
+        expect_bool(metadata, CLEAN_SPACES_KEY, false)?;
+        for &(id, spelling) in QWEN4_EXTRA_CONTROLS {
+            check_token(tokens, types, id, spelling, CONTROL)?;
+        }
+    } else {
+        let template = text(metadata, TEMPLATE_KEY)?;
+        for marker in TEMPLATE_MARKERS {
+            if !template.contains(marker) {
+                return Err(format!(
+                    "tokenizer metadata {TEMPLATE_KEY}: missing marker {marker:?}"
+                ));
+            }
         }
     }
     Ok(Tables {
         tokens,
         types,
         merges,
+        qwen4,
     })
+}
+
+fn check_token(
+    tokens: &[Value],
+    types: &[Value],
+    expected_id: u64,
+    spelling: &str,
+    expected_role: i64,
+) -> Result<(), String> {
+    let id = find_token(tokens, spelling)?;
+    if id != expected_id as usize {
+        return Err(format!(
+            "tokenizer metadata {TOKENS_KEY}: token {spelling:?} is ID {id}, expected {expected_id}"
+        ));
+    }
+    let Value::Int(role) = types[id] else {
+        return Err(format!(
+            "tokenizer metadata {TYPES_KEY}[{id}]: expected int"
+        ));
+    };
+    if role != expected_role {
+        return Err(format!(
+            "tokenizer metadata {TYPES_KEY}: ID {id} has role {role}, expected {expected_role}"
+        ));
+    }
+    Ok(())
 }
 
 fn text<'a>(metadata: &'a Metadata, key: &str) -> Result<&'a str, String> {
@@ -361,6 +440,36 @@ mod tests {
     #[test]
     fn accepts_pinned_tokenizer_descriptors() {
         validate(&sample()).unwrap();
+    }
+
+    #[test]
+    fn qwen4_checks_control_roles_and_separates_schema_from_raw_tables() {
+        let mut metadata = sample();
+        metadata.insert(PRE_KEY.into(), Value::Text(QWEN4_PRE.into()));
+        metadata.remove(BOS_KEY);
+        metadata.insert(ADD_EOS_KEY.into(), Value::Bool(false));
+        metadata.insert(CLEAN_SPACES_KEY.into(), Value::Bool(false));
+        for &(id, spelling) in QWEN4_EXTRA_CONTROLS {
+            array(&mut metadata, TOKENS_KEY)[id as usize] = Value::Text(spelling.into());
+            array(&mut metadata, TYPES_KEY)[id as usize] = Value::Int(CONTROL);
+        }
+        array(&mut metadata, TYPES_KEY)[248_068] = Value::Int(CONTROL);
+        array(&mut metadata, TYPES_KEY)[248_069] = Value::Int(CONTROL);
+        assert!(checked_tables(&metadata).is_ok_and(|tables| tables.qwen4));
+        assert!(
+            validate_qwen4(&metadata)
+                .unwrap_err()
+                .contains(TEMPLATE_KEY)
+        );
+        metadata.remove(TEMPLATE_KEY);
+        assert!(checked_tables(&metadata).is_ok());
+        assert!(validate(&metadata).unwrap_err().contains(PRE_KEY));
+
+        array(&mut metadata, TYPES_KEY)[248_068] = Value::Int(UNUSED);
+        let Err(error) = checked_tables(&metadata) else {
+            panic!("accepted an UNUSED Qwen4 think marker");
+        };
+        assert!(error.contains(TYPES_KEY) && error.contains("248068"));
     }
 
     #[test]

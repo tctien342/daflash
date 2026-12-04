@@ -164,6 +164,71 @@ Attention never materializes the score tensor of the whole tower. The reference
 16384-token cap; a verifier that compares whole tensors asks for the
 materialized form, which is only used at fixture sizes.
 
+## One-card CUDA candidate
+
+`device` is the candidate device encoder for the same graph. Nothing in the
+release path calls it: the CPU pool above stays the serving route. Derived
+material is under Basalt's MIT licence; see [NOTICE](NOTICE) and
+[LICENSE.basalt](LICENSE.basalt).
+
+The image is `src/backends/cuda/qwen4_vision.cu`, built outside Cargo with
+`nvcc --shared -Xcompiler -fPIC -O3 --gpu-architecture=sm_120 -o qwen4_vision.so
+src/backends/cuda/qwen4_vision.cu -lcublas`. `device.rs` loads it with `dlopen`,
+so no Cargo build, test or binary links CUDA or cuBLAS and the CPU tests need no
+toolkit. The image takes exactly one visible card and refuses any other count.
+
+`DeviceEncoder::open(image, projector, max_tokens)` reads the Qwen4 release
+through the checked GGUF index (`gguf::device_source`): the same header and
+range validation as the CPU loader, no panel packing, and its own identity —
+899,283,200 bytes, projection width 2,048 and the pinned layer-norm epsilon,
+where the QFN projector keeps 904,004,000 bytes and width 2,560. The image owns
+the weight plan: it names every slot in upload order and this side verifies
+dtype, element count, row width and byte span before each upload, so a
+plan/source mismatch fails at load instead of producing a wrong encode. The
+learned position grid stays on the host; the bilinear resize and the merge
+permutation are the CPU graph's own (`graph::merged_positions`) and are uploaded
+per encode, so the two paths cannot drift on positions.
+
+Weights and memory: an F16 matrix stays resident in its stored width and is
+widened exactly into one reusable `f32` scratch immediately before the product
+that reads it, on the same stream; norm and bias vectors stay `f32` because the
+file stores them that way. The arena is 1,312,538,624 bytes at the 1024-token
+cap — 847.5 MiB of F16 weights and 404.2 MiB of bounded workspace, which
+includes the one 81 MiB widen scratch — under a 1.5 GiB hard cap that refuses an
+over-cap plan before any allocation. Workspace is allocated for the open-time
+cap, so a smaller image uses less of it.
+
+Numerics: the configured ggml FP32 fallback, `ggml_vec_dot_f16_f32` — F16
+weights widened exactly, `f32` products and accumulation. Attention is
+materialized in a bounded 512-query tile with float Q/K/V, i.e. the pinned mtmd
+graph with flash attention off; there is no BF16 and no TF32 anywhere. The two
+patch convolutions run as two separate products and are added, so each keeps its
+own accumulation. The tanh GELU is the pinned CUDA unary kernel's
+(`ggml_cuda_op_gelu_single`), computed in `f32` with no narrowing and no clamps;
+the CPU path's F16 table form stays in `graph`, because that is what the CPU
+reference runs.
+
+`DeviceEncoder::encode` returns the same `graph::Output` shape: 2,048 values per
+image token in merge order, the device projection width (the crate's `PROJ_DIM`
+is the QFN CPU width of 2,560 and is not used here). The pinned projector
+declares no DeepStack layer and the shared loader refuses one, so the output is
+the merger embedding alone: one `main` chunk, no second branch.
+
+The candidate runner is `vision::device::runner::device_fixture_encodes`, an
+ignored test that reads `DAFLASH_VISION_SO`, `DAFLASH_VISION_MMPROJ`,
+`DAFLASH_VISION_RGB8`, `DAFLASH_VISION_WIDTH`, `DAFLASH_VISION_HEIGHT`,
+`DAFLASH_VISION_MIN_TOKENS`, `DAFLASH_VISION_MAX_TOKENS` and `DAFLASH_VISION_OUT`
+and writes `<prefix>.f32le` (token-major `f32`, `tokens` rows of `row_width`)
+plus `<prefix>.json`. The suffixes are appended, so a dotted candidate prefix
+keeps its own extension. The sidecar holds `tokens`, `row_width`, a `chunks`
+table (`name`/`offset`/`width`), the grid as pixel pair plus patch pair with
+`patch` and `merge`, `tokens_x`/`tokens_y`, the list of three measured encodes
+and the card identity. Its `vram` block carries `cudaMemGetInfo` readings
+sampled before the first allocation, while an encode's work is still queued,
+and at the lowest sampled point, beside the exact `arena_bytes`. The peak is
+that sampled minimum — one in-flight query inside each encode's reported time,
+not a continuous high-water mark.
+
 ## Errors
 
 `VisionError::Asset` (identity, metadata, tensor geometry), `Tensor` (operand

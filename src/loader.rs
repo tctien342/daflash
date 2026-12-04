@@ -13,7 +13,7 @@ pub use splits::validate_splits;
 mod generation;
 #[cfg(test)]
 pub(crate) mod ple_backing;
-#[cfg(test)]
+// Production PLE row reader (LOD-02). Only the trusted split-2 open is registered.
 pub(crate) mod ple_io;
 #[cfg(test)]
 mod ple_qa;

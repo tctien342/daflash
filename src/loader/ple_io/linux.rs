@@ -4,14 +4,14 @@ use std::{
     io,
     mem::MaybeUninit,
     os::{
-        fd::AsRawFd,
+        fd::{AsRawFd, RawFd},
         unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
 };
 
 use super::positional::DirectAlignment;
 
-pub(super) struct DirectFile {
+pub(crate) struct DirectFile {
     file: File,
     pub(super) alignment: DirectAlignment,
 }
@@ -37,7 +37,7 @@ pub(super) fn require_buffered(file: &File) -> io::Result<()> {
 }
 
 impl DirectFile {
-    pub(super) fn open_same_inode(retained: &File) -> io::Result<Option<Self>> {
+    pub(crate) fn open_same_inode(retained: &File) -> io::Result<Option<Self>> {
         let before = retained.metadata()?;
         let Some(alignment) = file_alignment(retained)? else {
             return Ok(None);
@@ -76,12 +76,28 @@ impl DirectFile {
         Ok(Some(Self { file, alignment }))
     }
 
-    pub(super) fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
+    pub(crate) fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<usize> {
         // A stale plan or unaligned caller must not reach the kernel.
         if !self.alignment.accepts(offset, dst) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         self.file.read_at(dst, offset)
+    }
+
+    pub(crate) fn fd(&self) -> RawFd {
+        self.file.as_raw_fd()
+    }
+
+    /// Buffer alignment this inode's direct I/O contract requires.
+    #[allow(dead_code)] // Read by the device scope's own direct lane.
+    pub(crate) fn memory_alignment(&self) -> usize {
+        self.alignment.memory()
+    }
+
+    /// File-offset and length alignment this inode's direct I/O contract requires.
+    #[allow(dead_code)] // Read by the device scope's own direct lane.
+    pub(crate) fn offset_alignment(&self) -> u64 {
+        self.alignment.offset_and_len()
     }
 }
 

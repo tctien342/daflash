@@ -23,7 +23,12 @@ use daflash::{
     model, pack,
 };
 
-#[path = "q5_plane.rs"]
+// The standalone target splices the same QFN core the library's `q5_plane`
+// includes, so it exercises identical production code. The library wrapper's
+// streamed upload stays out of this target: it reads the shard through the
+// crate-private O_DIRECT file, which `crate::loader` here names the external
+// library's module rather than the library's own.
+#[path = "q5_plane_core.rs"]
 mod q5_plane;
 
 // The test target compiles the real inventory path module instead of a fork of

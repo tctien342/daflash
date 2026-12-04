@@ -3,7 +3,7 @@ use crate::manifest::{Metadata, Value};
 
 pub(super) const LAYER_COUNT: usize = 48;
 pub(super) const PLE_LAYER: usize = 1;
-const FULL_ATTN_INTERVAL: usize = 4;
+pub(super) const FULL_ATTN_INTERVAL: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attention {

@@ -1,0 +1,24 @@
+Third-party notice: Basalt (Strata)
+
+src/backends/cuda/qwen4_vision.cu derives from the Basalt project's Qwen3-VL
+vision encoder at revision 84710728 ("ci: the builds no longer wait for lint,
+every job starts at once"), from these files of that revision:
+
+  src/vision/encoder_cuda.cu
+  src/vision/vision_kernels.cu
+  src/vision/vision_kernels.cuh
+
+Basalt is Copyright (c) 2026 Jesús Gulfo and licensed under the MIT License. A
+copy of that licence is in LICENSE.basalt next to this notice.
+
+What DaFlash took: the still-image graph order and tensor shapes of the tower,
+the kernel decomposition (im2col, embed finish, layer norm, fused-QKV epilogue,
+attention tile, bias/GELU epilogues, merger) and the launcher split.
+
+What DaFlash did not take and does not contain: Basalt's device arena and
+pinned weight image, its video group tap and second-tap patch path, its BF16
+weight conversion, its fused fp16 flash-attention kernel, and any weights,
+receipts or private harness. DaFlash's device image keeps F16 operands widened
+exactly to f32 with FP32 cuBLAS products, materializes attention in a bounded
+query tile with float Q/K/V, and mirrors the project's own CPU reference
+(src/vision/graph.rs) rather than Basalt's numerics.

@@ -1,4 +1,7 @@
-//! MOD-01: raw qwen35 byte-level BPE for the pinned QFN vocabulary.
+//! MOD-01/05: raw byte-level BPE with the qwen35 pre-tokenizer.
+//!
+//! Qwen4's whole-piece lookup is adapted from llama.cpp `src/llama-vocab.cpp`
+//! at 74e7f44650e264c311e777cd894e24f9847dc050 (#33626); see `bpe/LICENSE.ggml`.
 //!
 //! `encode` handles ordinary text only. It never recognizes a control or
 //! user-defined spelling and never inserts BOS or EOS; the renderer inserts
@@ -21,7 +24,7 @@ use crate::manifest::{Metadata, Value};
 #[cfg(test)]
 pub(super) mod test_fixture;
 
-use super::tokenizer::{NORMAL, UNUSED, checked_tables, is_reserved_role};
+use super::tokenizer::{NORMAL, UNUSED, checked_tables, is_reserved_role, matches_qwen4_template};
 
 #[derive(Clone, Copy)]
 struct Merge {
@@ -32,7 +35,7 @@ struct Merge {
 const MISSING_BYTE: u32 = u32::MAX;
 const NO_INDEX: usize = usize::MAX;
 
-/// The pinned QFN vocabulary, merge ranks and qwen35 pre-tokenizer.
+/// The pinned vocabulary, merge ranks and qwen35 pre-tokenizer.
 pub struct QfnTokenizer {
     tokens: Vec<String>,
     /// GGUF `tokenizer.ggml.token_type` per ID.
@@ -40,6 +43,7 @@ pub struct QfnTokenizer {
     merges: HashMap<(u32, u32), Merge>,
     byte_ids: [u32; 256],
     byte_decoder: HashMap<char, u8>,
+    whole_tokens: Option<HashMap<String, u32>>,
     reserved: Vec<String>,
     pretok: Regex,
     whitespace: Regex,
@@ -79,12 +83,12 @@ impl QfnTokenizer {
             merges.push(pair.clone());
         }
 
-        from_parts(
-            tokens,
-            roles,
-            merges,
-            super::chat::matches_template(metadata),
-        )
+        let pinned_chat_template = if tables.qwen4 {
+            matches_qwen4_template(metadata)
+        } else {
+            super::chat::matches_template(metadata)
+        };
+        from_parts(tokens, roles, merges, tables.qwen4, pinned_chat_template)
     }
 
     /// Match the three-ID CPU fixture with ordinary, distinct one-byte tokens.
@@ -101,7 +105,14 @@ impl QfnTokenizer {
                 .filter(|ch| !ascii.iter().any(|&byte| char::from(byte) == *ch))
                 .map(String::from),
         );
-        from_parts(tokens, vec![NORMAL as u8; alphabet.len()], vec![], false).unwrap()
+        from_parts(
+            tokens,
+            vec![NORMAL as u8; alphabet.len()],
+            vec![],
+            false,
+            false,
+        )
+        .unwrap()
     }
 
     /// Tokenize ordinary UTF-8 text. No BOS/EOS insertion and no special-token
@@ -218,10 +229,26 @@ impl QfnTokenizer {
     }
 
     pub(super) fn matches_pinned_chat_template(&self) -> bool {
-        self.pinned_chat_template
+        self.whole_tokens.is_none() && self.pinned_chat_template
+    }
+
+    pub(super) fn matches_qwen4_chat_template(&self) -> bool {
+        self.whole_tokens.is_some() && self.pinned_chat_template
     }
 
     fn encode_piece(&self, piece: &str, out: &mut Vec<u32>) -> Result<(), String> {
+        if let Some(whole_tokens) = &self.whole_tokens {
+            // The GGUF vocabulary spells pre-token bytes in the GPT-2 alphabet.
+            let mut word = String::with_capacity(piece.len());
+            for byte in piece.bytes() {
+                word.push_str(&self.tokens[self.byte_ids[byte as usize] as usize]);
+            }
+            if let Some(&id) = whole_tokens.get(&word) {
+                out.push(id);
+                return Ok(());
+            }
+        }
+
         let mut symbols = Vec::with_capacity(piece.len());
         for byte in piece.bytes() {
             let id = self.byte_ids[byte as usize];
@@ -317,6 +344,7 @@ fn from_parts(
     tokens: Vec<String>,
     roles: Vec<u8>,
     merge_text: Vec<String>,
+    qwen4: bool,
     pinned_chat_template: bool,
 ) -> Result<QfnTokenizer, String> {
     if tokens.len() != roles.len() {
@@ -407,13 +435,19 @@ fn from_parts(
     let whitespace =
         Regex::new(r"\A\s+").map_err(|error| format!("qwen35 whitespace regex: {error}"))?;
 
-    drop(normal);
+    let whole_tokens = qwen4.then(|| {
+        normal
+            .iter()
+            .map(|(&text, &id)| (text.to_owned(), id))
+            .collect()
+    });
     Ok(QfnTokenizer {
         tokens,
         roles,
         merges,
         byte_ids,
         byte_decoder,
+        whole_tokens,
         reserved,
         pretok,
         whitespace,
@@ -462,7 +496,7 @@ mod tests {
             roles.push(role as u8);
         }
         let merges = ["b c", "a b", "a bc", "a a", "aa aa", "Ġ a"].map(String::from);
-        from_parts(tokens, roles, merges.into(), false).unwrap()
+        from_parts(tokens, roles, merges.into(), false, false).unwrap()
     }
 
     #[test]
@@ -472,6 +506,34 @@ mod tests {
         assert_eq!(tokenizer.encode("aaa").unwrap(), [259, u32::from(b'a')]);
         assert_eq!(tokenizer.encode("  a").unwrap(), [32, 261]);
         assert_eq!(tokenizer.encode(&"a".repeat(16_001)).unwrap().len(), 4001);
+    }
+
+    #[test]
+    fn qwen4_whole_piece_lookup_falls_back_without_emitting_reserved_ids() {
+        let alphabet = byte_alphabet().map(String::from);
+        let mut vocab: Vec<_> = alphabet
+            .iter()
+            .enumerate()
+            .map(|(id, text)| (id as u32, text.as_str(), NORMAL as u8))
+            .collect();
+        vocab.extend([
+            (256, "ab", NORMAL as u8),
+            (257, "abc", NORMAL as u8),
+            (258, "Ġabc", NORMAL as u8),
+            (259, "!!", CONTROL as u8),
+            (260, "??", UNUSED as u8),
+        ]);
+        let tokenizer = test_fixture::qwen4_from_parts(&vocab, &["a b"]).unwrap();
+
+        // There is no merge producing either whole piece.
+        assert_eq!(tokenizer.encode("abc abc").unwrap(), [257, 258]);
+        assert_eq!(tokenizer.encode("abd").unwrap(), [256, u32::from(b'd')]);
+        assert!(tokenizer.contains_reserved_spelling("!!"));
+        // Each of these is itself a single pre-token, but not NORMAL.
+        assert_eq!(tokenizer.encode("!!").unwrap(), [33, 33]);
+        assert_eq!(tokenizer.encode("??").unwrap(), [63, 63]);
+        assert!(tokenizer.matches_qwen4_chat_template());
+        assert!(!tokenizer.matches_pinned_chat_template());
     }
 
     #[test]

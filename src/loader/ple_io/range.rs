@@ -7,7 +7,7 @@ pub(super) struct Span {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RangeError {
+pub(crate) enum RangeError {
     Empty,
     Overflow,
     OutOfBounds,
@@ -69,6 +69,18 @@ impl PackedRows {
             row_bytes,
             rows,
         })
+    }
+
+    pub(super) fn offset(&self) -> u64 {
+        self.tensor.offset()
+    }
+
+    pub(super) fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    pub(super) fn row_count(&self) -> u64 {
+        self.rows
     }
 
     pub(super) fn rows(&self, first: u64, count: u64) -> Result<Span, RangeError> {

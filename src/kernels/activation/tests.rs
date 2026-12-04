@@ -361,10 +361,16 @@ fn rejects_bad_inputs_before_exposing_prepared_data() {
             ActivationError::InvalidWidth { dtype, width }
         );
     }
-    for dtype in [DType::F16, DType::Q4K, DType::Q5K] {
+    assert_eq!(
+        prepare_projection_input(DType::F16, &[0.0; 256]).unwrap_err(),
+        ActivationError::UnsupportedWeightDtype { dtype: DType::F16 }
+    );
+    for dtype in [DType::Q4K, DType::Q5K] {
+        // Both now prepare Q8_K blocks, so a partial 256-lane block is a width
+        // error rather than an unsupported weight type.
         assert_eq!(
-            prepare_projection_input(dtype, &[0.0; 256]).unwrap_err(),
-            ActivationError::UnsupportedWeightDtype { dtype }
+            prepare_projection_input(dtype, &[0.0; 384]).unwrap_err(),
+            ActivationError::InvalidWidth { dtype, width: 384 }
         );
     }
     for dtype in [DType::F32, DType::BF16, DType::IQ4NL, DType::IQ4XS] {
@@ -510,4 +516,117 @@ fn q6k_prepared_dot_keeps_the_reference_lane_structure() {
         (got - exact).abs() <= 2e-6 * exact.abs(),
         "{got} vs {exact}"
     );
+}
+
+/// A Q4_K/Q5_K row of `blocks` blocks: every block has a nonzero minimum, eight
+/// distinct group scales and minimums, all four rotating block scales and
+/// minimums differ in sign and magnitude, and every Q5_K high-bit group carries
+/// both values. The activations are dyadic and have a nonzero mean, so the
+/// stored 16-lane sums that carry the minimum correction are nonzero too.
+fn q45k_fixture(dtype: DType, blocks: usize) -> (Vec<u8>, Vec<f32>) {
+    let unit = dtype.row_bytes(256).unwrap();
+    let mut row = vec![0u8; blocks * unit];
+    for (index, block) in row.chunks_exact_mut(unit).enumerate() {
+        // f16 block scales 0.5, -0.25, 1.5, 0.03125 and minimums 0.0625, 0.25,
+        // -0.5, 0.5.
+        block[..2].copy_from_slice(&[0x3800u16, 0xb400, 0x3e00, 0x2a00][index % 4].to_le_bytes());
+        block[2..4].copy_from_slice(&[0x2c00u16, 0x3400, 0xb800, 0x3800][index % 4].to_le_bytes());
+        for (j, byte) in block[4..16].iter_mut().enumerate() {
+            *byte = (j * 37 + 11 + index * 53) as u8;
+        }
+        for (j, byte) in block[Q45K_QUANTS..].iter_mut().enumerate() {
+            *byte = (j * 73 + 5 + index * 29) as u8;
+        }
+    }
+    let input: Vec<f32> = (0..blocks * Q8_K_LANES)
+        .map(|i| ((i * 41 % 97) as f32 - 48.0) * 0.0625)
+        .collect();
+    (row, input)
+}
+
+/// The exact dot of a packed row's dequantized weights with the prepared Q8_K
+/// activations, and the sum of the magnitudes of its terms. The weights come
+/// from the independent scalar decoder and the activations from the prepared
+/// bytes, so this is the value the pinned f32 lane order approximates rather
+/// than a second copy of that order.
+fn exact_dot(dtype: DType, row: &[u8], q8: &[u8]) -> (f64, f64) {
+    let mut weights = vec![0.0; q8.len() / Q8_K_BYTES * Q8_K_LANES];
+    crate::kernels::decode_row(dtype, row, &mut weights).unwrap();
+    let activations = q8
+        .chunks_exact(Q8_K_BYTES)
+        .flat_map(|b| dequant_quants(f32::from_bits(le_u32(b)), &b[4..4 + Q8_K_LANES]));
+    weights
+        .iter()
+        .zip(activations)
+        .fold((0.0, 0.0), |(sum, norm), (&w, x)| {
+            let term = f64::from(w) * f64::from(x);
+            (sum + term, norm + term.abs())
+        })
+}
+
+#[test]
+fn q45k_prepared_dot_matches_the_pinned_lane_order() {
+    // Two widths either side of the 1024-lane MoE expert row, so a lane order
+    // that only survives one block count cannot pass. The golden bits are the
+    // pinned `ggml_vec_dot_q4_K_q8_K` / `ggml_vec_dot_q5_K_q8_K` AVX2 branch at
+    // 74e7f446 fed these exact weight bytes and the prepared Q8_K activations:
+    // they pin the eight i32 lane partials, the one fused block-scale
+    // multiply-add per block, and the Q4_K four-lane / Q5_K scalar minimum
+    // correction separately, none of which a tolerance can distinguish.
+    for (dtype, goldens) in [
+        (DType::Q4K, [(2, 0x4419_7bc3u32), (8, 0xc609_3522)]),
+        (DType::Q5K, [(2, 0xc5c0_6e7b), (8, 0xc650_1404)]),
+    ] {
+        for (blocks, golden) in goldens {
+            let (row, input) = q45k_fixture(dtype, blocks);
+            let prepared = prepare_projection_input(dtype, &input).unwrap();
+            assert!(matches!(
+                prepared.q8_blocks(),
+                Some(PreparedQ8::Q8K { width, .. }) if width == input.len()
+            ));
+            let got = prepared.dot_row(&row).unwrap();
+            assert_eq!(got.to_bits(), golden, "{dtype:?} at {blocks} blocks");
+            let (exact, norm) = exact_dot(dtype, &row, encoded(&prepared));
+            assert!(exact != 0.0 && norm > 0.0);
+            assert!(
+                (f64::from(got) - exact).abs() <= 1e-5 * exact.abs(),
+                "{dtype:?} at {blocks} blocks: {got} vs {exact} over {norm}"
+            );
+        }
+
+        let unit = dtype.row_bytes(256).unwrap();
+        let (row, input) = q45k_fixture(dtype, 2);
+        let prepared = prepare_projection_input(dtype, &input).unwrap();
+        let golden = prepared.dot_row(&row).unwrap().to_bits();
+
+        // A partial row is refused; an unaligned start reads the same bits.
+        let expected = row.len();
+        for actual in [0, expected - 1, expected + 1] {
+            let mut longer = row.clone();
+            longer.push(0);
+            assert_eq!(
+                prepared.dot_row(&longer[..actual]).unwrap_err(),
+                KernelError::PackedLength { expected, actual }
+            );
+        }
+        let mut unaligned = vec![0xaa];
+        unaligned.extend_from_slice(&row);
+        assert_eq!(prepared.dot_row(&unaligned[1..]).unwrap().to_bits(), golden);
+
+        // With every code lane zeroed only the stored minimums remain, so the
+        // result is the minimum correction alone: the eight group minimums, the
+        // stored 16-lane activation sums and `dmin`, with no code term. The
+        // scalar decoder carries exactly `-dmin * minimum` on every lane.
+        let mut zeroed = row.clone();
+        for block in zeroed.chunks_exact_mut(unit) {
+            block[Q45K_QUANTS..].fill(0);
+        }
+        let (exact, norm) = exact_dot(dtype, &zeroed, encoded(&prepared));
+        let got = f64::from(prepared.dot_row(&zeroed).unwrap());
+        assert!(exact != 0.0 && norm > 0.0);
+        assert!(
+            (got - exact).abs() <= 1e-5 * exact.abs(),
+            "{dtype:?} minimum: {got} vs {exact} over {norm}"
+        );
+    }
 }

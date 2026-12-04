@@ -27,6 +27,10 @@ use super::{
 pub(crate) const REVISION: &str = "f5d175de2cf7f720d45d6064019a81fcf056e986";
 /// Exact byte length of the pinned file.
 pub(crate) const BYTES: u64 = 904_004_000;
+/// Exact byte length of the pinned Qwen4 release's `mmproj-F16.gguf`.
+pub(super) const DEVICE_BYTES: u64 = 899_283_200;
+/// Declared projection width of that release.
+pub(super) const DEVICE_PROJECTION: usize = 2048;
 /// Expected release digest, used to name the release in embedding keys.
 /// Operator-trust loading does not check this digest against the supplied bytes.
 pub(crate) const SHA256: [u8; 32] =
@@ -102,7 +106,7 @@ pub(crate) struct Projector {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct SourceStat {
+pub(super) struct SourceStat {
     dev: u64,
     ino: u64,
     size: u64,
@@ -152,47 +156,13 @@ impl Projector {
     /// ranges from one opened descriptor into bounded packing scratch.
     pub(crate) fn open(path: &Path) -> Result<Self, VisionError> {
         let (file, source, index) = open_index(path, BYTES as usize)?;
+        validate(&index)?;
         let metadata = &index.metadata;
-        expect_text(metadata, "general.architecture", "clip")?;
-        expect_text(metadata, "general.type", "mmproj")?;
-        expect_text(metadata, "clip.projector_type", "qwen3vl_merger")?;
-        for (key, expected) in [
-            ("clip.vision.block_count", N_LAYER as u64),
-            ("clip.vision.embedding_length", N_EMBD as u64),
-            ("clip.vision.attention.head_count", N_HEAD as u64),
-            ("clip.vision.feed_forward_length", N_FF as u64),
-            ("clip.vision.projection_dim", PROJ_DIM as u64),
-            ("clip.vision.patch_size", PATCH as u64),
-            ("clip.vision.spatial_merge_size", MERGE as u64),
-        ] {
-            if metadata.get(key) != Some(&Value::Uint(expected)) {
-                return Err(VisionError::Asset(format!(
-                    "pinned metadata {key} is {:?}, expected {expected}",
-                    metadata.get(key)
-                )));
-            }
-        }
-        if metadata.get("clip.use_gelu") != Some(&Value::Bool(true)) {
-            return Err(VisionError::Asset("pinned GELU flag is not set".into()));
-        }
-        match metadata.get("clip.vision.is_deepstack_layers") {
-            Some(Value::Array(layers))
-                if layers.iter().all(|layer| *layer == Value::Bool(false)) => {}
-            other => {
-                return Err(VisionError::Asset(format!(
-                    "pinned DeepStack layers are {other:?}, expected none"
-                )));
-            }
-        }
-        // `v.pre_ln` would add a norm the pinned tower does not have.
-        if index
-            .tensors
-            .iter()
-            .any(|tensor| tensor.name == "v.pre_ln.weight")
-        {
-            return Err(VisionError::Asset(
-                "pinned tower has an unexpected pre-norm".into(),
-            ));
+        if metadata.get("clip.vision.projection_dim") != Some(&Value::Uint(PROJ_DIM as u64)) {
+            return Err(VisionError::Asset(format!(
+                "pinned metadata clip.vision.projection_dim is {:?}, expected {PROJ_DIM}",
+                metadata.get("clip.vision.projection_dim")
+            )));
         }
         let tensor = |name: &str| {
             let info = index
@@ -279,20 +249,104 @@ impl Projector {
             ],
             layers,
         };
-        let stat = |result: std::io::Result<Stat>| {
-            result
-                .map(SourceStat::from)
-                .map_err(|e| VisionError::Asset(format!("{}: {e}", path.display())))
-        };
-        if stat(file.metadata())? != source || stat(path.metadata())? != source {
-            return Err(VisionError::Asset(format!(
-                "{}: projector changed during load",
-                path.display()
-            )));
-        }
+        ensure_unchanged(path, &file, &source)?;
         eprintln!("vision projector: hash skipped (operator trust); {source:?}");
         Ok(projector)
     }
+}
+
+/// The header checks every reader of the pinned projector must pass. The
+/// projection width is compared by each reader against the tensor it reads.
+fn validate(index: &ShardIndex) -> Result<(), VisionError> {
+    let metadata = &index.metadata;
+    expect_text(metadata, "general.architecture", "clip")?;
+    expect_text(metadata, "general.type", "mmproj")?;
+    expect_text(metadata, "clip.projector_type", "qwen3vl_merger")?;
+    for (key, expected) in [
+        ("clip.vision.block_count", N_LAYER as u64),
+        ("clip.vision.embedding_length", N_EMBD as u64),
+        ("clip.vision.attention.head_count", N_HEAD as u64),
+        ("clip.vision.feed_forward_length", N_FF as u64),
+        ("clip.vision.patch_size", PATCH as u64),
+        ("clip.vision.spatial_merge_size", MERGE as u64),
+    ] {
+        if metadata.get(key) != Some(&Value::Uint(expected)) {
+            return Err(VisionError::Asset(format!(
+                "pinned metadata {key} is {:?}, expected {expected}",
+                metadata.get(key)
+            )));
+        }
+    }
+    if metadata.get("clip.use_gelu") != Some(&Value::Bool(true)) {
+        return Err(VisionError::Asset("pinned GELU flag is not set".into()));
+    }
+    match metadata.get("clip.vision.is_deepstack_layers") {
+        Some(Value::Array(layers)) if layers.iter().all(|layer| *layer == Value::Bool(false)) => {}
+        other => {
+            return Err(VisionError::Asset(format!(
+                "pinned DeepStack layers are {other:?}, expected none"
+            )));
+        }
+    }
+    // `v.pre_ln` would add a norm the pinned tower does not have.
+    if index
+        .tensors
+        .iter()
+        .any(|tensor| tensor.name == "v.pre_ln.weight")
+    {
+        return Err(VisionError::Asset(
+            "pinned tower has an unexpected pre-norm".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The validated index of the pinned projector and its opened descriptor, for a
+/// device backend that reads the same release bytes without the CPU packing.
+pub(super) fn device_source(path: &Path) -> Result<(File, SourceStat, ShardIndex), VisionError> {
+    let (file, source, index) = open_index(path, DEVICE_BYTES as usize)?;
+    validate(&index)?;
+    // The pinned Qwen4 projector is wider than the QFN one, so it carries its own
+    // identity: each reader opens only the release it was written for.
+    if index.metadata.get("clip.vision.projection_dim")
+        != Some(&Value::Uint(DEVICE_PROJECTION as u64))
+    {
+        return Err(VisionError::Asset(format!(
+            "pinned metadata clip.vision.projection_dim is {:?}, expected {DEVICE_PROJECTION}",
+            index.metadata.get("clip.vision.projection_dim")
+        )));
+    }
+    if let Some(Value::Float(eps)) = index
+        .metadata
+        .get("clip.vision.attention.layer_norm_epsilon")
+        && (eps - f64::from(EPS)).abs() > 1e-9
+    {
+        return Err(VisionError::Asset(format!(
+            "pinned layer-norm epsilon is {eps}, expected {EPS}"
+        )));
+    }
+    Ok((file, source, index))
+}
+
+/// The opened descriptor and the path still name the bytes the index was read
+/// from, so a staged copy cannot mix two releases.
+pub(super) fn ensure_unchanged(
+    path: &Path,
+    file: &File,
+    source: &SourceStat,
+) -> Result<(), VisionError> {
+    let stat = |result: std::io::Result<Stat>| {
+        result
+            .map(SourceStat::from)
+            .map_err(|e| VisionError::Asset(format!("{}: {e}", path.display())))
+    };
+    if stat(file.metadata())? != *source || stat(path.metadata())? != *source {
+        return Err(VisionError::Asset(format!(
+            "{}: projector changed during load",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn expect_text(metadata: &Metadata, key: &str, expected: &str) -> Result<(), VisionError> {

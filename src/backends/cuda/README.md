@@ -681,3 +681,116 @@ generator; `nvcc` was unavailable. The IR is not loadable PTX or a
 device binary. Native compilation, launch and numerical comparison against
 the CPU row fixture remain open. Nothing in the inventory claims that this
 asset can be submitted.
+
+## Qwen4 packed matvec against F32 activations
+
+`qwen4_projection.cu` implements the MOD-05 packed projections (KER-01, KER-04)
+as raw CUDA: packed weights against F32 activations, one warp per output
+feature, up to four slots folded per decoded weight. No packing, placement, eval
+wiring or LoRA, and no activation quantization, so `kernels::dot_row` stays an
+independent oracle (T1).
+
+| Format (values / bytes per block) | Dense | Routed |
+|---|---|---|
+| Q4_K (256 / 144) | `daflash_qwen4_q4_k_mmvq_v1` | `daflash_qwen4_q4_k_routed_v1` |
+| Q5_K (256 / 176) | `daflash_qwen4_q5_k_mmvq_v1` | `daflash_qwen4_q5_k_routed_v1` |
+| Q6_K (256 / 210) | `daflash_qwen4_q6_k_mmvq_v1` | `daflash_qwen4_q6_k_routed_v1` |
+| Q8_0 (32 / 34) | `daflash_qwen4_q8_0_mmvq_v1` | — |
+| BF16 (1 / 2) | `daflash_qwen4_bf16_mmvq_v1` | — |
+
+Every entry launches block `(128,1,1)`, grid `(ceil(M/4), ceil(n/4), 1)` dense
+or `(ceil(M/4), groups_count, 1)` routed. Dense takes
+`(weight: u8*, x: f32*, y: f32*, K: u32, M: u32, n: u32)`: contiguous
+`[M, K packed]` weights, `x` as `[n, K]`, `y` as `[n, M]`, `n` 1–16, `K` a
+positive multiple of the block width (any positive `K` for BF16), `M` tails
+writing nothing. Routed adds `(groups: u32*, input_per_rank: u32)`; weights are
+indexed by the fixed 256-expert layout, then `M`, then the packed `K` row, and
+`groups` is flat, five u32 per group `(expert_id, slot0..slot3)` with slots
+`token * 8 + rank` in `[0, n * 8)` or `UINT32_MAX` for padding.
+`input_per_rank = 0` reads `x[slot / 8]` (gate and up, two launches, no fused
+SiLU), `1` reads `x[slot]` (down), output is `y[slot][M]`, and Qwen4 expert
+shapes are K 2048 / M 512 gate/up and K 512 / M 2048 down.
+
+Caller contract: the worklist is validated and pre-grouped, its valid slots
+appear exactly once, so no two groups, features or blocks write the same `y`
+cell; expert IDs stay below 256; the weight span covers all `256 * M` packed
+rows; packed weight bytes need only `uint8_t` alignment, F32 spans must be
+aligned; no span overlaps another; every span stays live until the launch
+stream completes. A zero or non-block-multiple `K`, zero `M` or `n`, an expert
+ID at or above 256, `input_per_rank` above 1 and an out-of-range slot write
+nothing.
+
+Attribution: the Q4_K/Q5_K scale extraction, the Q4_K/Q5_K/Q8_0 block decode and
+the warp-per-output reduction shape are ported from llama.cpp
+`918fe468dbaae80bcdaf975c1b368023f2578ead` (MIT, ggml authors; sources
+`ggml/src/ggml-cuda/`, license text in `expert_mmvq/LICENSE.ggml`); the Q6_K
+block leaf is `q2_q6.cuh`.
+
+Offline build; the numeric check against `kernels::dot_row` (relative tolerance,
+since the reduction order differs) is the ignored SM120 witness
+`qwen4_projection_test.rs`, timed and compared under `gpu-batch` for every
+distinct stored shape of split 1:
+
+```sh
+nvcc --cubin -arch=sm_120 --std=c++17 --fmad=false --ftz=false -Xcompiler \
+  "-Wall -Wextra -Werror" src/backends/cuda/qwen4_projection.cu \
+  -o "$SCRATCH/qwen4_projection.cubin"
+```
+
+## Qwen4 first-split residency (MOD-05/LOD-02)
+
+`qwen4_upload.rs` places the pinned Qwen4-35B-A3B split 1 (`24,719,106,144`
+bytes, SHA-256 `c70ce391…6b97cb8`) on two approved SM120 cards. It is one
+streamed upload, not a mapping: the retained descriptor is read once through the
+shared direct-descriptor seam (`loader::ple_io`) and each wave's exact tensor
+intersections are copied into that tensor's card arena. There is no buffered
+lane: an inode that cannot qualify a direct descriptor is refused before any
+CUDA object exists, and a short, unaligned or truncated read is an error, never a
+fallback.
+
+- Staging is two portable pinned 64 MiB buffers, each filled by one io_uring wave
+  of four 16 MiB lanes (the span is the buffer quarter rounded down to a multiple
+  of both the inode's file and staging alignment, and a wave is refused if it
+  cannot keep 8 MiB per lane). Every completion is drained before the wave
+  returns and each lane must answer exactly its logical bytes. Because this path
+  hands the kernel an SQE instead of going through `DirectFile::read_at`, each
+  lane's file offset and submitted length are checked against the inode's file
+  alignment, its destination against the staging alignment, and its span against
+  the buffer. Every allocation is owned the moment the driver reports it, and a
+  wave that cannot account for its own submission fails-stop instead of
+  returning, because a queued-but-unknown read cannot be fenced from userspace.
+- The pipeline is: fill A, enqueue A's copies, fill B while A's copies run, fence
+  both streams, then fill A again for the next wave. Fences always precede the
+  enqueue of the opposite buffer, so no buffer is refilled, and no copy is
+  enqueued, while an earlier copy may still read it. Each card has its own
+  non-blocking copy stream, and every stream is fenced before a staging buffer,
+  arena or context is freed; the cleanup of the last wave owns that terminal
+  fence, so the stream is fenced once, and a fence that cannot be confirmed
+  retains its buffer rather than free under a copy whose completion is unknown.
+- Placement is two contiguous groups over blocks 0-40 (40 target layers plus the
+  built-in MTP draft). `token_embd.weight` stays with the first card, the four
+  `output*` globals with the second, and the layer cut is the byte-balanced one,
+  reported as `Qwen4Upload::layer_cut`.
+- Every tensor starts at a checked 256-byte arena offset; each card gets exactly
+  one arena, admitted against that card's `cuMemGetInfo` free bytes plus the
+  module's fixed reserve.
+- Nothing is published until every tensor received exactly its payload bytes, EOF
+  still reports the pinned length, and the retained inode is the same one — same
+  device, inode, size, mtime and ctime before and after the stream.
+- `load` then also hashes the whole stream (inter-tensor padding included) and
+  requires the pin. `unsafe load_trusted` is the same stream for an asset the
+  caller already verified byte for byte: it computes no digest, and its safety
+  contract states that the caller owns the content and the stability of the file.
+  Unverified bytes published this way become resident weights, so a wrong asset
+  yields wrong logits silently instead of an error.
+- The split marker (architecture, `split.no`/`split.count`, the pack's 912
+  tensors and this file's 911 descriptors) is checked here; model geometry stays
+  with the model owner, and `index()` hands back the parsed header.
+- `tensor(name)` reports the card, dtype, payload bytes and the checked raw
+  device address; that address is valid only while the residency exists and the
+  matching `context(card)` is current. `load_duration` covers the whole span from
+  the first open to the last release, and `timings` splits it into ring-wave read
+  time and stream-fence time for diagnosis. No production caller yet: the eval
+  wires this after M2. Test-only `read_back` reads a tensor back, `free_bytes`
+  reports a card's free bytes, and `with_reserved` holds a reservation on a card
+  while a probe queries either card, then frees it in its own context.

@@ -14,6 +14,8 @@ mod residency;
 pub(crate) use hybrid_options::ExpertOptions;
 pub use hybrid_options::HybridOptions;
 pub(crate) use hybrid_options::QsaPrefillKernel;
+#[cfg(test)]
+pub(crate) use q5_plane::Qwen4Session;
 pub(crate) use q5_plane::head;
 
 use self::{

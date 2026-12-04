@@ -1,6 +1,6 @@
 //! Opt-in activation preparation for the pinned GGML Broadwell vec_dot traits.
 
-use super::{KernelError, check_row, half, le_u32, visit_row};
+use super::{KernelError, check_row, half, le_u32, nibble, visit_row};
 use crate::manifest::DType;
 use std::{borrow::Cow, error::Error, fmt};
 
@@ -15,6 +15,17 @@ const Q8_K_BYTES: usize = 4 + Q8_K_LANES + 2 * (Q8_K_LANES / Q8_K_SUM_GROUP);
 const Q6_K_BYTES: usize = 210;
 const Q6_K_SCALES: usize = 192;
 const Q6_K_SCALE: usize = 208;
+const Q4_K_BYTES: usize = 144;
+const Q5_K_BYTES: usize = 176;
+/// Where the 12 packed scale/minimum bytes of a Q4_K or Q5_K block start.
+const Q45K_SCALES: usize = 4;
+/// Where the quant bytes of a Q4_K block and the Q5_K high-bit plane start.
+const Q45K_QUANTS: usize = 16;
+/// Where the 32 Q5_K high-bit bytes end and the 128 quant bytes begin.
+const Q5_K_QUANTS: usize = 48;
+/// Eight 32-lane groups per block, each with its own scale and minimum.
+const Q45K_GROUPS: usize = 8;
+const Q45K_LANES: usize = 32;
 /// Lane partials of the pinned x86 Q6_K kernel: one AVX2 `__m256i` of i32 sums.
 const Q6_K_PARTIALS: usize = 8;
 
@@ -131,10 +142,10 @@ fn prepare_input(
             Q8_0_BYTES,
             encode_q8_0,
         )?),
-        Q6K | IQ2S | IQ3XXS | IQ4XS => {
+        Q4K | Q5K | Q6K | IQ2S | IQ3XXS | IQ4XS => {
             Values::Q8K(encode_blocks(dtype, input, Q8_K_LANES, Q8_K_BYTES, q8_k)?)
         }
-        F16 | Q4K | Q5K => return Err(ActivationError::UnsupportedWeightDtype { dtype }),
+        F16 => return Err(ActivationError::UnsupportedWeightDtype { dtype }),
     };
     Ok(PreparedInput {
         dtype,
@@ -284,6 +295,14 @@ impl PreparedInput<'_> {
             Values::Q8K(bytes) if self.dtype == DType::Q6K => {
                 check_row(self.dtype, packed, self.width)?;
                 Ok(dot_q6k_q8k(packed, bytes))
+            }
+            Values::Q8K(bytes) if self.dtype == DType::Q4K => {
+                check_row(self.dtype, packed, self.width)?;
+                Ok(dot_q4k_q8k(packed, bytes))
+            }
+            Values::Q8K(bytes) if self.dtype == DType::Q5K => {
+                check_row(self.dtype, packed, self.width)?;
+                Ok(dot_q5k_q8k(packed, bytes))
             }
             Values::Q8K(bytes) => self.dot(
                 packed,
@@ -445,16 +464,149 @@ fn dot_q6k_q8k(packed: &[u8], prepared: &[u8]) -> f32 {
             }
         }
         for (m, partial) in partials.iter_mut().enumerate() {
-            let paired = |group: usize| {
-                i32::from(i16::from_le_bytes([sums[2 * group], sums[2 * group + 1]]))
-            };
-            *partial -= 32 * (paired(2 * m) * scale(2 * m) + paired(2 * m + 1) * scale(2 * m + 1));
+            let paired = 2 * m;
+            *partial -= 32
+                * (q8k_group_sum(sums, paired) * scale(paired)
+                    + q8k_group_sum(sums, paired + 1) * scale(paired + 1));
         }
         for (a, partial) in acc.iter_mut().zip(partials) {
             *a = d.mul_add(partial as f32, *a);
         }
     }
+    hsum_float_8(&acc)
+}
+
+/// One stored 16-lane group sum of a Q8_K block, as the pinned minimum
+/// correction reads it.
+fn q8k_group_sum(sums: &[u8], group: usize) -> i32 {
+    i32::from(i16::from_le_bytes([sums[2 * group], sums[2 * group + 1]]))
+}
+
+/// The pinned `hsum_float_8` tree over eight lane accumulators.
+fn hsum_float_8(acc: &[f32; Q45K_GROUPS]) -> f32 {
     ((acc[0] + acc[4]) + (acc[2] + acc[6])) + ((acc[1] + acc[5]) + (acc[3] + acc[7]))
+}
+
+/// The eight scales and eight minimums a Q4_K or Q5_K block keeps in its 12
+/// packed bytes. Groups 4..7 hold their low nibble beside group 0..3 and their
+/// two top bits in bits 6..7 of the group 0..3 byte, which is the layout the
+/// pinned `kmask` unpack and [`super::visit_q45k`] both read.
+fn q45k_scale_min(sc: &[u8]) -> ([i32; Q45K_GROUPS], [i32; Q45K_GROUPS]) {
+    let mut scales = [0i32; Q45K_GROUPS];
+    let mut mins = [0i32; Q45K_GROUPS];
+    for group in 0..Q45K_GROUPS {
+        let (scale, min) = if group < 4 {
+            (sc[group] & 63, sc[group + 4] & 63)
+        } else {
+            (
+                (sc[group + 4] & 15) | ((sc[group - 4] >> 6) << 4),
+                (sc[group + 4] >> 4) | ((sc[group] >> 6) << 4),
+            )
+        };
+        scales[group] = i32::from(scale);
+        mins[group] = i32::from(min);
+    }
+    (scales, mins)
+}
+
+/// The code of lane `lane` in 32-lane group `group`. Q4_K keeps four bits per
+/// lane; Q5_K adds one high bit per group from the block's 32 shared bytes.
+fn q45k_code(quants: &[u8], high: Option<&[u8]>, group: usize, lane: usize) -> i32 {
+    let low = nibble(quants[Q45K_LANES * (group / 2) + lane], group % 2);
+    i32::from(high.map_or(low, |h| low | (((h[lane] >> group) & 1) << 4)))
+}
+
+/// The pinned eight i32 lane partials of one Q4_K/Q5_K block: lane `m` covers
+/// four consecutive lanes of every group, and each group's product sum carries
+/// that group's own scale. Every term is an exact integer, so the pinned
+/// `maddubs`/`madd` pairing and this lane order agree on the block total.
+fn q45k_partials(
+    q8: &[u8],
+    scales: &[i32; Q45K_GROUPS],
+    quants: &[u8],
+    high: Option<&[u8]>,
+) -> [i32; Q45K_GROUPS] {
+    let mut partials = [0i32; Q45K_GROUPS];
+    for (group, &scale) in scales.iter().enumerate() {
+        for (m, partial) in partials.iter_mut().enumerate() {
+            let mut dot = 0i32;
+            for lane in 4 * m..4 * m + 4 {
+                dot += q45k_code(quants, high, group, lane)
+                    * i32::from(q8[Q45K_LANES * group + lane] as i8);
+            }
+            *partial += scale * dot;
+        }
+    }
+    partials
+}
+
+/// Q4_K dot in the pinned x86 Broadwell lane order (MOD-05).
+///
+/// `ggml_vec_dot_q4_K_q8_K` at the pin keeps eight i32 lane partials per block,
+/// one fused block-scale multiply-add per block, and the minimum term in four
+/// separate f32 lanes: lane `m` takes the stored activation block sums of the
+/// four 16-lane groups that share minimum pair `m/2`, each weighted by its own
+/// minimum, as `madd_epi16` pairs them. That correction is one negated fused
+/// multiply-add per block and is added after the lane tree, so it has neither
+/// the lane count nor the rounding of the code term.
+fn dot_q4k_q8k(packed: &[u8], prepared: &[u8]) -> f32 {
+    let mut acc = [0.0f32; Q45K_GROUPS];
+    let mut acc_m = [0.0f32; Q45K_GROUPS / 2];
+    for (w, x) in packed
+        .chunks_exact(Q4_K_BYTES)
+        .zip(prepared.chunks_exact(Q8_K_BYTES))
+    {
+        let y = f32::from_bits(le_u32(x));
+        let d = y * half(w);
+        let dmin = -y * half(&w[2..]);
+        let (scales, mins) = q45k_scale_min(&w[Q45K_SCALES..Q45K_SCALES + 12]);
+        let q8 = &x[4..4 + Q8_K_LANES];
+        let partials = q45k_partials(q8, &scales, &w[Q45K_QUANTS..], None);
+        for (a, partial) in acc.iter_mut().zip(partials) {
+            *a = d.mul_add(partial as f32, *a);
+        }
+        let sums = &x[4 + Q8_K_LANES..];
+        for (m, lane) in acc_m.iter_mut().enumerate() {
+            let mut min = 0i32;
+            for group in 4 * m..4 * m + 4 {
+                min += q8k_group_sum(sums, group) * mins[group / 2];
+            }
+            *lane = dmin.mul_add(min as f32, *lane);
+        }
+    }
+    hsum_float_8(&acc) + ((acc_m[0] + acc_m[2]) + (acc_m[1] + acc_m[3]))
+}
+
+/// Q5_K dot in the pinned x86 Broadwell lane order (MOD-05).
+///
+/// `ggml_vec_dot_q5_K_q8_K` at the pin shares the Q4_K lane partials over its
+/// 32-lane high-bit planes, but keeps the minimum correction in one scalar f32:
+/// the same exact integer block total over all sixteen stored group sums, one
+/// negated fused multiply-add per block, added after the lane tree.
+fn dot_q5k_q8k(packed: &[u8], prepared: &[u8]) -> f32 {
+    let mut acc = [0.0f32; Q45K_GROUPS];
+    let mut summs = 0.0f32;
+    for (w, x) in packed
+        .chunks_exact(Q5_K_BYTES)
+        .zip(prepared.chunks_exact(Q8_K_BYTES))
+    {
+        let y = f32::from_bits(le_u32(x));
+        let d = y * half(w);
+        let dmin = -y * half(&w[2..]);
+        let (scales, mins) = q45k_scale_min(&w[Q45K_SCALES..Q45K_SCALES + 12]);
+        let (high, quants) = w[Q45K_QUANTS..].split_at(Q5_K_QUANTS - Q45K_QUANTS);
+        let partials = q45k_partials(&x[4..4 + Q8_K_LANES], &scales, quants, Some(high));
+        for (a, partial) in acc.iter_mut().zip(partials) {
+            *a = d.mul_add(partial as f32, *a);
+        }
+        let sums = &x[4 + Q8_K_LANES..];
+        let mut min = 0i32;
+        for group in 0..Q8_K_SUM_GROUP {
+            min += q8k_group_sum(sums, group) * mins[group / 2];
+        }
+        summs = dmin.mul_add(min as f32, summs);
+    }
+    hsum_float_8(&acc) + summs
 }
 
 fn encode_blocks(

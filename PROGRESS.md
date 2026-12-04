@@ -6,6 +6,8 @@ Complete DaFlash as a runnable, tested, documented adaptive Rust inference engin
 
 PiG goal ID: `ca50b3cc-14de-4d8c-bf56-495fcf384b5f`. Preserve this objective across sessions. A handoff does not close the goal. [Acceptance matrix](docs/acceptance.md) · [first implementation slice](docs/plans/2026-11-29-cpu-pack.md).
 
+**Since December 4, 2026 the primary model is Qwen4-35B-A3B UD-Q4_K_XL** ([Qwen4 support](docs/qwen4.md), MOD-05). Qwen3.8-Flash-Next work is paused; its code and tests stay green. The table below is the Qwen3.8 milestone history; the Qwen4 state is in the December 4 entry.
+
 | Milestone | Status / next gate |
 |---|---|
 | 1. CPU reference | Blocked on numerical parity: pack verified; two reproducible reference captures, but 0/12 candidate rows passed. No real Chat qualification. |
@@ -14,6 +16,26 @@ PiG goal ID: `ca50b3cc-14de-4d8c-bf56-495fcf384b5f`. Preserve this objective acr
 | 4. Speculation and scheduling | Open: exact commits, matched CPU/GPU drafting and verification trials. |
 | 5. Basalt-X, APIs and quality | Open: profile, adapter, tool, media, recovery and provider fixtures. |
 | 6. Portability and release | Open: operator and physical configuration qualification; reproducible release audit. |
+
+## December 4, 2026 · Qwen4-35B-A3B on two GPUs (stopped for sync)
+
+The owner moved DaFlash to Qwen4-35B-A3B UD-Q4_K_XL and set **GPU first**: Qwen4 runs on two RTX 5060 Ti cards (16 GB each, PCIe Gen3 x8). The llama.cpp CPU golden logits stay the G1 reference. Work reuses llama.cpp (MIT) and Basalt (MIT, with the Strata notice) where they already implement a component. All agents were stopped at 08:00 UTC for this checkpoint. Full `cargo test --offline --locked`: 1,134 passed, 0 failed, 52 ignored.
+
+**Bar.** llama.cpp `74e7f4465` built with CUDA, all layers on both cards with a layer split, flash attention on, `llama-bench`, three repetitions: pp512 2,444 ± 50 tok/s, tg128 92.46 ± 0.81 tok/s. This is a short-context, single-request number.
+
+| Area | State |
+| --- | --- |
+| Tokenizer, chat template, variants | qwen4 pre-tokenizer dialect with `ignore_merges`, Qwen4 renderer with effort levels, frozen upstream prompt IDs, pinned variant inspection. |
+| GPU decode (MOD-05) | First end-to-end two-card decode. T3 passed (16/16 greedy). G1 on the frozen 128-token prompt: mean KL 0.105 and max KL 1.59 pass; greedy agreement 105/124 misses the frozen minimum of 108/124, so G1 is **not passed**. 19.8 tok/s for synchronized decode steps. Open: device activation formats that match the CPU vec-dot reference (WIP), then G1 again, then speed. |
+| Projections | Packed Q4_K/Q5_K/Q6_K/Q8_0/BF16 decode projections on SM120, dense and routed top-8: 35 T1 series, worst rel-L2 1.79e-6. Routed MoE at least as fast as llama.cpp is in progress (WIP). |
+| Weight load | Split 1 (911 tensors, 24.7 GB) goes O_DIRECT → pinned staging → both cards at 3.28 GB/s, with no page-cache growth. GPU0 holds layers 0–21, GPU1 holds 22–40 with the head. About 4.2 GB stays free per card, and 3.3 GB on GPU0 with the vision projector. |
+| PLE | Split 2 is read from the SSD with O_DIRECT, io_uring first and a pread fallback. p95 for one token's 16 rows: 414 µs with io_uring, 853 µs with pread. File-backed residency after a run: 12 KiB. |
+| Streaming QSA K/V (CAC-07) | Host block store and selected-row staging for a synthetic 1M-token slot: 20 GiB pinned host tier, indexer keys on the owning card, 2,048 BF16 rows per layer byte-equal on all 10 QSA layers. The gather costs 19.6 ms per decode token, which is too slow. Delta fetch, a device hot cache and a zero-copy gather are WIP. |
+| MTP | GPU sweep over 6,193 anchors and 10 arms: the built-in Q5_K draft is the only arm within 2% of Q8_0 (99.01%). llama.cpp's own MTP decode was slower than plain decode and changed greedy output. DaFlash enables MTP only when it is faster and token-identical. |
+| Vision | The Qwen4 projector encodes on one card within rel-L2 3.3e-4 of llama.cpp mtmd. It has no DeepStack layers. A 1024² image takes 1,259 ms, so a faster encoder (tensor-core GEMM, flash attention) is WIP. |
+| LoRA | GGUF and PEFT adapters load and apply to the CPU reference projections. The GPU delta kernel is WIP. Real adapters are not tested yet, since none exist. |
+
+**Next.** Finish the activation-parity fix and pass G1 on the GPU. Then close the gap to the bar: routed MoE kernels, K/V delta streaming and launch overlap. After that, MTP in DaFlash, vision speed, LoRA on the GPU and the first real Chat request. A Q8_0 PLE table is deferred.
 
 ### November 30, 2026 · Cloud integration
 

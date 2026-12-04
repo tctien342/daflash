@@ -6,7 +6,9 @@
 //! (`gguf`), the embedding cache key (`key`) and the verification checkpoints
 //! (`tap`). Client PNG bytes become that RGB8 buffer in `png_input`, under the
 //! caller's pixel cap. The opt-in CPU serving route uses `service`; there is
-//! no GPU or video path. Asset-dependent probes are ignored tests in `reference`.
+//! no GPU serving path and no video path. `device` is the candidate one-card
+//! CUDA encoder the release graph does not call. Asset-dependent probes are
+//! ignored tests in `reference`.
 //!
 //! Numerical contract: F16 operands are decoded exactly and accumulated in
 //! `f32`. Where the pinned CPU reference narrows to F16 — the patch
@@ -22,6 +24,8 @@
 #![allow(dead_code)]
 
 pub(crate) mod budget;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod device;
 mod gguf;
 mod graph;
 mod half;

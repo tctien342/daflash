@@ -1,6 +1,10 @@
-//! Single-turn rendering for the pinned QFN chat template.
+//! Rendering for the pinned QFN and Qwen4 chat templates.
 mod image;
+mod qwen4;
+#[cfg(test)]
+mod qwen4_golden;
 pub(crate) use image::{ImagePart, ImagePrompt, render_image_chat};
+pub use qwen4::{Qwen4Chat, Qwen4Effort, Qwen4Part, Qwen4Turn, render_qwen4_chat};
 use sha2::{Digest, Sha256};
 
 use crate::tools_media::BOUNDARY_TAGS;

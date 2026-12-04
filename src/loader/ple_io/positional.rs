@@ -25,6 +25,14 @@ impl DirectAlignment {
             })
     }
 
+    pub(super) fn memory(self) -> usize {
+        self.memory
+    }
+
+    pub(super) fn offset_and_len(self) -> u64 {
+        self.offset_and_len
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn accepts(self, offset: u64, dst: &[u8]) -> bool {
         !dst.is_empty()
